@@ -874,6 +874,32 @@ public:
         if (draft_k > 7) draft_k = 7;
         if (draft_k < 0) draft_k = 0;
 
+        // Compute SWA ring-buffer layout BEFORE sizing the paged KV block pool:
+        // On hybrid SWA+Global models (e.g. Gemma 3/4/5 with 5:1 SWA:Global ratio), SWA layers only
+        // ever attend to the last `sliding_window_size` tokens. Storing SWA layers in a fixed per-slot
+        // ring buffer and paging only global layers cuts KV RAM by ~5-6x, enabling 128K+ context on mobile.
+        kv_is_swa_layer_.assign((size_t)cfg.num_layers, 0u);
+        kv_layer_slot_.assign((size_t)cfg.num_layers, 0);
+        num_global_layers_ = 0;
+        num_swa_layers_ = 0;
+        for (int l = 0; l < cfg.num_layers; ++l) {
+            if (layer_is_sliding(l)) {
+                kv_is_swa_layer_[(size_t)l] = 1u;
+                kv_layer_slot_[(size_t)l] = num_swa_layers_++;
+            } else {
+                kv_layer_slot_[(size_t)l] = num_global_layers_++;
+            }
+        }
+        const int swa_pad = std::min(512, cfg.sliding_window_size);
+        swa_ring_cap_ = (cfg.sliding_window_size > 0) ? std::min(max_seq_len, cfg.sliding_window_size + swa_pad) : 0;
+        swa_ring_active_ = (!cfg.is_mla && !use_vulkan && swa_ring_cap_ > 0 &&
+                            num_swa_layers_ > 0 && num_global_layers_ > 0 &&
+                            max_seq_len > swa_ring_cap_);
+        const uint64_t swa_slots_reserve = swa_ring_active_ ? (uint64_t)max_slots * (uint64_t)swa_ring_bytes() : 0ull;
+        if (swa_ring_active_ && rem > swa_slots_reserve) {
+            rem -= swa_slots_reserve;
+        }
+
         kv_private_budget_bytes_ = rem;
         const size_t blk_sz = std::max<size_t>(1, block_bytes() + (sink_tokens_ > 0 ? sink_bytes() : 0));
         const int64_t cap_blocks = (int64_t)std::min<uint64_t>(rem / blk_sz, (uint64_t)INT32_MAX);
@@ -905,6 +931,9 @@ public:
         pool_blocks_.resize((size_t)num_kv_blocks);
         pool_sinks_.clear();
         pool_sinks_.resize(sink_tokens_ > 0 ? (size_t)num_kv_blocks : 0);
+        swa_snapshots_.clear();
+        swa_snapshots_.resize(swa_ring_active_ ? (size_t)num_snapshots : 0);
+        swa_snap_lru_.clear();
         if (num_kv_blocks < full_blocks && !quiet) {
             fprintf(stderr, "[generic] KV block pool capped at %d blocks (%.2f GB) < %d slots x %d ctx; "
                             "raise kv_pool_max_bytes for full concurrency at max context\n",
@@ -987,7 +1016,12 @@ public:
     }
 
     size_t kv_bytes_per_token() const {
-        return (size_t)cfg.num_layers * (size_t)kv_heads_eff_ * (k_row_bytes_ + v_row_bytes_);
+        const size_t paged_layers = swa_ring_active_ ? (size_t)num_global_layers_ : (size_t)cfg.num_layers;
+        return paged_layers * (size_t)kv_heads_eff_ * (k_row_bytes_ + v_row_bytes_);
+    }
+    size_t swa_ring_bytes() const {
+        if (!swa_ring_active_) return 0;
+        return (size_t)num_swa_layers_ * (size_t)swa_ring_cap_ * (size_t)kv_heads_eff_ * (k_row_bytes_ + v_row_bytes_);
     }
     size_t kv_bytes_allocated() const {
         std::lock_guard<std::mutex> lk(mu_);
@@ -995,9 +1029,11 @@ public:
         for (const auto& s : slots_) {
             for (const auto& p : s.pages) if (p) n += page_bytes();
             if (s.sink) n += sink_bytes();
+            if (s.swa_ring) n += swa_ring_bytes();
         }
         for (const auto& b : pool_blocks_) if (b) n += block_bytes();
         for (const auto& b : pool_sinks_) if (b) n += sink_bytes();
+        for (const auto& sn : swa_snapshots_) if (sn) n += swa_ring_bytes();
         return n;
     }
     bool try_kv_bytes_allocated(size_t& out) const {
@@ -1007,9 +1043,11 @@ public:
         for (const auto& s : slots_) {
             for (const auto& p : s.pages) if (p) n += page_bytes();
             if (s.sink) n += sink_bytes();
+            if (s.swa_ring) n += swa_ring_bytes();
         }
         for (const auto& b : pool_blocks_) if (b) n += block_bytes();
         for (const auto& b : pool_sinks_) if (b) n += sink_bytes();
+        for (const auto& sn : swa_snapshots_) if (sn) n += swa_ring_bytes();
         out = n;
         return true;
     }
@@ -1089,6 +1127,9 @@ public:
         ngram_gate_.swap(new_ngram);
         pool_blocks_.swap(new_pool_blocks);
         pool_sinks_.swap(new_pool_sinks);
+        swa_snapshots_.clear();
+        swa_snapshots_.resize(swa_ring_active_ ? (size_t)num_snapshots : 0);
+        swa_snap_lru_.clear();
         vk_gpu_kv_len_ = 0;
         vk_gpu_kv_synced_len_ = 0;
         vk_gpu_kv_blocks_.clear();
@@ -1150,14 +1191,42 @@ public:
         s.external = true;
         s.table.assign(blocks, blocks + n);
     }
-    // The prefix KV (sink rows included) lives in the shared blocks, so boundary snapshots carry no state.
-    void save_boundary_snapshot(int /*slot_id*/, int /*snap_id*/) {}
-    void restore_boundary_snapshot(int /*slot_id*/, int /*snap_id*/) {}
+    // Save/restore per-slot SWA ring buffers at prefix checkpoints so RadixPrefixCache remains bit-exact.
+    void save_boundary_snapshot(int slot_id, int snap_id) {
+        if (!swa_ring_active_) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (slot_id < 0 || slot_id >= (int)slots_.size() || snap_id < 0 || snap_id >= (int)swa_snapshots_.size()) return;
+        const SlotKv& s = slots_[(size_t)slot_id];
+        if (!s.swa_ring) return;
+        const size_t bytes = swa_ring_bytes();
+        if (!swa_snapshots_[(size_t)snap_id]) {
+            constexpr size_t kMaxSwaSnaps = 4;
+            while (swa_snap_lru_.size() >= kMaxSwaSnaps) {
+                int evict = swa_snap_lru_.front();
+                swa_snap_lru_.erase(swa_snap_lru_.begin());
+                if (evict >= 0 && evict < (int)swa_snapshots_.size()) swa_snapshots_[(size_t)evict].reset();
+            }
+            swa_snapshots_[(size_t)snap_id].reset(new uint8_t[bytes]);
+            swa_snap_lru_.push_back(snap_id);
+        }
+        std::memcpy(swa_snapshots_[(size_t)snap_id].get(), s.swa_ring.get(), bytes);
+    }
+    void restore_boundary_snapshot(int slot_id, int snap_id) {
+        if (!swa_ring_active_) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (slot_id < 0 || slot_id >= (int)slots_.size() || snap_id < 0 || snap_id >= (int)swa_snapshots_.size()) return;
+        if (!swa_snapshots_[(size_t)snap_id]) return;
+        SlotKv& s = slots_[(size_t)slot_id];
+        const size_t bytes = swa_ring_bytes();
+        if (!s.swa_ring) s.swa_ring.reset(new uint8_t[bytes]);
+        std::memcpy(s.swa_ring.get(), swa_snapshots_[(size_t)snap_id].get(), bytes);
+    }
 
     // Copy of the first n_tokens cached positions of a slot (F16 sink rows + the KV pages that hold them).
     struct KvPrefixSnapshot {
         int n_tokens = 0;
         std::vector<uint8_t> sink;
+        std::vector<uint8_t> swa_ring;
         std::vector<std::vector<uint8_t>> pages;
     };
     KvPrefixSnapshot snapshot_prefix(int slot_id, int n_tokens) const {
@@ -1172,6 +1241,9 @@ public:
         KvPrefixSnapshot snap;
         snap.n_tokens = n_tokens;
         if (n_tokens > 0 && s.sink) snap.sink.assign(s.sink.get(), s.sink.get() + sink_bytes());
+        if (swa_ring_active_ && n_tokens > 0 && s.swa_ring) {
+            snap.swa_ring.assign(s.swa_ring.get(), s.swa_ring.get() + swa_ring_bytes());
+        }
         snap.pages.resize(n_pages);
         for (size_t i = 0; i < n_pages; ++i) {
             if (!s.pages[i]) throw std::runtime_error("GenericTransformerModel: snapshot_prefix over an unallocated page");
@@ -1195,6 +1267,10 @@ public:
         if (!snap.sink.empty()) {
             s.sink.reset(new uint8_t[sink_bytes()]);
             std::memcpy(s.sink.get(), snap.sink.data(), sink_bytes());
+        }
+        if (swa_ring_active_ && snap.swa_ring.size() == swa_ring_bytes() && !snap.swa_ring.empty()) {
+            s.swa_ring.reset(new uint8_t[swa_ring_bytes()]);
+            std::memcpy(s.swa_ring.get(), snap.swa_ring.data(), swa_ring_bytes());
         }
         s.pages.resize(snap.pages.size());
         for (size_t i = 0; i < snap.pages.size(); ++i) {
@@ -1266,7 +1342,8 @@ public:
         p.kv_format = kv_cache_type_name(kv_type);
         p.kv_bytes_per_token = per_tok;
         p.kv_compression_ratio = per_tok > 0.0 ? bf16_tok / per_tok : 0.0;
-        p.kv_total_mib = (double)num_kv_blocks * (double)(block_bytes() + (sink_tokens_ > 0 ? sink_bytes() : 0)) / kMiB;
+        p.kv_total_mib = ((double)num_kv_blocks * (double)(block_bytes() + (sink_tokens_ > 0 ? sink_bytes() : 0)) +
+                          (double)max_slots * (double)swa_ring_bytes()) / kMiB;
         p.weight_format = weight_types_summary();
         p.model_load_s = load_time_s_;
         p.cpu_threads = pool_.size();
@@ -1395,7 +1472,7 @@ public:
     bool export_prefix_to_ssd(int /*slot_id*/, const std::vector<int64_t>& tokens,
                               int num_blocks, const std::vector<int32_t>& phys_blocks, int snap_id) {
         std::lock_guard<std::mutex> lk(mu_);
-        if (!ssd_store_.enabled() || num_blocks <= 0 || snap_id < 0 || snap_id >= num_snapshots) return false;
+        if (swa_ring_active_ || !ssd_store_.enabled() || num_blocks <= 0 || snap_id < 0 || snap_id >= num_snapshots) return false;
         if ((int)phys_blocks.size() < num_blocks || (int)tokens.size() < num_blocks * kKvBlockSize) return false;
         const size_t blk_b = block_bytes();
         for (int b = 0; b < num_blocks; ++b) {
@@ -1437,7 +1514,7 @@ public:
     bool import_prefix_from_ssd(const std::vector<int64_t>& prompt_tokens,
                                 RadixPrefixCache& pcache, PrefixMatch& out_match) {
         std::lock_guard<std::mutex> lk(mu_);
-        if (!ssd_store_.enabled() || num_snapshots <= 0) return false;
+        if (swa_ring_active_ || !ssd_store_.enabled() || num_snapshots <= 0) return false;
         SsdKvPayload payload;
         if (!ssd_store_.load_longest_match(prompt_tokens, payload)) return false;
 
@@ -1704,7 +1781,8 @@ private:
     struct SlotKv {
         // Private mode: lazily allocated pages of kv_page_tokens positions.
         std::vector<std::unique_ptr<uint8_t[]>> pages;
-        std::unique_ptr<uint8_t[]> sink; // F16 rows of positions < sink_tokens_ (INT4 KV only)
+        std::unique_ptr<uint8_t[]> sink;     // F16 rows of positions < sink_tokens_ (INT4 KV only)
+        std::unique_ptr<uint8_t[]> swa_ring; // Fixed sliding_window_size ring buffer for SWA layers
         // Shared mode (set_slot_block_table): logical kKvBlockSize-token block i -> physical pool block table[i].
         bool external = false;
         std::vector<int32_t> table;
@@ -1746,6 +1824,14 @@ private:
     std::vector<SlotKv> slots_;
     std::vector<std::unique_ptr<uint8_t[]>> pool_blocks_; // [num_kv_blocks] shared blocks, lazily allocated
     std::vector<std::unique_ptr<uint8_t[]>> pool_sinks_;  // INT4: F16 sink rows of a block used as logical block 0
+    std::vector<std::unique_ptr<uint8_t[]>> swa_snapshots_; // per-checkpoint SWA ring snapshots (bounded LRU)
+    std::vector<int> swa_snap_lru_;
+    bool swa_ring_active_ = false;
+    int swa_ring_cap_ = 0;
+    int num_global_layers_ = 0;
+    int num_swa_layers_ = 0;
+    std::vector<uint8_t> kv_is_swa_layer_;
+    std::vector<int> kv_layer_slot_;
     uint64_t kv_private_budget_bytes_ = 0;                // strict ceiling on lazily allocated private KV pages
     std::array<uint8_t, 32> model_sha256_{};              // full 256-bit SHA-256 model + KV-config digest
     SsdPrefixCacheStore ssd_store_;
@@ -2357,7 +2443,8 @@ private:
 
     // ---- KV pages / shared blocks (same row layout: [layer][pos in unit][kv head] x {K row, V row}; MLA: 1 latent row) ----
     size_t unit_bytes(int tokens) const {
-        return (size_t)cfg.num_layers * (size_t)tokens * (size_t)kv_heads_eff_ * (k_row_bytes_ + v_row_bytes_);
+        const size_t paged_layers = swa_ring_active_ ? (size_t)num_global_layers_ : (size_t)cfg.num_layers;
+        return paged_layers * (size_t)tokens * (size_t)kv_heads_eff_ * (k_row_bytes_ + v_row_bytes_);
     }
     size_t page_bytes() const { return unit_bytes(kv_page_tokens); }
     size_t block_bytes() const { return unit_bytes(kKvBlockSize); }
@@ -2367,6 +2454,7 @@ private:
         SlotKv& s = slots_[(size_t)slot_id];
         s.pages.clear();
         s.sink.reset();
+        s.swa_ring.reset();
         if (slot_id < (int)slot_history_.size()) slot_history_[(size_t)slot_id].clear();
         if (slot_id < (int)draft_pos_.size()) draft_pos_[(size_t)slot_id] = 0;
         if (slot_id < (int)ngram_gate_.size()) ngram_gate_[(size_t)slot_id] = NgramGateState{};
@@ -2406,15 +2494,24 @@ private:
             uint8_t* sink = s.external ? pool_sinks_[(size_t)s.table[0]].get() : s.sink.get();
             return sink + idx * sink_row_bytes();
         }
+        const size_t pair_bytes = k_row_bytes_ + v_row_bytes_;
+        if (swa_ring_active_ && kv_is_swa_layer_[(size_t)layer]) {
+            const size_t idx = ((size_t)kv_layer_slot_[(size_t)layer] * (size_t)swa_ring_cap_ +
+                                (size_t)(pos % swa_ring_cap_)) * (size_t)kv_heads_eff_ + (size_t)head;
+            return s.swa_ring.get() + idx * pair_bytes + (kv ? k_row_bytes_ : 0);
+        }
         const int unit = s.external ? kKvBlockSize : kv_page_tokens;
         uint8_t* page = s.external ? pool_blocks_[(size_t)s.table[(size_t)(pos / unit)]].get()
                                    : s.pages[(size_t)(pos / unit)].get();
-        const size_t pair_bytes = k_row_bytes_ + v_row_bytes_;
-        const size_t idx = ((size_t)layer * (size_t)unit + (size_t)(pos % unit)) * (size_t)kv_heads_eff_ + (size_t)head;
+        const size_t l_idx = swa_ring_active_ ? (size_t)kv_layer_slot_[(size_t)layer] : (size_t)layer;
+        const size_t idx = (l_idx * (size_t)unit + (size_t)(pos % unit)) * (size_t)kv_heads_eff_ + (size_t)head;
         return page + idx * pair_bytes + (kv ? k_row_bytes_ : 0);
     }
     void ensure_pages(int slot, int last_pos) {
         SlotKv& s = slots_[(size_t)slot];
+        if (swa_ring_active_ && !s.swa_ring) {
+            s.swa_ring.reset(new uint8_t[swa_ring_bytes()]());
+        }
         if (s.external) {
             const size_t need = (size_t)(last_pos / kKvBlockSize) + 1;
             if (s.table.size() < need) {
@@ -3046,7 +3143,7 @@ private:
         return 1.0f / std::sqrt((float)cfg.head_dim);
     }
 
-    void attention(int layer, const int32_t* slots, const int32_t* pos, int T) {
+    void attention(int layer, const int32_t* slots, const int32_t* pos, int T, int t_off = 0) {
         const int Hq = cfg.num_heads, Hkv = cfg.num_kv_heads, hd = cfg.head_dim, G = Hq / Hkv;
         const float scale = effective_attn_scale();
         const float softcap = cfg.attn_logit_softcap;
@@ -3084,7 +3181,7 @@ private:
             auto& vrow = thr_vrow_[(size_t)tid];
             if (sc.size() < (size_t)G * (size_t)std::max(n, 1)) sc.resize((size_t)G * (size_t)std::max(n, 1));
             if (vrow.size() < (size_t)hd) vrow.resize((size_t)hd);
-            const float* qbase = q_.data() + (size_t)t * Hq * hd + (size_t)kvh * G * hd;
+            const float* qbase = q_.data() + (size_t)(t_off + t) * Hq * hd + (size_t)kvh * G * hd;
             auto& ml = thr_ml_[(size_t)tid];
             if (ml.size() < (size_t)G * 2) ml.resize((size_t)G * 2);
             float* mm = ml.data();
@@ -3101,7 +3198,7 @@ private:
                 }
             }
             float* out = nullptr;
-            float* att_out = att_.data() + (size_t)t * Hq * hd + (size_t)kvh * G * hd;
+            float* att_out = att_.data() + (size_t)(t_off + t) * Hq * hd + (size_t)kvh * G * hd;
             float* part = nsplit > 1 ? part_.data() + (size_t)task * part_stride : nullptr;
             for (int g = 0; g < G; ++g) {
                 out = part ? part + (size_t)g * (hd + 2) + 2 : att_out + (size_t)g * hd;
@@ -3144,7 +3241,7 @@ private:
                             const float* p = part_.data() + ((size_t)(t * Hkv + kvh) * nsplit + s) * part_stride + (size_t)g * (hd + 2);
                             if (p[1] > 0.0f) M = std::max(M, p[0]);
                         }
-                        float* out = att_.data() + (size_t)t * Hq * hd + ((size_t)kvh * G + g) * hd;
+                        float* out = att_.data() + (size_t)(t_off + t) * Hq * hd + ((size_t)kvh * G + g) * hd;
                         std::fill(out, out + hd, 0.0f);
                         double L = 0.0;
                         for (int s = 0; s < nsplit; ++s) {
@@ -3750,6 +3847,7 @@ private:
                     const std::vector<float>* bs[3] = {&L.bq, &L.bk, &L.bv};
                     project_group(3, W, ids, xn_.data(), T, D, ys, bs, pids);
                 }
+                const bool is_swa_ring_layer = swa_ring_active_ && kv_is_swa_layer_[(size_t)l];
                 for (int t = 0; t < T; ++t) {
                     const float* cs = active_cs.data() + (size_t)t * cfg.rope_dim;
                     for (int h = 0; h < Hq; ++h) {
@@ -3761,16 +3859,34 @@ private:
                         float* kh = k_.data() + (size_t)t * kvd + (size_t)h * hd;
                         if (!L.k_norm.empty()) rms_norm_row(kh, L.k_norm.data(), kh, hd, cfg.rms_eps, cfg.rms_weight_offset);
                         if (use_rope) RopeTable::apply(kh, cs, cfg.rope_dim, cfg.rope_neox);
-                        store_kv_row(kh, kv_row(slots[t], l, 0, pos[t], h), 0, pos[t]);
                         float* vh = v_.data() + (size_t)t * kvd + (size_t)h * hd;
                         if (cfg.v_norm_unweighted) rms_norm_row_unweighted(vh, vh, hd, cfg.rms_eps);
-                        store_kv_row(vh, kv_row(slots[t], l, 1, pos[t], h), 1, pos[t]);
+                        if (!is_swa_ring_layer) {
+                            store_kv_row(kh, kv_row(slots[t], l, 0, pos[t], h), 0, pos[t]);
+                            store_kv_row(vh, kv_row(slots[t], l, 1, pos[t], h), 1, pos[t]);
+                        }
                     }
                 }
             }
             auto t1 = clk::now();
             if (cfg.is_mla) {
                 attention_mla(l, slots, pos, T);
+            } else if (swa_ring_active_ && kv_is_swa_layer_[(size_t)l]) {
+                // Sub-batch KV store + attention so writes in [t0, t0+sub_T) never overwrite
+                // ring slots still needed by earlier queries in the same sub-batch.
+                const int step = std::max(1, swa_ring_cap_ - cfg.sliding_window_size + 1);
+                for (int t0 = 0; t0 < T; t0 += step) {
+                    const int sub_T = std::min(step, T - t0);
+                    for (int t = t0; t < t0 + sub_T; ++t) {
+                        for (int h = 0; h < Hkv; ++h) {
+                            const float* kh = k_.data() + (size_t)t * kvd + (size_t)h * hd;
+                            const float* vh = v_.data() + (size_t)t * kvd + (size_t)h * hd;
+                            store_kv_row(kh, kv_row(slots[t], l, 0, pos[t], h), 0, pos[t]);
+                            store_kv_row(vh, kv_row(slots[t], l, 1, pos[t], h), 1, pos[t]);
+                        }
+                    }
+                    attention(l, slots + t0, pos + t0, sub_T, t0);
+                }
             } else {
                 attention(l, slots, pos, T);
             }

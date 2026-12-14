@@ -6821,8 +6821,14 @@ static void test_gemma_3_4_5_gguf_support() {
         EXPECT_TRUE(std::fabs(m.cfg.final_logit_softcap - R.final_softcap) < 1e-5f);
         EXPECT_TRUE(std::fabs(m.cfg.final_logit_softcapping) < 1e-6f);
 
-        const std::vector<int32_t> toks = e7::test_tokens(6, R.nV, 707);
+        const std::vector<int32_t> toks = e7::test_tokens(16, R.nV, 707);
         const std::vector<double> ref = ref_gemma_forward(R, toks);
+
+        // SWA ring-buffer KV cache: hybrid SWA+Global models page only global layers
+        // (1 of 2 layers here -> 2x paged KV reduction; 6 of 34 on Gemma 3 4B -> 5.7x reduction).
+        EXPECT_TRUE(m.swa_ring_bytes() > 0);
+        const size_t full_f16_per_tok = (size_t)R.L * (size_t)R.Hkv * (size_t)R.hd * 2 * 2;
+        EXPECT_TRUE(m.kv_bytes_per_token() <= full_f16_per_tok / 2);
 
         std::vector<float> all_logits;
         m.forward_all_logits(toks.data(), (int)toks.size(), 0, all_logits, 0);
@@ -6845,6 +6851,21 @@ static void test_gemma_3_4_5_gguf_support() {
         for (int t = 0; t < (int)toks.size(); ++t) {
             std::vector<float> step_logits;
             m.forward_logits(&toks[(size_t)t], 1, t, step_logits, 1);
+            EXPECT_EQ(e7::argmax_n(step_logits.data(), R.nV),
+                      e7::argmax_n(all_logits.data() + (size_t)t * R.V, R.nV));
+        }
+
+        // Verify SWA ring-buffer prefix snapshot/restore past the sliding-window boundary (pos 8 > sw_size 4).
+        m.reset_cache(0);
+        m.reset_cache(1);
+        std::vector<float> pre_logits;
+        m.forward_logits(toks.data(), 8, 0, pre_logits, 0);
+        auto snap = m.snapshot_prefix(0, 8);
+        m.restore_prefix(1, snap);
+        for (int t = 8; t < (int)toks.size(); ++t) {
+            std::vector<float> step_logits;
+            m.forward_logits(&toks[(size_t)t], 1, t, step_logits, 1);
+            EXPECT_TRUE(e7::cosine(step_logits.data(), all_logits.data() + (size_t)t * R.V, R.nV) > 0.9999);
             EXPECT_EQ(e7::argmax_n(step_logits.data(), R.nV),
                       e7::argmax_n(all_logits.data() + (size_t)t * R.V, R.nV));
         }

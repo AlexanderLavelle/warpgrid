@@ -205,6 +205,8 @@ class WarpGridLanService : Service() {
         }
 
         WarpGridNative.nativeClearMemoryPressure()
+        val spillDir = java.io.File(cacheDir, "kv_spill").apply { mkdirs() }
+        WarpGridNative.nativeSetKvSpillDir(spillDir.absolutePath, 4.0)
         lastStatusMessage.set("Loading model...")
 
         val loadRc = WarpGridNative.nativeLoadModel(modelPath, maxSeq, threads, useVulkan, kvQ8)

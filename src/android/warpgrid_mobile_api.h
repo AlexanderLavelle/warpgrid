@@ -116,6 +116,9 @@ WG_MOBILE_API void wg_mobile_set_thermal_state(int android_thermal_status);
 
 WG_MOBILE_API void wg_mobile_set_memory_budget_override(uint64_t budget_bytes);
 
+// Configure optional flash/UFS KV prefix spill directory (--ssd-cache) for mobile runtimes.
+WG_MOBILE_API void wg_mobile_set_kv_spill_dir(const char* dir_path, double max_gb);
+
 WG_MOBILE_API const char* wg_mobile_probe_litert_npu(const char* runtime_lib_path,
                                                      const char* dispatch_dir);
 
@@ -605,6 +608,8 @@ struct MobileEngine {
     std::atomic<int> thermal_state{static_cast<int>(ink::MobileThermalState::Nominal)};
     std::atomic<int> memory_pressure{static_cast<int>(ink::MobileMemoryPressure::Normal)};
     std::atomic<uint64_t> budget_override_bytes{0};
+    std::string kv_spill_dir;
+    double kv_spill_max_gb = 0.0;
     ink::MobilePlatform detected_platform{ink::MobilePlatform::Unknown};
 
     std::shared_ptr<LoadedModel> active_model;
@@ -1071,6 +1076,13 @@ WG_MOBILE_API int wg_mobile_load_model(const char* model_path,
             // Honor eff_seq already approved by plan_mobile_memory without double-shrinking
             // via kv_pool_max_bytes on Gemma 3/4/5 sliding-window layer tables.
             m->kv_pool_max_bytes = 0;
+            {
+                std::lock_guard<std::mutex> slk(eng.mu);
+                if (!eng.kv_spill_dir.empty() && eng.kv_spill_max_gb > 0.0) {
+                    m->ssd_cache_dir = eng.kv_spill_dir;
+                    m->ssd_cache_gb = eng.kv_spill_max_gb;
+                }
+            }
             m->load(resolved_path, eff_seq, eff_chunk, 1);
             return m;
         };
@@ -1854,6 +1866,13 @@ WG_MOBILE_API void wg_mobile_set_thermal_state(int android_thermal_status) {
 
 WG_MOBILE_API void wg_mobile_set_memory_budget_override(uint64_t budget_bytes) {
     warpgrid::mobile::detail::engine().budget_override_bytes.store(budget_bytes, std::memory_order_release);
+}
+
+WG_MOBILE_API void wg_mobile_set_kv_spill_dir(const char* dir_path, double max_gb) {
+    auto& eng = warpgrid::mobile::detail::engine();
+    std::lock_guard<std::mutex> lk(eng.mu);
+    eng.kv_spill_dir = (dir_path && dir_path[0]) ? std::string(dir_path) : std::string();
+    eng.kv_spill_max_gb = (max_gb > 0.0) ? max_gb : 0.0;
 }
 
 WG_MOBILE_API const char* wg_mobile_probe_litert_npu(const char* runtime_lib_path,

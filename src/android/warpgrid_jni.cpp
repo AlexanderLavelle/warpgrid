@@ -298,4 +298,17 @@ Java_com_warpgrid_android_WarpGridNative_nativeProbeLiteRtNpu(JNIEnv* env,
         dispatch_dir != nullptr ? dir_utf8.c_str() : nullptr));
 }
 
+JNIEXPORT void JNICALL
+Java_com_warpgrid_android_WarpGridNative_nativeSetKvSpillDir(JNIEnv* env,
+                                                             jobject,
+                                                             jstring dir_path,
+                                                             jdouble max_gb) {
+    std::string dir_utf8;
+    if (dir_path != nullptr && jstring_to_utf8(env, dir_path, dir_utf8)) {
+        wg_mobile_set_kv_spill_dir(dir_utf8.c_str(), static_cast<double>(max_gb));
+    } else {
+        wg_mobile_set_kv_spill_dir(nullptr, 0.0);
+    }
+}
+
 }  // extern "C"

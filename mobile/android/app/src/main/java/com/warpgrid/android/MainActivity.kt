@@ -609,7 +609,7 @@ class MainActivity : AppCompatActivity() {
             ).apply { bottomMargin = dp(8) }
         }
         ctxChipButtons.clear()
-        for ((idx, preset) in listOf("4096" to "4K", "8192" to "8K", "16384" to "16K", "32768" to "32K").withIndex()) {
+        for ((idx, preset) in listOf("8192" to "8K", "16384" to "16K", "32768" to "32K", "131072" to "128K").withIndex()) {
             val chip = TextView(this).apply {
                 text = preset.second
                 textSize = 11.5f

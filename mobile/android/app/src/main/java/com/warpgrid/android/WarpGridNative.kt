@@ -49,4 +49,5 @@ object WarpGridNative {
     external fun nativeSetThermalState(thermalStatus: Int)
     external fun nativeSetMemoryBudgetOverride(budgetBytes: Long)
     external fun nativeProbeLiteRtNpu(runtimeLibPath: String?, dispatchDir: String?): String
+    external fun nativeSetKvSpillDir(dirPath: String?, maxGb: Double)
 }

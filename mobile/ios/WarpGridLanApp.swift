@@ -578,7 +578,7 @@ struct WarpGridLanApp: App {
             }
 
             HStack(spacing: 6) {
-                ForEach([("4K", "4096"), ("8K", "8192"), ("16K", "16384"), ("32K", "32768")], id: \.0) { label, val in
+                ForEach([("8K", "8192"), ("16K", "16384"), ("32K", "32768"), ("128K", "131072")], id: \.0) { label, val in
                     Button {
                         controller.maxSeqText = val
                     } label: {
