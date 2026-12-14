@@ -966,7 +966,22 @@ WG_MOBILE_API int wg_mobile_load_model(const char* model_path,
             const int emb = static_cast<int>(g_peek.arch_int("embedding_length", 0));
             int hdim = static_cast<int>(g_peek.arch_int("attention.key_length", 0));
             if (hdim <= 0 && n_heads > 0 && emb > 0) hdim = emb / n_heads;
-            if (n_layers > 0) plan_in.n_layers = n_layers;
+            if (n_layers > 0) {
+                // Account for sliding-window attention (e.g. Gemma 3/4 5:1 local:global ratio):
+                // local layers cap KV at sliding_window tokens instead of full max_seq.
+                const int sw = static_cast<int>(g_peek.arch_int("attention.sliding_window", 0));
+                const std::string arch_str = g_peek.arch();
+                const bool is_gemma_swa = (sw > 0 && req_seq > sw &&
+                                           (arch_str == "gemma3" || arch_str == "gemma4" || arch_str == "gemma5"));
+                if (is_gemma_swa) {
+                    const int global_layers = std::max(1, n_layers / 6);
+                    const int local_layers = std::max(0, n_layers - global_layers);
+                    const int local_equiv = std::max(1, (local_layers * sw + req_seq - 1) / req_seq);
+                    plan_in.n_layers = std::min(n_layers, global_layers + local_equiv);
+                } else {
+                    plan_in.n_layers = n_layers;
+                }
+            }
             if (n_heads > 0) plan_in.num_q_heads = n_heads;
             if (n_kv_heads > 0) plan_in.num_kv_heads = n_kv_heads;
             if (hdim > 0) plan_in.head_dim = hdim;
