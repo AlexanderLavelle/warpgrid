@@ -23,7 +23,7 @@ private enum WGPalette {
 final class WarpGridLanController: ObservableObject {
     @Published var modelPath: String = ""
     @Published var portText: String = "8000"
-    @Published var maxSeqText: String = "8192"
+    @Published var maxSeqText: String = "16384"
     @Published var maxSlots: Int = 2
     @Published var isRunning: Bool = false
     @Published var isLoading: Bool = false
@@ -362,21 +362,22 @@ private struct WGCard<Content: View>: View {
     @ViewBuilder let content: Content
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 6) {
             Text(title.uppercased())
                 .font(.caption2.weight(.bold))
-                .tracking(1.1)
+                .tracking(1.0)
                 .foregroundColor(WGPalette.textMuted)
             content
         }
-        .padding(16)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(WGPalette.card)
         .overlay(
-            RoundedRectangle(cornerRadius: 16)
+            RoundedRectangle(cornerRadius: 14)
                 .stroke(WGPalette.cardBorder, lineWidth: 1)
         )
-        .cornerRadius(16)
+        .cornerRadius(14)
     }
 }
 
@@ -392,15 +393,15 @@ struct WarpGridLanApp: App {
             ZStack {
                 WGPalette.bg.ignoresSafeArea()
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 8) {
                         headerView
                         kpiRow
                         runtimeCard
                         endpointCard
                         controlsCard
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 18)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
                 }
             }
             .preferredColorScheme(.dark)
@@ -413,34 +414,30 @@ struct WarpGridLanApp: App {
     }
 
     private var headerView: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 10) {
-                        CgLabDiamondMark(size: 34)
-                        Text("WarpGrid")
-                            .font(.system(size: 28, weight: .bold))
-                            .foregroundColor(WGPalette.textPrimary)
-                    }
-                    Text("Mobile LAN OpenAI Runtime")
-                        .font(.subheadline)
-                        .foregroundColor(WGPalette.textSecondary)
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 8) {
+                    CgLabDiamondMark(size: 28)
+                    Text("WarpGrid")
+                        .font(.system(size: 22, weight: .bold))
+                        .foregroundColor(WGPalette.textPrimary)
                 }
-                Spacer()
-                Text(controller.isRunning ? "● LIVE" : (controller.isLoading ? "● LOADING" : "● IDLE"))
-                    .font(.caption.weight(.bold))
-                    .foregroundColor(controller.isRunning ? WGPalette.emerald : (controller.isLoading ? WGPalette.amber : WGPalette.textSecondary))
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(controller.isRunning ? WGPalette.emerald.opacity(0.16) : WGPalette.card)
-                    .overlay(
-                        Capsule().stroke(controller.isRunning ? WGPalette.emerald : WGPalette.cardBorder, lineWidth: 1)
-                    )
-                    .clipShape(Capsule())
+                Text("\(UIDevice.current.name) • iOS \(UIDevice.current.systemVersion)\(controller.modelName.isEmpty ? "" : " • " + controller.modelName)")
+                    .font(.caption2)
+                    .foregroundColor(WGPalette.cyan)
+                    .lineLimit(1)
             }
-            Text("\(UIDevice.current.name) • iOS \(UIDevice.current.systemVersion) • \(controller.modelName.isEmpty ? "No model loaded" : controller.modelName)")
-                .font(.caption)
-                .foregroundColor(WGPalette.cyan)
+            Spacer()
+            Text(controller.isRunning ? "● LIVE" : (controller.isLoading ? "● LOADING" : "● IDLE"))
+                .font(.caption2.weight(.bold))
+                .foregroundColor(controller.isRunning ? WGPalette.emerald : (controller.isLoading ? WGPalette.amber : WGPalette.textSecondary))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(controller.isRunning ? WGPalette.emerald.opacity(0.16) : WGPalette.card)
+                .overlay(
+                    Capsule().stroke(controller.isRunning ? WGPalette.emerald : WGPalette.cardBorder, lineWidth: 1)
+                )
+                .clipShape(Capsule())
         }
     }
 
@@ -453,13 +450,13 @@ struct WarpGridLanApp: App {
     }
 
     private func kpiTile(label: String, value: String, unit: String, accent: Color) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 2) {
             Text(label)
                 .font(.caption2.weight(.bold))
                 .tracking(0.8)
                 .foregroundColor(WGPalette.textMuted)
             Text(value)
-                .font(.system(size: 20, weight: .bold, design: .monospaced))
+                .font(.system(size: 18, weight: .bold, design: .monospaced))
                 .foregroundColor(accent)
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
@@ -467,11 +464,12 @@ struct WarpGridLanApp: App {
                 .font(.caption2)
                 .foregroundColor(WGPalette.textSecondary)
         }
-        .padding(12)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(WGPalette.card)
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(WGPalette.cardBorder, lineWidth: 1))
-        .cornerRadius(14)
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(WGPalette.cardBorder, lineWidth: 1))
+        .cornerRadius(12)
     }
 
     private var runtimeCard: some View {
@@ -542,51 +540,44 @@ struct WarpGridLanApp: App {
 
     private var controlsCard: some View {
         WGCard(title: "Model & Server") {
-            TextField("GGUF model path", text: $controller.modelPath)
-                .font(.caption.monospaced())
-                .foregroundColor(WGPalette.textPrimary)
-                .autocapitalization(.none)
-                .disableAutocorrection(true)
-                .padding(10)
-                .background(WGPalette.inputBg)
-                .overlay(RoundedRectangle(cornerRadius: 10).stroke(WGPalette.cardBorder, lineWidth: 1))
-                .cornerRadius(10)
-
-            Button {
-                showImporter = true
-            } label: {
-                Text("Import GGUF from Files...")
-                    .font(.caption.weight(.semibold))
-                    .foregroundColor(WGPalette.cyan)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 9)
-                    .background(WGPalette.cyan.opacity(0.12))
-                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(WGPalette.cyan.opacity(0.35), lineWidth: 1))
-                    .cornerRadius(10)
-            }
-
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Port").font(.caption2).foregroundColor(WGPalette.textSecondary)
-                    TextField("8000", text: $controller.portText)
-                        .keyboardType(.numberPad)
-                        .font(.subheadline.monospaced())
-                        .padding(10)
-                        .background(WGPalette.inputBg)
-                        .cornerRadius(10)
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Max Context").font(.caption2).foregroundColor(WGPalette.textSecondary)
-                    TextField("8192", text: $controller.maxSeqText)
-                        .keyboardType(.numberPad)
-                        .font(.subheadline.monospaced())
-                        .padding(10)
-                        .background(WGPalette.inputBg)
-                        .cornerRadius(10)
-                }
+            HStack(spacing: 6) {
+                TextField("GGUF model path", text: $controller.modelPath)
+                    .font(.caption.monospaced())
+                    .foregroundColor(WGPalette.textPrimary)
+                    .autocapitalization(.none)
+                    .disableAutocorrection(true)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(WGPalette.inputBg)
+                    .overlay(RoundedRectangle(cornerRadius: 9).stroke(WGPalette.cardBorder, lineWidth: 1))
+                    .cornerRadius(9)
+                pillButton("Import") { showImporter = true }
             }
 
             HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Port").font(.caption2).foregroundColor(WGPalette.textSecondary)
+                    TextField("8000", text: $controller.portText)
+                        .keyboardType(.numberPad)
+                        .font(.caption.monospaced())
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(WGPalette.inputBg)
+                        .cornerRadius(9)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Max Context").font(.caption2).foregroundColor(WGPalette.textSecondary)
+                    TextField("16384", text: $controller.maxSeqText)
+                        .keyboardType(.numberPad)
+                        .font(.caption.monospaced())
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(WGPalette.inputBg)
+                        .cornerRadius(9)
+                }
+            }
+
+            HStack(spacing: 6) {
                 ForEach([("4K", "4096"), ("8K", "8192"), ("16K", "16384"), ("32K", "32768")], id: \.0) { label, val in
                     Button {
                         controller.maxSeqText = val
@@ -595,14 +586,14 @@ struct WarpGridLanApp: App {
                             .font(.caption2.weight(.bold))
                             .foregroundColor(controller.maxSeqText == val ? WGPalette.bg : WGPalette.cyan)
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 7)
+                            .padding(.vertical, 6)
                             .background(controller.maxSeqText == val ? WGPalette.cyan : WGPalette.inputBg)
                             .cornerRadius(8)
                     }
                 }
             }
 
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 ForEach([("1 Slot", 1), ("2 Slots", 2), ("4 Slots", 4)], id: \.1) { label, val in
                     Button {
                         controller.maxSlots = val
@@ -611,7 +602,7 @@ struct WarpGridLanApp: App {
                             .font(.caption2.weight(.bold))
                             .foregroundColor(controller.maxSlots == val ? WGPalette.bg : WGPalette.cyan)
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 7)
+                            .padding(.vertical, 6)
                             .background(controller.maxSlots == val ? WGPalette.cyan : WGPalette.inputBg)
                             .cornerRadius(8)
                     }
@@ -622,14 +613,14 @@ struct WarpGridLanApp: App {
                 if controller.isRunning { controller.stopServer() } else { controller.startServer() }
             } label: {
                 Text(controller.isRunning ? "Stop LAN Server" : "Start LAN Server (0.0.0.0)")
-                    .font(.headline.weight(.bold))
+                    .font(.subheadline.weight(.bold))
                     .foregroundColor(controller.isRunning ? .white : Color(red: 4/255, green: 17/255, blue: 11/255))
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 14)
+                    .padding(.vertical, 11)
                     .background(controller.isRunning ? WGPalette.red : WGPalette.emerald)
-                    .cornerRadius(12)
+                    .cornerRadius(11)
             }
-            .padding(.top, 4)
+            .padding(.top, 2)
         }
     }
 

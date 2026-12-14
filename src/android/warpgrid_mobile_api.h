@@ -1059,7 +1059,13 @@ WG_MOBILE_API int wg_mobile_load_model(const char* model_path,
             m->quiet = true;
             m->kv_type = kv_type;
             m->n_threads = (threads > 0) ? threads : 0;
+#if defined(__ANDROID__)
+            // Android dynamically adjusts per-process cpusets (/background, /foreground, /top-app).
+            // Hard-pinning worker threads risks trapping them on LITTLE cores or stale masks.
+            m->cpu_pin = false;
+#else
             m->cpu_pin = true;
+#endif
             m->use_vulkan = enable_vk;
             m->ram_budget_gb = static_cast<double>(mem_plan.safe_budget_bytes) / 1e9;
             // Honor eff_seq already approved by plan_mobile_memory without double-shrinking

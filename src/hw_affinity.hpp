@@ -320,7 +320,11 @@ inline CpuTopology classify_cpu_topology(std::vector<CpuCoreInfo> raw_cores) {
     std::set<std::tuple<int, int, int>> p_phys_seen, e_phys_seen;
     for (const auto& c : raw_cores) {
         node_set.insert(c.numa_node);
-        const auto pkey = std::make_tuple(c.socket_id, c.numa_node, c.physical_core_id >= 0 ? c.physical_core_id : c.cpu_id);
+        // On ARM64 Linux (big.LITTLE / Prime+Big+Little), topology/core_id is often per-cluster
+        // (e.g. 0,1 on Little; 0,1,2,3 on Big; 0 on Prime). Only deduplicate by physical_core_id
+        // when SMT siblings actually exist; otherwise each logical CPU is its own physical core.
+        const int phys_key_id = (c.smt_siblings > 1 && c.physical_core_id >= 0) ? c.physical_core_id : c.cpu_id;
+        const auto pkey = std::make_tuple(c.socket_id, c.numa_node, phys_key_id);
         if (c.tier == CoreTier::Performance) {
             p_phys_seen.insert(pkey);
             if (c.is_smt_primary) pp_by_node[c.numa_node].push_back(c.cpu_id);
@@ -401,6 +405,7 @@ inline const CpuTopology& host_cpu_topology() {
     static const CpuTopology kTopo = []() -> CpuTopology {
         std::vector<CpuCoreInfo> raw;
 #if defined(__linux__)
+#if !defined(__ANDROID__)
         int allowed_cpus = CPU_SETSIZE;
         cpu_set_t* allowed_set = nullptr;
         size_t allowed_size = 0;
@@ -421,6 +426,7 @@ inline const CpuTopology& host_cpu_topology() {
             if (err != EINVAL) break;
             allowed_cpus *= 2;
         }
+#endif
 
         const std::string base = "/sys/devices/system/cpu";
         DIR* dir = opendir(base.c_str());
@@ -431,7 +437,9 @@ inline const CpuTopology& host_cpu_topology() {
                 char* end = nullptr;
                 long cid = std::strtol(nm + 3, &end, 10);
                 if (!end || *end != '\0' || cid < 0 || cid >= 65536) continue;
+#if !defined(__ANDROID__)
                 if (have_affinity && (cid >= allowed_cpus || !CPU_ISSET_S(static_cast<size_t>(cid), allowed_size, allowed_set))) continue;
+#endif
 
                 const std::string cdir = base + "/" + nm;
                 uint64_t onl = 1;
@@ -499,7 +507,9 @@ inline const CpuTopology& host_cpu_topology() {
             }
             closedir(dir);
         }
+#if !defined(__ANDROID__)
         if (allowed_set) CPU_FREE(allowed_set);
+#endif
 #endif
         return classify_cpu_topology(std::move(raw));
     }();

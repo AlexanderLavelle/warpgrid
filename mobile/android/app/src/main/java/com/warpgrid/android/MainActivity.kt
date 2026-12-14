@@ -87,6 +87,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var slotsBtn1: TextView
     private lateinit var slotsBtn2: TextView
     private lateinit var slotsBtn4: TextView
+    private val ctxChipButtons = mutableListOf<Pair<String, TextView>>()
 
     private var backendMode = BackendMode.AUTO
     private var maxSlots = 2
@@ -129,23 +130,23 @@ class MainActivity : AppCompatActivity() {
     private fun makeCard(): LinearLayout {
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundedBg(cCard, 16, cCardBorder, 1)
-            setPadding(dp(16), dp(14), dp(16), dp(14))
+            background = roundedBg(cCard, 15, cCardBorder, 1)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(12) }
+            ).apply { bottomMargin = dp(11) }
         }
     }
 
     private fun makeSectionLabel(text: String): TextView {
         return TextView(this).apply {
             this.text = text.uppercase()
-            textSize = 11f
+            textSize = 10.5f
             setTextColor(cTextMuted)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             letterSpacing = 0.08f
-            setPadding(0, 0, 0, dp(8))
+            setPadding(0, 0, 0, dp(7))
         }
     }
 
@@ -154,11 +155,11 @@ class MainActivity : AppCompatActivity() {
             hint = hintText
             setHintTextColor(cTextMuted)
             setTextColor(cTextPrimary)
-            textSize = 14f
+            textSize = 13.5f
             inputType = type
             isSingleLine = true
             background = roundedBg(cInput, 10, cInputBorder, 1)
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setPadding(dp(11), dp(9), dp(11), dp(9))
             setText(initial)
         }
     }
@@ -166,12 +167,12 @@ class MainActivity : AppCompatActivity() {
     private fun makePillButton(label: String, onClick: () -> Unit): TextView {
         return TextView(this).apply {
             text = label
-            textSize = 12f
+            textSize = 11.5f
             setTextColor(cCyan)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             gravity = Gravity.CENTER
             background = roundedBg(Color.parseColor("#162338"), 8, Color.parseColor("#2A446B"), 1)
-            setPadding(dp(12), dp(7), dp(12), dp(7))
+            setPadding(dp(11), dp(7), dp(11), dp(7))
             setOnClickListener { onClick() }
         }
     }
@@ -267,7 +268,7 @@ class MainActivity : AppCompatActivity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(cBg)
-            setPadding(dp(16), dp(20), dp(16), dp(28))
+            setPadding(dp(15), dp(14), dp(15), dp(16))
         }
 
         // 1. Header row
@@ -277,7 +278,7 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(6) }
+            ).apply { bottomMargin = dp(8) }
         }
         val titleCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -288,39 +289,18 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
         }
         val logoView = CgLabDiamondView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply {
-                marginEnd = dp(10)
+            layoutParams = LinearLayout.LayoutParams(dp(32), dp(32)).apply {
+                marginEnd = dp(9)
             }
         }
         val title = TextView(this).apply {
             text = "WarpGrid"
-            textSize = 26f
+            textSize = 24f
             setTextColor(cTextPrimary)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         }
         brandRow.addView(logoView)
         brandRow.addView(title)
-        val subtitle = TextView(this).apply {
-            text = "Mobile LAN OpenAI Runtime"
-            textSize = 13f
-            setTextColor(cTextSecondary)
-            setPadding(0, dp(2), 0, 0)
-        }
-        titleCol.addView(brandRow)
-        titleCol.addView(subtitle)
-
-        statusBadge = TextView(this).apply {
-            text = "● IDLE"
-            textSize = 12f
-            setTextColor(cTextSecondary)
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            background = roundedBg(Color.parseColor("#1E293B"), 20, cCardBorder, 1)
-            setPadding(dp(12), dp(6), dp(12), dp(6))
-        }
-        headerRow.addView(titleCol)
-        headerRow.addView(statusBadge)
-        root.addView(headerRow)
-
         val socLabel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && Build.SOC_MODEL.isNotBlank()) {
             "${Build.MODEL} • ${Build.SOC_MODEL}"
         } else {
@@ -328,14 +308,24 @@ class MainActivity : AppCompatActivity() {
         }
         hwChipText = TextView(this).apply {
             text = "$socLabel • Android ${Build.VERSION.RELEASE}"
-            textSize = 12f
+            textSize = 11f
             setTextColor(cCyan)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(14) }
+            setPadding(0, dp(2), 0, 0)
         }
-        root.addView(hwChipText)
+        titleCol.addView(brandRow)
+        titleCol.addView(hwChipText)
+
+        statusBadge = TextView(this).apply {
+            text = "● IDLE"
+            textSize = 11f
+            setTextColor(cTextSecondary)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            background = roundedBg(Color.parseColor("#1E293B"), 18, cCardBorder, 1)
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+        }
+        headerRow.addView(titleCol)
+        headerRow.addView(statusBadge)
+        root.addView(headerRow)
 
         // 2. Hero KPI Strip (3 cards)
         val kpiRow = LinearLayout(this).apply {
@@ -343,34 +333,37 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(12) }
+            ).apply {
+                topMargin = dp(4)
+                bottomMargin = dp(8)
+            }
         }
         fun makeKpiTile(label: String, unit: String, accentColor: Int, marginEndDp: Int): Pair<LinearLayout, TextView> {
             val tile = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                background = roundedBg(cCard, 14, cCardBorder, 1)
-                setPadding(dp(12), dp(12), dp(12), dp(12))
+                background = roundedBg(cCard, 12, cCardBorder, 1)
+                setPadding(dp(10), dp(8), dp(10), dp(8))
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                     marginEnd = dp(marginEndDp)
                 }
             }
             val lbl = TextView(this).apply {
                 text = label
-                textSize = 10f
+                textSize = 9.5f
                 setTextColor(cTextMuted)
                 typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
                 letterSpacing = 0.06f
             }
             val valTv = TextView(this).apply {
                 text = "0.0"
-                textSize = 20f
+                textSize = 18f
                 setTextColor(accentColor)
                 typeface = Typeface.MONOSPACE
-                setPadding(0, dp(4), 0, dp(1))
+                setPadding(0, dp(2), 0, 0)
             }
             val unitTv = TextView(this).apply {
                 text = unit
-                textSize = 11f
+                textSize = 10f
                 setTextColor(cTextSecondary)
             }
             tile.addView(lbl)
@@ -398,39 +391,39 @@ class MainActivity : AppCompatActivity() {
             progress = 0
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(8)
-            ).apply { bottomMargin = dp(8) }
+                dp(6)
+            ).apply { bottomMargin = dp(5) }
         }
         memDetailText = TextView(this).apply {
-            text = "RSS: 0 MB • KV: 0 MB • Avail RAM: -- MB"
-            textSize = 12f
+            text = "RSS: 0 MB • KV: 0 MB • Avail: -- MB"
+            textSize = 11f
             setTextColor(cTextSecondary)
             typeface = Typeface.MONOSPACE
-            setPadding(0, 0, 0, dp(10))
+            setPadding(0, 0, 0, dp(6))
         }
         val pillRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         backendPillText = TextView(this).apply {
             text = "Backend: idle"
-            textSize = 11f
+            textSize = 10.5f
             setTextColor(cTextPrimary)
-            background = roundedBg(Color.parseColor("#1B2638"), 8, cCardBorder, 1)
-            setPadding(dp(10), dp(5), dp(10), dp(5))
+            background = roundedBg(Color.parseColor("#1B2638"), 7, cCardBorder, 1)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { marginEnd = dp(8) }
+            ).apply { marginEnd = dp(6) }
         }
         tpuPillText = TextView(this).apply {
             text = tpuSummary
-            textSize = 11f
+            textSize = 10.5f
             setTextColor(if (tpuDetected) cEmerald else cTextSecondary)
             background = roundedBg(
                 if (tpuDetected) Color.parseColor("#0D2B24") else Color.parseColor("#1B2638"),
-                8,
+                7,
                 if (tpuDetected) cEmerald else cCardBorder,
                 1
             )
-            setPadding(dp(10), dp(5), dp(10), dp(5))
+            setPadding(dp(8), dp(4), dp(8), dp(4))
         }
         pillRow.addView(backendPillText)
         pillRow.addView(tpuPillText)
@@ -449,16 +442,17 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(8) }
+            ).apply { bottomMargin = dp(6) }
         }
         lanUrlText = TextView(this).apply {
             text = "LAN URL: (Idle)"
-            textSize = 13f
+            textSize = 11.5f
             setTextColor(cTextPrimary)
             typeface = Typeface.MONOSPACE
+            isSingleLine = true
             ellipsize = TextUtils.TruncateAt.MIDDLE
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(8)
+                marginEnd = dp(6)
             }
         }
         val copyUrlBtn = makePillButton("Copy URL") { copyToClipboard("WarpGrid LAN URL", WarpGridLanService.activeLanUrl.get()) }
@@ -472,11 +466,12 @@ class MainActivity : AppCompatActivity() {
         }
         apiKeyText = TextView(this).apply {
             text = "API Key: (generated on start)"
-            textSize = 12f
+            textSize = 11.5f
             setTextColor(cTextSecondary)
             typeface = Typeface.MONOSPACE
+            maxLines = 2
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(8)
+                marginEnd = dp(6)
             }
         }
         toggleKeyBtn = makePillButton("Hide") {
@@ -502,51 +497,45 @@ class MainActivity : AppCompatActivity() {
 
         val defaultModelDir = getExternalFilesDir("models") ?: filesDir
         defaultModelDir.mkdirs()
-        modelPathInput = makeInput(
-            "GGUF model path",
-            File(defaultModelDir, "gemma-3-4b-it-q4_k_m.gguf").absolutePath,
-            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-        ).apply {
+        val modelRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(8) }
         }
-        cfgCard.addView(modelPathInput)
-
-        val importBtn = makePillButton("Import GGUF Model from Files...") {
-            pickModelLauncher.launch(arrayOf("*/*"))
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(12) }
+        modelPathInput = makeInput(
+            "GGUF model path",
+            File(defaultModelDir, "gemma-3-4b-it-q4_k_m.gguf").absolutePath,
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(6)
+            }
         }
-        cfgCard.addView(importBtn)
+        val importBtn = makePillButton("Import") {
+            pickModelLauncher.launch(arrayOf("*/*"))
+        }
+        modelRow.addView(modelPathInput)
+        modelRow.addView(importBtn)
+        cfgCard.addView(modelRow)
 
         // Backend segmented picker: Auto (Fastest) | CPU (i8mm) | Vulkan GPU
-        val segLabel = TextView(this).apply {
-            text = if (isPowerVrGpu) "Backend (Auto uses CPU i8mm on Tensor/PowerVR)" else "Backend"
-            textSize = 11f
-            setTextColor(cTextSecondary)
-            setPadding(0, 0, 0, dp(6))
-        }
-        cfgCard.addView(segLabel)
-
         val segRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(12) }
+            ).apply { bottomMargin = dp(8) }
         }
         fun makeSegChip(label: String, mode: BackendMode, marginEndDp: Int): TextView {
             return TextView(this).apply {
                 text = label
-                textSize = 12f
+                textSize = 11.5f
                 gravity = Gravity.CENTER
                 typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-                setPadding(dp(8), dp(9), dp(8), dp(9))
+                setPadding(dp(6), dp(7), dp(6), dp(7))
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                     marginEnd = dp(marginEndDp)
                 }
@@ -571,7 +560,7 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(8) }
+            ).apply { bottomMargin = dp(6) }
         }
         val portCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -581,9 +570,9 @@ class MainActivity : AppCompatActivity() {
         }
         portCol.addView(TextView(this).apply {
             text = "Port"
-            textSize = 11f
+            textSize = 10.5f
             setTextColor(cTextSecondary)
-            setPadding(0, 0, 0, dp(4))
+            setPadding(0, 0, 0, dp(2))
         })
         portInput = makeInput("8000", "8000", InputType.TYPE_CLASS_NUMBER)
         portCol.addView(portInput)
@@ -594,59 +583,73 @@ class MainActivity : AppCompatActivity() {
         }
         ctxCol.addView(TextView(this).apply {
             text = "Max Context"
-            textSize = 11f
+            textSize = 10.5f
             setTextColor(cTextSecondary)
-            setPadding(0, 0, 0, dp(4))
+            setPadding(0, 0, 0, dp(2))
         })
-        maxSeqInput = makeInput("4096", "4096", InputType.TYPE_CLASS_NUMBER)
+        maxSeqInput = makeInput("16384", "16384", InputType.TYPE_CLASS_NUMBER)
+        maxSeqInput.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: android.text.Editable?) { updateContextChips() }
+        })
         ctxCol.addView(maxSeqInput)
         numRow.addView(portCol)
         numRow.addView(ctxCol)
         cfgCard.addView(numRow)
 
-        // Quick context chips
+        // Quick context chips with active highlight + haptic feedback
         val ctxChipRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(14) }
+            ).apply { bottomMargin = dp(8) }
         }
+        ctxChipButtons.clear()
         for ((idx, preset) in listOf("4096" to "4K", "8192" to "8K", "16384" to "16K", "32768" to "32K").withIndex()) {
-            val chip = makePillButton(preset.second) { maxSeqInput.setText(preset.first) }.apply {
+            val chip = TextView(this).apply {
+                text = preset.second
+                textSize = 11.5f
+                gravity = Gravity.CENTER
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                setPadding(dp(6), dp(6), dp(6), dp(6))
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                     marginEnd = if (idx < 3) dp(6) else 0
                 }
+                setOnClickListener {
+                    performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY)
+                    maxSeqInput.setText(preset.first)
+                    maxSeqInput.setSelection(preset.first.length)
+                    updateContextChips()
+                }
             }
+            ctxChipButtons.add(preset.first to chip)
             ctxChipRow.addView(chip)
         }
         cfgCard.addView(ctxChipRow)
+        updateContextChips()
 
-        // Parallel slots selector (for coding agents like omp)
-        cfgCard.addView(TextView(this).apply {
-            text = "Parallel Slots (omp / concurrent requests)"
-            textSize = 11f
-            setTextColor(cTextSecondary)
-            setPadding(0, 0, 0, dp(6))
-        })
+        // Parallel slots selector
         val slotsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(14) }
+            ).apply { bottomMargin = dp(10) }
         }
         fun makeSlotChip(label: String, slots: Int, marginEndDp: Int): TextView {
             return TextView(this).apply {
                 text = label
-                textSize = 12f
+                textSize = 11.5f
                 gravity = Gravity.CENTER
                 typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-                setPadding(dp(8), dp(8), dp(8), dp(8))
+                setPadding(dp(6), dp(6), dp(6), dp(6))
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                     marginEnd = dp(marginEndDp)
                 }
                 setOnClickListener {
+                    performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY)
                     maxSlots = slots
                     updateSlotChips()
                 }
@@ -670,6 +673,8 @@ class MainActivity : AppCompatActivity() {
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             background = roundedBg(cEmerald, 12)
             setPadding(dp(16), dp(14), dp(16), dp(14))
+            minimumHeight = 0
+            minHeight = 0
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -725,6 +730,20 @@ class MainActivity : AppCompatActivity() {
         style(slotsBtn1, maxSlots == 1)
         style(slotsBtn2, maxSlots == 2)
         style(slotsBtn4, maxSlots == 4)
+    }
+
+    private fun updateContextChips() {
+        val cur = maxSeqInput.text.toString().trim()
+        for ((presetVal, tv) in ctxChipButtons) {
+            val selected = (cur == presetVal)
+            tv.setTextColor(if (selected) Color.parseColor("#04131E") else cCyan)
+            tv.background = roundedBg(
+                if (selected) cCyan else Color.parseColor("#162338"),
+                8,
+                if (selected) cCyan else Color.parseColor("#2A446B"),
+                1
+            )
+        }
     }
 
     private fun probeHardwareNpu() {
