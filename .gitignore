@@ -1,6 +1,6 @@
-warpgrid
-warpgrid-nocuda
-warpgrid-android-*
+/warpgrid
+/warpgrid-nocuda
+/warpgrid-android-*
 libwarpgrid_android.so
 *.o
 *.air
@@ -25,3 +25,6 @@ tests/test_vulkan_kernels
 assets/demo-x/
 assets/qwen4-4way-demo.mov
 __pycache__/
+mobile/ios/build/
+mobile/android/.gradle/
+mobile/android/app/build/

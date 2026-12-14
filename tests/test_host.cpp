@@ -143,6 +143,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/deepseek_server.hpp"
 #define WARPGRID_MOBILE_API_IMPLEMENTATION
 #include "../src/android/warpgrid_mobile_api.h"
+#include "../src/android/litert_npu_plugin.hpp"
 #ifndef _WIN32
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -19170,6 +19171,70 @@ int main() {
         wg_mobile_on_memory_pressure(0);
         wg_mobile_unload();
         std::remove(path.c_str());
+    });
+
+    run_test("litert_npu_plugin_graceful_fallback_and_vendor_probe", [] {
+        using namespace warpgrid::android_npu;
+        LiteRtNpuRuntime rt;
+        LiteRtProbeConfig cfg;
+        cfg.runtime_lib_path = "/nonexistent/path/libLiteRtRuntimeCApi.so";
+        cfg.dispatch_library_dir = "/nonexistent/vendor/lib64";
+        cfg.min_prefill_tokens = 32;
+
+        const LiteRtProbeResult res = rt.probe(cfg);
+        EXPECT_TRUE(!res.available);
+        EXPECT_TRUE(!rt.available());
+        EXPECT_TRUE(!rt.supports_ahwb_zero_copy());
+        EXPECT_TRUE(!rt.should_offload_prefill(128));
+        EXPECT_EQ(res.vendor, LiteRtDispatchVendor::None);
+        EXPECT_EQ(res.fallback_backend, std::string("vulkan_or_neon"));
+        EXPECT_TRUE(!res.fallback_reason.empty());
+
+        LiteRtTensorBuffer tb = nullptr;
+        int dummy_ahwb = 1;
+        EXPECT_TRUE(rt.wrap_ahardware_buffer(nullptr, &dummy_ahwb, 0, &tb) != kLiteRtStatusOk);
+
+        const auto st = json::parse(rt.status_json());
+        EXPECT_TRUE(!st["available"].b);
+        EXPECT_EQ(st["vendor"].str, std::string("none"));
+        EXPECT_EQ(st["fallback_backend"].str, std::string("vulkan_or_neon"));
+
+        const std::filesystem::path tmp_dir =
+            std::filesystem::temp_directory_path() / ("wg_litert_probe_" + std::to_string(std::rand()));
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_dir, ec);
+        std::filesystem::create_directories(tmp_dir, ec);
+
+        auto touch = [](const std::filesystem::path& p) {
+            std::ofstream f(p);
+            f << "stub";
+        };
+
+        std::string matched;
+        EXPECT_EQ(detect_dispatch_vendor_in_dir(tmp_dir.string(), &matched), LiteRtDispatchVendor::None);
+
+        const auto mtk = tmp_dir / "libLiteRtDispatch_MediaTek.so";
+        touch(mtk);
+        EXPECT_EQ(detect_dispatch_vendor_in_dir(tmp_dir.string(), &matched), LiteRtDispatchVendor::MediaTekNeuroPilot);
+        EXPECT_EQ(matched, mtk.string());
+
+        const auto qnn = tmp_dir / "libLiteRtDispatch_Qualcomm.so";
+        touch(qnn);
+        EXPECT_EQ(detect_dispatch_vendor_in_dir(tmp_dir.string(), &matched), LiteRtDispatchVendor::QualcommQnn);
+
+        const auto tpu = tmp_dir / "libLiteRtDispatch_GoogleTensor.so";
+        touch(tpu);
+        EXPECT_EQ(detect_dispatch_vendor_in_dir(tmp_dir.string(), &matched), LiteRtDispatchVendor::GoogleTensorTpu);
+        EXPECT_EQ(std::string(litert_vendor_name(LiteRtDispatchVendor::GoogleTensorTpu)), "google_tensor_tpu");
+
+        cfg.runtime_lib_path.clear();
+        cfg.dispatch_library_dir = tmp_dir.string();
+        const LiteRtProbeResult empty_rt = rt.probe(cfg);
+        EXPECT_TRUE(!empty_rt.available);
+        EXPECT_EQ(empty_rt.vendor, LiteRtDispatchVendor::GoogleTensorTpu);
+        EXPECT_EQ(empty_rt.fallback_reason, std::string("empty runtime_lib_path"));
+
+        std::filesystem::remove_all(tmp_dir, ec);
     });
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

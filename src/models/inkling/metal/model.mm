@@ -1,5 +1,9 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <TargetConditionals.h>
+#if TARGET_OS_IOS
+#include <os/proc.h>
+#endif
 #include <dispatch/dispatch.h>
 #include "models/inkling/metal/model.hpp"
 #include "metal/metal_smallbox.hpp"
@@ -5129,7 +5133,14 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
 
         impl_->device = MTLCreateSystemDefaultDevice();
         if (!impl_->device) throw std::runtime_error("No Apple Metal device available");
-        impl_->gpu_ws_gib = (double)impl_->device.recommendedMaxWorkingSetSize / (1024.0 * 1024.0 * 1024.0);
+        uint64_t ws_bytes = (uint64_t)impl_->device.recommendedMaxWorkingSetSize;
+#if TARGET_OS_IOS
+        const uint64_t jetsam_avail = static_cast<uint64_t>(os_proc_available_memory());
+        if (jetsam_avail > 0) {
+            ws_bytes = (ws_bytes > 0) ? std::min<uint64_t>(ws_bytes, jetsam_avail) : jetsam_avail;
+        }
+#endif
+        impl_->gpu_ws_gib = (double)ws_bytes / (1024.0 * 1024.0 * 1024.0);
         impl_->gpu_max_tg = (uint32_t)impl_->device.maxThreadsPerThreadgroup.width;
         impl_->gpu_is_apple9 = [impl_->device supportsFamily:MTLGPUFamilyApple9];
         impl_->gpu_low_mem = low_mem || (impl_->gpu_ws_gib <= 24.0);
@@ -5919,7 +5930,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
             }
             [blit endEncoding];
             impl_->commit_and_wait(qcb);
-            if (impl_->gpu_low_mem || impl_->device.recommendedMaxWorkingSetSize < (24ULL << 30)) {
+            if (impl_->gpu_low_mem || impl_->gpu_ws_gib < 24.0) {
                 for (int i = 0; i < cfg.num_hidden_layers; ++i) {
                     impl_->layers[i].w_qrgs = nil;
                     impl_->layers[i].w_kv = nil;

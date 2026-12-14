@@ -33,6 +33,10 @@ Every script in [`recipes/`](recipes/) is executable, defaults to **lossless che
   - [Option B: `Qwen4-35B-A3B-Q2` (100% RAM-Resident, `30.3 tok/s`, chat/prose)](#option-b-qwen4-35b-a3b-q2-100-ram-resident-303-toks-chatprose)
   - [Option C: `Qwen4-35B-A3B` — Native NVFP4 (Auto `nvme_ple=1` + `cold_moe=1`)](#option-c-qwen4-35b-a3b--native-nvfp4-auto-nvme_ple1--cold_moe1)
   - [Option D: `Inkling-2-Mini-Q3` — 131K Context (`--kv-int4` + `--ssd-cache`)](#option-d-inkling-2-mini-q3--131k-context---kv-int4----ssd-cache)
+- [6. Mobile LAN (`0.0.0.0`) — Android (Pixel 11 Pro XL / ARM64) & iOS (Gemma 3/4/5)](#6-mobile-lan-0000--android-pixel-11-pro-xl--arm64--ios-gemma-345)
+  - [Android (`mobile/android/` — Pixel 11 Pro XL / ARM64 Vulkan + NEON + Opt-in LiteRT NPU)](#android-mobileandroid--pixel-11-pro-xl--arm64-vulkan--neon--opt-in-litert-npu)
+  - [iOS / iPadOS (`mobile/ios/` — `libwarpgrid.xcframework` + SwiftUI LAN App)](#ios--ipados-mobileios--libwarpgridxcframework--swiftui-lan-app)
+  - [Remote `omp` & `pi.dev` Client Configuration (`http://<phone-lan-ip>:8000/v1`)](#remote-omp--pidev-client-configuration-httpphone-lan-ip8000v1)
 - [Coding Agent Client Configuration (`omp` & `pi.dev`)](#coding-agent-client-configuration-omp--pidev)
   - [`omp` (`~/.omp/agent/models.yml`)](#omp-ompagentmodelsyml)
   - [`pi.dev` (`~/.pi/agent/models.json`)](#pidev-piagentmodelsjson)
@@ -337,6 +341,100 @@ Fits 131,072 context in `1.56 GiB` KV with persistent NVMe prefix rehydration (`
 
 ```bash
 ./recipes/inkling/macmini-16gb-q3.sh
+```
+
+---
+
+## 6. Mobile LAN (`0.0.0.0`) — Android (Pixel 11 Pro XL / ARM64) & iOS (Gemma 3/4/5)
+
+Turn an Android flagship (e.g., Pixel 11 Pro XL, Snapdragon 8 Elite, Dimensity 9400+) or iPhone/iPad into a local OpenAI-compatible LAN inference server (`0.0.0.0:8000/v1`) for **Gemma 3 / 4 / 5** and other GGUF models.
+
+> **Mandatory LAN Auth:** Binding any non-loopback address (`0.0.0.0`, `::`, or LAN IP) in `wg_mobile_server_start()` **requires** a non-empty bearer token (`api_key`). Requests without `Authorization: Bearer <token>` are rejected with `401 Unauthorized`.
+
+### Android (`mobile/android/` — Pixel 11 Pro XL / ARM64 Vulkan + NEON + Opt-in LiteRT NPU)
+
+1. **Build & install the APK (`arm64-v8a`, Vulkan + NEON `dotprod`/`fp16`/`i8mm`):**
+   ```bash
+   cd mobile/android
+   ./gradlew assembleDebug
+   adb install -r app/build/outputs/apk/debug/app-debug.apk
+   ```
+   Or cross-compile only the JNI library / standalone Android CLI directly via `Makefile`:
+   ```bash
+   # JNI shared library (libwarpgrid_android.so)
+   make ANDROID=1 ANDROID_JNI=1 VULKAN=1 ANDROID_ARM64_MARCH="-march=armv8.2-a+dotprod+fp16+i8mm"
+   # Standalone Android CLI (warpgrid-android-arm64)
+   make ANDROID=1 VULKAN=1 ANDROID_ARM64_MARCH="-march=armv8.2-a+dotprod+fp16+i8mm"
+   ```
+2. **Push a Gemma 3 / 4 / 5 GGUF model to the phone:**
+   ```bash
+   adb push ./gemma-3-4b-it-q4_k_m.gguf /sdcard/Download/gemma-3-4b-it-q4_k_m.gguf
+   ```
+3. **Launch `WarpGrid LAN` on the phone** and tap **Start LAN Server (`0.0.0.0`)**:
+   - Runs inside `WarpGridLanService` (`FOREGROUND_SERVICE_DATA_SYNC`) with `PARTIAL_WAKE_LOCK` + Wi-Fi low-latency lock.
+   - Advertises `_openai._tcp` over mDNS/NSD on the local Wi-Fi network.
+   - Automatically forwards Android `onTrimMemory()` and `PowerManager` thermal status changes to WarpGrid's LMK memory-budget guard and thermal prefill chunker.
+   - Supports opt-in `dlopen` LiteRT NPU/TPU prefill offload (`src/android/litert_npu_plugin.hpp`, probing `libLiteRtRuntimeCApi.so` + Pixel Tensor G5/G6 TPU, Qualcomm QNN, or MediaTek NeuroPilot dispatch libraries) with automatic graceful fallback to Vulkan/NEON when absent.
+
+### iOS / iPadOS (`mobile/ios/` — `libwarpgrid.xcframework` + SwiftUI LAN App)
+
+1. **Build `libwarpgrid.xcframework` (`iphoneos` `arm64` + `iphonesimulator`):**
+   ```bash
+   ./mobile/ios/build_xcframework.sh
+   ```
+2. **Embed in your Xcode iOS app target:**
+   - Link `mobile/ios/build/libwarpgrid.xcframework`.
+   - Copy `mobile/ios/Info.plist` keys (`NSLocalNetworkUsageDescription` and `NSBonjourServices` containing `_openai._tcp`).
+   - Use `mobile/ios/WarpGridLanApp.swift` as your SwiftUI entry point: keeps the screen awake (`isIdleTimerDisabled = true`), binds `0.0.0.0:8000` with a generated `wg-*` bearer token, advertises `_openai._tcp.` via Bonjour, and forwards `didReceiveMemoryWarningNotification` / `thermalStateDidChangeNotification` to `wg_mobile_on_ios_memory_warning()` and `wg_mobile_set_thermal_state()`.
+
+### Remote `omp` & `pi.dev` Client Configuration (`http://<phone-lan-ip>:8000/v1`)
+
+Copy the LAN URL and generated API key shown on your phone screen into your laptop's coding agent config:
+
+**`omp` (`~/.omp/agent/models.yml`):**
+```yaml
+providers:
+  warpgrid-mobile:
+    baseUrl: http://<phone-lan-ip>:8000/v1
+    api: openai-completions
+    apiKey: wg-<paste-api-key-from-phone>
+    models:
+      - id: gemma-3-4b-it-q4_k_m.gguf
+        name: Gemma 3 4B (Phone LAN)
+        input: [text]
+        contextWindow: 4096
+        maxTokens: 1024
+        compat:
+          supportsDeveloperRole: false
+          supportsReasoningEffort: false
+```
+
+**`pi.dev` (`~/.pi/agent/models.json`):**
+```json
+{
+  "providers": {
+    "warpgrid-mobile": {
+      "baseUrl": "http://<phone-lan-ip>:8000/v1",
+      "api": "openai-completions",
+      "apiKey": "wg-<paste-api-key-from-phone>",
+      "models": [
+        {
+          "id": "gemma-3-4b-it-q4_k_m.gguf",
+          "name": "Gemma 3 4B (Phone LAN)",
+          "input": ["text"],
+          "contextWindow": 4096,
+          "maxTokens": 1024
+        }
+      ]
+    }
+  }
+}
+```
+
+Verify from your laptop with `curl`:
+```bash
+curl -s http://<phone-lan-ip>:8000/v1/models \
+  -H "Authorization: Bearer wg-<paste-api-key-from-phone>"
 ```
 
 ---
