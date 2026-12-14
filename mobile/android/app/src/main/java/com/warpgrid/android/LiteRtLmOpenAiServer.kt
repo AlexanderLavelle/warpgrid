@@ -14,6 +14,7 @@ import com.google.ai.edge.litertlm.MessageCallback
 import com.google.ai.edge.litertlm.SamplerConfig
 import com.google.ai.edge.litertlm.SpeculativeDecodingConfig
 import com.google.ai.edge.litertlm.SpeculativeDecodingMode
+import com.google.ai.edge.litertlm.ThinkingConfig
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -293,6 +294,14 @@ class LiteRtLmOpenAiServer(
         val stream = req.optBoolean("stream", false)
         val temp = req.optDouble("temperature", 0.2).coerceIn(0.0, 2.0)
         val topP = req.optDouble("top_p", 0.95).coerceIn(0.05, 1.0)
+        val maxTokensRaw = when {
+            req.has("max_completion_tokens") && !req.isNull("max_completion_tokens") -> req.optInt("max_completion_tokens", 0)
+            req.has("max_tokens") && !req.isNull("max_tokens") -> req.optInt("max_tokens", 0)
+            else -> 0
+        }
+        val maxOutputTokens: Int? = if (maxTokensRaw > 0) maxTokensRaw.coerceAtMost(maxSeq) else null
+        val reasoningEffort = req.optString("reasoning_effort", "none").lowercase()
+        val enableThinking = reasoningEffort == "low" || reasoningEffort == "medium" || reasoningEffort == "high"
         val tools = req.optJSONArray("tools")
         val hasTools = tools != null && tools.length() > 0
         val messages = req.optJSONArray("messages") ?: JSONArray()
@@ -370,47 +379,64 @@ class LiteRtLmOpenAiServer(
             synchronized(inferLock) {
                 val convCfg = ConversationConfig(
                     systemInstruction = if (sysBuf.isNotEmpty()) Contents.of(sysBuf.toString()) else null,
-                    samplerConfig = SamplerConfig(topK = 40, topP = topP, temperature = temp)
+                    samplerConfig = SamplerConfig(topK = 40, topP = topP, temperature = temp),
+                    thinkingConfig = ThinkingConfig(enableThinking = enableThinking)
                 )
                 eng.createConversation(convCfg).use { conv ->
                     val latch = CountDownLatch(1)
                     val tStartNs = System.nanoTime()
                     var tFirstNs = 0L
                     var chunkCount = 0
+                    var cancelled = false
                     if (stream && !hasTools) {
                         writeSseHeaders(out)
                     }
-                    conv.sendMessageAsync(userBuf.toString(), object : MessageCallback {
-                        override fun onMessage(message: Message) {
-                            val chunk = messageToText(message)
-                            if (chunk.isNotEmpty()) {
-                                val nowNs = System.nanoTime()
-                                if (tFirstNs == 0L) {
-                                    tFirstNs = nowNs
-                                    val ttftSec = ((tFirstNs - tStartNs) / 1e9).coerceAtLeast(1e-3)
-                                    lastPrefillTps.set(estPromptTok / ttftSec)
-                                }
-                                chunkCount++
-                                if (chunkCount > 1) {
-                                    val decSec = ((nowNs - tFirstNs) / 1e9).coerceAtLeast(1e-3)
-                                    lastDecodeTps.set(chunkCount / decSec)
-                                }
-                                fullText.append(chunk)
-                                if (stream && !hasTools) {
-                                    writeSseDelta(out, cmplId, created, chunk, null, null)
+                    conv.sendMessageAsync(
+                        Message.user(userBuf.toString()),
+                        object : MessageCallback {
+                            override fun onMessage(message: Message) {
+                                if (cancelled) return
+                                val chunk = messageToText(message)
+                                if (chunk.isNotEmpty()) {
+                                    val nowNs = System.nanoTime()
+                                    if (tFirstNs == 0L) {
+                                        tFirstNs = nowNs
+                                        val ttftSec = ((tFirstNs - tStartNs) / 1e9).coerceAtLeast(1e-3)
+                                        lastPrefillTps.set(estPromptTok / ttftSec)
+                                    }
+                                    chunkCount++
+                                    if (chunkCount > 1) {
+                                        val decSec = ((nowNs - tFirstNs) / 1e9).coerceAtLeast(1e-3)
+                                        lastDecodeTps.set(chunkCount / decSec)
+                                    }
+                                    fullText.append(chunk)
+                                    if (stream && !hasTools) {
+                                        try {
+                                            writeSseDelta(out, cmplId, created, chunk, null, null)
+                                        } catch (_: Throwable) {
+                                            cancelled = true
+                                            try { conv.cancelProcess() } catch (_: Throwable) {}
+                                        }
+                                    }
+                                    if (maxOutputTokens != null && chunkCount >= maxOutputTokens) {
+                                        cancelled = true
+                                        try { conv.cancelProcess() } catch (_: Throwable) {}
+                                    }
                                 }
                             }
-                        }
 
-                        override fun onDone() {
-                            latch.countDown()
-                        }
+                            override fun onDone() {
+                                latch.countDown()
+                            }
 
-                        override fun onError(throwable: Throwable) {
-                            errCaught = throwable
-                            latch.countDown()
-                        }
-                    })
+                            override fun onError(throwable: Throwable) {
+                                if (!cancelled) errCaught = throwable
+                                latch.countDown()
+                            }
+                        },
+                        maxOutputToken = maxOutputTokens,
+                        thinkingConfig = ThinkingConfig(enableThinking = enableThinking)
+                    )
                     latch.await()
 
                     val tEndNs = System.nanoTime()
