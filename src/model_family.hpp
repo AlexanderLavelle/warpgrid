@@ -385,10 +385,11 @@ inline ModelFamilyInfo detect_from_gguf(const gguf::GgufFile& g) {
     // refuse at detection time instead of failing later in configure_tokenizer_from_gguf.
     if (info.runnable_generic) {
         const std::string tok_model = g.get_str("tokenizer.ggml.model");
-        if (!gguf_tokenizer_model_supported(tok_model)) {
+        const bool tok_ok = (tok_model == "gpt2") || (tok_model == "llama" && is_gemma_arch(info.arch));
+        if (!tok_ok) {
             info.runnable_generic = false;
             info.note = "tokenizer model '" + tok_model +
-                        "' is not supported by the generic engine (only 'gpt2' BPE and 'llama' SentencePiece tokenizers)";
+                        "' is not supported by the generic engine for arch '" + info.arch + "'";
         }
     }
     return info;

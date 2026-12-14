@@ -136,16 +136,26 @@ class WarpGridLanService : Service() {
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
-        worker.execute {
-            stopServerInternal()
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-        }
+        WarpGridNative.nativeCancel()
+        unregisterNsd()
+        activeLanUrl.set("")
+        lastStatusMessage.set("Stopped (Android FGS timeout)")
+        releaseLocks()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+        Thread {
+            if (WarpGridNative.nativeServerIsRunning()) {
+                WarpGridNative.nativeServerStop()
+            }
+            if (WarpGridNative.nativeIsLoaded()) {
+                WarpGridNative.nativeUnload()
+            }
+        }.start()
     }
 
     override fun onDestroy() {
         unregisterThermalListener()
-        stopServerInternal()
+        stopServerInternal(preserveStatus = true)
         worker.shutdownNow()
         super.onDestroy()
     }
@@ -209,7 +219,7 @@ class WarpGridLanService : Service() {
         updateNotification("LAN: $url")
     }
 
-    private fun stopServerInternal() {
+    private fun stopServerInternal(preserveStatus: Boolean = false) {
         unregisterNsd()
         if (WarpGridNative.nativeServerIsRunning()) {
             WarpGridNative.nativeServerStop()
@@ -218,7 +228,9 @@ class WarpGridLanService : Service() {
             WarpGridNative.nativeUnload()
         }
         activeLanUrl.set("")
-        lastStatusMessage.set("Stopped")
+        if (!preserveStatus) {
+            lastStatusMessage.set("Stopped")
+        }
         releaseLocks()
     }
 

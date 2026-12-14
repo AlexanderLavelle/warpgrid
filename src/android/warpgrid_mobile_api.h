@@ -1653,6 +1653,11 @@ WG_MOBILE_API int wg_mobile_server_start(const char* bind_host,
                 cancelled_by_unload = true;
             } else {
                 inst->running.store(true, std::memory_order_release);
+                const int reconciled_cap = ink::mobile_thermal_prefill_chunk(
+                    lm->model->max_batch_tokens,
+                    static_cast<ink::MobileThermalState>(eng.thermal_state.load(std::memory_order_acquire)),
+                    eng.detected_platform);
+                inst->set_thermal_chunk_cap(reconciled_cap);
                 eng.server_inst = std::move(inst);
             }
         }

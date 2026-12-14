@@ -167,15 +167,29 @@ class MainActivity : AppCompatActivity() {
                 var displayName = "imported.gguf"
                 contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
                     if (c.moveToFirst()) {
-                        val name = c.getString(0)
-                        if (!name.isNullOrBlank()) displayName = name
+                        val raw = c.getString(0)
+                        if (!raw.isNullOrBlank()) {
+                            val base = File(raw).name.replace("..", "_").trim()
+                            if (base.isNotEmpty() && base != "." && base != "..") {
+                                displayName = base
+                            }
+                        }
                     }
                 }
                 val dir = getExternalFilesDir("models") ?: filesDir
                 dir.mkdirs()
                 val dst = File(dir, displayName)
-                contentResolver.openInputStream(uri)?.use { input ->
-                    dst.outputStream().use { output -> input.copyTo(output) }
+                val tmp = File.createTempFile("import_", ".tmp", dir)
+                try {
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        tmp.outputStream().use { output -> input.copyTo(output) }
+                    } ?: throw IllegalStateException("Cannot open selected document")
+                    if (!tmp.renameTo(dst)) {
+                        throw IllegalStateException("Failed to install imported model")
+                    }
+                } catch (e: Exception) {
+                    tmp.delete()
+                    throw e
                 }
                 runOnUiThread {
                     modelPathInput.setText(dst.absolutePath)

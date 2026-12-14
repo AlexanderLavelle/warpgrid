@@ -49,9 +49,29 @@ using LiteRtModel = LiteRtModelOpaque*;
 using LiteRtCompiledModel = LiteRtCompiledModelOpaque*;
 using LiteRtTensorBuffer = LiteRtTensorBufferOpaque*;
 
+enum LiteRtAnyType : int32_t {
+    kLiteRtAnyTypeNone = 0,
+    kLiteRtAnyTypeBool = 1,
+    kLiteRtAnyTypeInt = 2,
+    kLiteRtAnyTypeReal = 3,
+    kLiteRtAnyTypeString = 8,
+    kLiteRtAnyTypeVoidPtr = 9,
+};
+
+struct LiteRtAny {
+    LiteRtAnyType type = kLiteRtAnyTypeNone;
+    union {
+        bool bool_value;
+        int64_t int_value;
+        double real_value;
+        const char* str_value;
+        const void* ptr_value;
+    };
+};
+
 struct LiteRtEnvOption {
     int32_t tag = 0;
-    const char* str_value = nullptr;
+    LiteRtAny value{};
 };
 
 // Matches LiteRT kLiteRtEnvOptionTagDispatchLibraryDir.
@@ -210,8 +230,16 @@ public:
 
         LiteRtEnvOption opt{};
         opt.tag = kLiteRtEnvOptionTagDispatchLibraryDir;
-        opt.str_value = cfg.dispatch_library_dir.empty() ? nullptr : cfg.dispatch_library_dir.c_str();
-        const int32_t num_opts = opt.str_value ? 1 : 0;
+        opt.value.type = kLiteRtAnyTypeString;
+        opt.value.str_value = cfg.dispatch_library_dir.empty() ? nullptr : cfg.dispatch_library_dir.c_str();
+        const int32_t num_opts = opt.value.str_value ? 1 : 0;
+
+        if (res.vendor == LiteRtDispatchVendor::None) {
+            ::dlclose(h);
+            res.fallback_reason = "no vendor NPU/TPU dispatch library found in dispatch_library_dir";
+            last_probe_ = res;
+            return res;
+        }
 
         LiteRtEnvironment env = nullptr;
         const LiteRtStatus st = sym_create_env(num_opts, num_opts ? &opt : nullptr, &env);

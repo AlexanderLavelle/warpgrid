@@ -1814,8 +1814,9 @@ class OpenAIServer : public HttpServerBase {
                 last_prefill_tps_.store((double)uncached_prompt * 1000.0 / ttft_ms, std::memory_order_release);
             }
             const double decode_ms = std::max(0.0, total_ms - ttft_ms);
-            if (completion_tokens > 0 && decode_ms > 1e-6) {
-                last_decode_tps_.store((double)completion_tokens * 1000.0 / decode_ms, std::memory_order_release);
+            const int decode_steps = std::max(0, completion_tokens - 1);
+            if (decode_steps > 0 && decode_ms > 1e-6) {
+                last_decode_tps_.store((double)decode_steps * 1000.0 / decode_ms, std::memory_order_release);
             }
         };
 

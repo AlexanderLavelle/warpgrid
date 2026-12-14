@@ -2,6 +2,7 @@ import Foundation
 import Security
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 import WarpGridMobile
 import Darwin
 
@@ -42,6 +43,35 @@ final class WarpGridLanController: ObservableObject {
         }
         DispatchQueue.main.async {
             UIApplication.shared.isIdleTimerDisabled = false
+        }
+    }
+
+    func importModel(from url: URL) {
+        workQueue.async {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            do {
+                let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+                let modelsDir = docs.appendingPathComponent("models", isDirectory: true)
+                try FileManager.default.createDirectory(at: modelsDir, withIntermediateDirectories: true)
+                let filename = url.lastPathComponent.isEmpty ? "imported.gguf" : url.lastPathComponent
+                let dst = modelsDir.appendingPathComponent(filename)
+                let tmp = modelsDir.appendingPathComponent(".\(UUID().uuidString).tmp")
+                try FileManager.default.copyItem(at: url, to: tmp)
+                if FileManager.default.fileExists(atPath: dst.path) {
+                    _ = try FileManager.default.replaceItemAt(dst, withItemAt: tmp)
+                } else {
+                    try FileManager.default.moveItem(at: tmp, to: dst)
+                }
+                DispatchQueue.main.async {
+                    self.modelPath = dst.path
+                    self.statusLine = "Imported \(filename)"
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.statusLine = "Import failed: \(error.localizedDescription)"
+                }
+            }
         }
     }
 
@@ -216,6 +246,7 @@ final class WarpGridLanController: ObservableObject {
 @main
 struct WarpGridLanApp: App {
     @StateObject private var controller = WarpGridLanController()
+    @State private var showImporter = false
 
     var body: some Scene {
         WindowGroup {
@@ -225,6 +256,9 @@ struct WarpGridLanApp: App {
                         TextField("GGUF path", text: $controller.modelPath)
                             .autocapitalization(.none)
                             .disableAutocorrection(true)
+                        Button("Import GGUF from Files...") {
+                            showImporter = true
+                        }
                         TextField("Port", text: $controller.portText)
                             .keyboardType(.numberPad)
                         TextField("Max Context", text: $controller.maxSeqText)
@@ -256,6 +290,11 @@ struct WarpGridLanApp: App {
                     }
                 }
                 .navigationTitle("WarpGrid LAN")
+                .fileImporter(isPresented: $showImporter, allowedContentTypes: [.data]) { result in
+                    if case .success(let url) = result {
+                        controller.importModel(from: url)
+                    }
+                }
             }
         }
     }
