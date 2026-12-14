@@ -19272,6 +19272,124 @@ int main() {
         EXPECT_EQ(sp_ids.back(), 5);
     });
 
+    run_test("gemma3_tool_calling_prompt_and_text_tag_stream_parser", [] {
+        // 1) Verify Gemma chat template renders tools, assistant tool_calls, and tool responses.
+        ink::Tokenizer tok;
+        std::vector<std::string> vocab;
+        std::vector<double> ttypes;
+        vocab.push_back("<pad>"); ttypes.push_back(3.0);
+        vocab.push_back("<eos>"); ttypes.push_back(3.0);
+        vocab.push_back("<bos>"); ttypes.push_back(3.0);
+        vocab.push_back("<start_of_turn>"); ttypes.push_back(3.0);
+        vocab.push_back("<end_of_turn>"); ttypes.push_back(3.0);
+        for (int b = 0; b < 256; ++b) {
+            char buf[8];
+            snprintf(buf, sizeof(buf), "<0x%02X>", b);
+            vocab.push_back(buf);
+            ttypes.push_back(6.0);
+        }
+        vocab.push_back("\xE2\x96\x81"); ttypes.push_back(1.0);
+        static const std::vector<std::string> kNoMerges;
+        tok.load_from_vocab(vocab, &ttypes, kNoMerges, true, nullptr, true);
+        tok.set_chat_template(ink::Tokenizer::ChatTemplate::Gemma);
+        EXPECT_EQ(tok.invoke_tool_id, -1);
+
+        const auto req = json::parse(R"({
+            "tools": [
+                {"type": "function", "function": {"name": "read", "description": "Read a file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}
+            ],
+            "messages": [
+                {"role": "system", "content": "Be concise."},
+                {"role": "user", "content": "Read README"},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"README.md\"}"}}]},
+                {"role": "tool", "tool_call_id": "call_1", "content": "hello readme"}
+            ]
+        })");
+        const auto prompt_ids = tok.encode_chat(req);
+        const std::string prompt_txt = tok.decode(prompt_ids, false);
+        EXPECT_TRUE(prompt_txt.find("Be concise.") != std::string::npos);
+        EXPECT_TRUE(prompt_txt.find("<tool_call>") != std::string::npos);
+        EXPECT_TRUE(prompt_txt.find("\"read\"") != std::string::npos);
+        EXPECT_TRUE(prompt_txt.find("<tool_response>\nhello readme\n</tool_response>") != std::string::npos);
+
+        // 2) Verify OpenAIServer text-level <tool_call>...</tool_call> parsing split byte-by-byte.
+        const std::string path = e7::tmp_path("gemma_tool_scripted.gguf");
+        e7::TinySpec spec;
+        e7::build_tiny_gguf(spec, path);
+        cov::ScriptedModel model;
+        model.quiet = true;
+        model.n_threads = 1;
+        model.load(path, 1024, 64, 2);
+        std::remove(path.c_str());
+
+        const int port = e7::free_tcp_port();
+        ink::OpenAIServer<cov::ScriptedModel> srv(model, tok, "gemma-tools", port, "", "", 0.0f, 1.0f,
+                                                  /*verbose=*/false, /*loop_stop=*/false);
+        std::thread srv_thread([&] { srv.run(); });
+        struct StopGuard {
+            ink::OpenAIServer<cov::ScriptedModel>& s;
+            std::thread& t;
+            ~StopGuard() { s.request_stop(); if (t.joinable()) t.join(); }
+        } guard{srv, srv_thread};
+        std::vector<int32_t> script;
+        auto add_bytes = [&](const std::string& s) {
+            for (unsigned char c : s) script.push_back(5 + (int32_t)c);
+        };
+        add_bytes("Sure.<tool_call>\n{\"name\":\"read\",\"arguments\":{\"path\":\"/tmp/a\"}}\n</tool_call>");
+        script.push_back(4); // <end_of_turn>
+        model.set_script(script);
+
+        const std::string body_sync = R"({
+            "model": "gemma-tools",
+            "temperature": 0,
+            "max_tokens": 200,
+            "tools": [{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}],
+            "messages": [{"role":"user","content":"read /tmp/a"}]
+        })";
+        auto r = cov::http_req(port, "POST", "/v1/chat/completions", body_sync);
+        EXPECT_EQ(r.status, 200);
+        auto j = json::parse(r.body);
+        const auto& c0 = j["choices"].arr.at(0);
+        EXPECT_EQ(c0["finish_reason"].as_str(), std::string("tool_calls"));
+        EXPECT_EQ(c0["message"]["content"].as_str(), std::string("Sure."));
+        EXPECT_EQ(c0["message"]["tool_calls"].arr.size(), (size_t)1);
+        EXPECT_EQ(c0["message"]["tool_calls"].arr[0]["function"]["name"].as_str(), std::string("read"));
+        EXPECT_EQ(json::parse(c0["message"]["tool_calls"].arr[0]["function"]["arguments"].as_str())["path"].as_str(),
+                  std::string("/tmp/a"));
+
+        // Streaming check with the exact same byte-split script.
+        const std::string body_stream = R"({
+            "model": "gemma-tools",
+            "stream": true,
+            "temperature": 0,
+            "max_tokens": 200,
+            "tools": [{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}],
+            "messages": [{"role":"user","content":"read /tmp/a"}]
+        })";
+        auto s = cov::http_req(port, "POST", "/v1/chat/completions", body_stream);
+        EXPECT_EQ(s.status, 200);
+        bool done = false;
+        auto frames = cov::sse_frames(s.body, &done);
+        EXPECT_TRUE(done);
+        std::string s_content, s_finish;
+        int s_tool_chunks = 0;
+        for (const auto& f : frames) {
+            const auto& fc = f["choices"].arr.at(0);
+            const auto& d = fc["delta"];
+            if (d.contains("content")) s_content += d["content"].as_str();
+            if (d.contains("tool_calls")) {
+                ++s_tool_chunks;
+                EXPECT_EQ(d["tool_calls"].arr.at(0)["function"]["name"].as_str(), std::string("read"));
+            }
+            if (fc.contains("finish_reason") && fc["finish_reason"].is_string()) {
+                s_finish = fc["finish_reason"].as_str();
+            }
+        }
+        EXPECT_EQ(s_content, std::string("Sure."));
+        EXPECT_EQ(s_tool_chunks, 1);
+        EXPECT_EQ(s_finish, std::string("tool_calls"));
+    });
+
     run_test("mobile_lan_server_kv_trim_thermal_and_litert_probe", [] {
         const auto npu = json::parse(wg_mobile_probe_litert_npu(
             "/nonexistent/libLiteRtRuntimeCApi.so", "/nonexistent/vendor/lib64"));

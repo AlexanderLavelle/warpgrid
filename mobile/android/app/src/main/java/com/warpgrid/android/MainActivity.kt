@@ -683,6 +683,7 @@ class MainActivity : AppCompatActivity() {
 
         val scroll = ScrollView(this).apply {
             setBackgroundColor(cBg)
+            fitsSystemWindows = true
             addView(root)
         }
         ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->

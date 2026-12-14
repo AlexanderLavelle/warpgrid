@@ -2125,9 +2125,27 @@ public:
         auto sp = [&](const std::string& s) { if (!s.empty()) segs.push_back({s, true}); };
         auto lit = [&](const std::string& s) { if (!s.empty()) segs.push_back({s, false}); };
         sp(bos_text);
+        const bool has_tools = req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty();
+        std::string tools_block;
+        if (has_tools) {
+            tools_block =
+                "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+                "You are provided with function signatures within <tools></tools> XML tags:\n<tools>";
+            for (const auto& t : req["tools"].arr) {
+                tools_block += "\n" + json::dump(t);
+            }
+            tools_block +=
+                "\n</tools>\n\nFor each function call, return a json object with function name and arguments "
+                "within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, "
+                "\"arguments\": <args-json-object>}\n</tool_call>";
+        }
+
         std::string pending_sys;
+        bool emitted_v4_sys = false;
         if (req.contains("messages") && req["messages"].is_array()) {
-            for (const auto& m : req["messages"].arr) {
+            const auto& arr = req["messages"].arr;
+            for (size_t mi = 0; mi < arr.size(); ++mi) {
+                const auto& m = arr[mi];
                 std::string role = m.contains("role") && m["role"].is_string() ? m["role"].as_str() : "user";
                 std::string content = m.contains("content") ? chat_extract_text(m["content"]) : std::string();
                 if (role == "system" || role == "developer") {
@@ -2135,6 +2153,11 @@ public:
                         sp(gemma_turn_start);
                         lit("system\n");
                         lit(content);
+                        if (has_tools && !emitted_v4_sys) {
+                            if (!content.empty()) lit("\n\n");
+                            lit(tools_block);
+                            emitted_v4_sys = true;
+                        }
                         sp(gemma_turn_end);
                         lit("\n");
                     } else if (!content.empty()) {
@@ -2143,15 +2166,56 @@ public:
                     }
                     continue;
                 }
+                if (gemma_v4_template && has_tools && !emitted_v4_sys) {
+                    sp(gemma_turn_start);
+                    lit("system\n");
+                    lit(tools_block);
+                    sp(gemma_turn_end);
+                    lit("\n");
+                    emitted_v4_sys = true;
+                }
                 if (role == "assistant" || role == "model") {
                     sp(gemma_turn_start);
                     lit("model\n");
                     lit(content);
+                    if (m.contains("tool_calls") && m["tool_calls"].is_array()) {
+                        for (const auto& tc : m["tool_calls"].arr) {
+                            const auto& fn = (tc.contains("function") && tc["function"].is_object()) ? tc["function"] : tc;
+                            if (!fn.contains("name") || !fn["name"].is_string()) continue;
+                            std::string args = "{}";
+                            if (fn.contains("arguments")) {
+                                args = fn["arguments"].is_string() ? fn["arguments"].as_str() : json::dump(fn["arguments"]);
+                            }
+                            lit("\n<tool_call>\n{\"name\": " + json::escape_str(fn["name"].as_str()) +
+                                ", \"arguments\": " + args + "}\n</tool_call>");
+                        }
+                    }
                     sp(gemma_turn_end);
                     lit("\n");
+                } else if (role == "tool") {
+                    const bool prev_tool = (mi > 0 && arr[mi - 1].contains("role") && arr[mi - 1]["role"].is_string() &&
+                                            arr[mi - 1]["role"].as_str() == "tool");
+                    const bool next_tool = (mi + 1 < arr.size() && arr[mi + 1].contains("role") &&
+                                            arr[mi + 1]["role"].is_string() && arr[mi + 1]["role"].as_str() == "tool");
+                    if (!prev_tool) {
+                        sp(gemma_turn_start);
+                        lit("user\n");
+                    } else {
+                        lit("\n");
+                    }
+                    lit("<tool_response>\n" + content + "\n</tool_response>");
+                    if (!next_tool) {
+                        sp(gemma_turn_end);
+                        lit("\n");
+                    }
                 } else {
                     sp(gemma_turn_start);
                     lit("user\n");
+                    if (!gemma_v4_template && has_tools) {
+                        if (!pending_sys.empty()) pending_sys += "\n\n";
+                        pending_sys += tools_block;
+                        tools_block.clear();
+                    }
                     if (!pending_sys.empty()) {
                         lit(pending_sys);
                         if (!content.empty()) lit("\n\n");
@@ -2162,6 +2226,18 @@ public:
                     lit("\n");
                 }
             }
+        }
+        if (!gemma_v4_template && !tools_block.empty()) {
+            if (!pending_sys.empty()) pending_sys += "\n\n";
+            pending_sys += tools_block;
+            tools_block.clear();
+        }
+        if (gemma_v4_template && has_tools && !emitted_v4_sys) {
+            sp(gemma_turn_start);
+            lit("system\n");
+            lit(tools_block);
+            sp(gemma_turn_end);
+            lit("\n");
         }
         if (!pending_sys.empty()) {
             sp(gemma_turn_start);
