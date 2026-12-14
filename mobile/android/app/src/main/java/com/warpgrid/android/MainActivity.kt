@@ -6,7 +6,13 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
@@ -78,8 +84,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var backendBtnAuto: TextView
     private lateinit var backendBtnCpu: TextView
     private lateinit var backendBtnVulkan: TextView
+    private lateinit var slotsBtn1: TextView
+    private lateinit var slotsBtn2: TextView
+    private lateinit var slotsBtn4: TextView
 
     private var backendMode = BackendMode.AUTO
+    private var maxSlots = 2
     private var serverRunning = false
     private var revealApiKey = true
     private var tpuDetected = false
@@ -185,6 +195,64 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private inner class CgLabDiamondView(ctx: Context) : View(ctx) {
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeJoin = Paint.Join.ROUND
+            strokeCap = Paint.Cap.ROUND
+        }
+        private val tileRect = RectF()
+        private val path = Path()
+
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            val fw = w.toFloat()
+            val fh = h.toFloat()
+            tileRect.set(0f, 0f, fw, fh)
+            bgPaint.shader = LinearGradient(
+                0f, 0f, fw, fh,
+                intArrayOf(Color.parseColor("#2A357A"), Color.parseColor("#071124"), Color.parseColor("#04B68A")),
+                floatArrayOf(0f, 0.55f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            strokePaint.strokeWidth = (22f / 340.25f) * fw
+            strokePaint.shader = LinearGradient(
+                0.24f * fw, 0.76f * fh, 0.76f * fw, 0.24f * fh,
+                intArrayOf(
+                    Color.parseColor("#FFFFFF"),
+                    Color.parseColor("#DBF7F0"),
+                    Color.parseColor("#7FE5CA"),
+                    Color.parseColor("#04CC98"),
+                    Color.parseColor("#056F71"),
+                    Color.parseColor("#081049")
+                ),
+                floatArrayOf(0f, 0.08f, 0.26f, 0.49f, 0.75f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            // Exact CG/lab diamond path from 340.25x340.25 viewBox
+            val sx = fw / 340.25f
+            val sy = fh / 340.25f
+            path.reset()
+            path.moveTo(106.11f * sx, 98.98f * sy)
+            path.cubicTo(144.21f * sx, 126.91f * sy, 196.03f * sx, 126.91f * sy, 234.13f * sx, 98.98f * sy)
+            path.cubicTo(238.83f * sx, 95.53f * sy, 244.71f * sx, 101.40f * sy, 241.26f * sx, 106.11f * sy)
+            path.cubicTo(213.33f * sx, 144.21f * sy, 213.33f * sx, 196.03f * sy, 241.26f * sx, 234.13f * sy)
+            path.cubicTo(244.71f * sx, 238.83f * sy, 238.84f * sx, 244.71f * sy, 234.13f * sx, 241.26f * sy)
+            path.cubicTo(196.03f * sx, 213.33f * sy, 144.21f * sx, 213.33f * sy, 106.11f * sx, 241.26f * sy)
+            path.cubicTo(101.41f * sx, 244.71f * sy, 95.53f * sx, 238.84f * sy, 98.98f * sx, 234.13f * sy)
+            path.cubicTo(126.91f * sx, 196.03f * sy, 126.91f * sx, 144.21f * sy, 98.98f * sx, 106.11f * sy)
+            path.cubicTo(95.53f * sx, 101.41f * sy, 101.40f * sx, 95.53f * sy, 106.11f * sx, 98.98f * sy)
+            path.close()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            val r = (37.72f / 340.25f) * width
+            canvas.drawRoundRect(tileRect, r, r, bgPaint)
+            canvas.drawPath(path, strokePaint)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         supportActionBar?.hide()
@@ -215,18 +283,30 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
+        val brandRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val logoView = CgLabDiamondView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply {
+                marginEnd = dp(10)
+            }
+        }
         val title = TextView(this).apply {
             text = "WarpGrid"
             textSize = 26f
             setTextColor(cTextPrimary)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         }
+        brandRow.addView(logoView)
+        brandRow.addView(title)
         val subtitle = TextView(this).apply {
             text = "Mobile LAN OpenAI Runtime"
             textSize = 13f
             setTextColor(cTextSecondary)
+            setPadding(0, dp(2), 0, 0)
         }
-        titleCol.addView(title)
+        titleCol.addView(brandRow)
         titleCol.addView(subtitle)
 
         statusBadge = TextView(this).apply {
@@ -542,6 +622,45 @@ class MainActivity : AppCompatActivity() {
         }
         cfgCard.addView(ctxChipRow)
 
+        // Parallel slots selector (for coding agents like omp)
+        cfgCard.addView(TextView(this).apply {
+            text = "Parallel Slots (omp / concurrent requests)"
+            textSize = 11f
+            setTextColor(cTextSecondary)
+            setPadding(0, 0, 0, dp(6))
+        })
+        val slotsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(14) }
+        }
+        fun makeSlotChip(label: String, slots: Int, marginEndDp: Int): TextView {
+            return TextView(this).apply {
+                text = label
+                textSize = 12f
+                gravity = Gravity.CENTER
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                setPadding(dp(8), dp(8), dp(8), dp(8))
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(marginEndDp)
+                }
+                setOnClickListener {
+                    maxSlots = slots
+                    updateSlotChips()
+                }
+            }
+        }
+        slotsBtn1 = makeSlotChip("1 Slot", 1, 6)
+        slotsBtn2 = makeSlotChip("2 Slots", 2, 6)
+        slotsBtn4 = makeSlotChip("4 Slots", 4, 0)
+        slotsRow.addView(slotsBtn1)
+        slotsRow.addView(slotsBtn2)
+        slotsRow.addView(slotsBtn4)
+        cfgCard.addView(slotsRow)
+        updateSlotChips()
+
         // Primary Start / Stop CTA button
         primaryCtaBtn = Button(this).apply {
             text = "Start LAN Server (0.0.0.0)"
@@ -590,6 +709,21 @@ class MainActivity : AppCompatActivity() {
         style(backendBtnAuto, backendMode == BackendMode.AUTO)
         style(backendBtnCpu, backendMode == BackendMode.CPU)
         style(backendBtnVulkan, backendMode == BackendMode.VULKAN)
+    }
+
+    private fun updateSlotChips() {
+        fun style(tv: TextView, selected: Boolean) {
+            tv.setTextColor(if (selected) Color.parseColor("#04131E") else cTextSecondary)
+            tv.background = roundedBg(
+                if (selected) cCyan else cInput,
+                8,
+                if (selected) cCyan else cInputBorder,
+                1
+            )
+        }
+        style(slotsBtn1, maxSlots == 1)
+        style(slotsBtn2, maxSlots == 2)
+        style(slotsBtn4, maxSlots == 4)
     }
 
     private fun probeHardwareNpu() {
@@ -718,7 +852,7 @@ class MainActivity : AppCompatActivity() {
             putExtra(WarpGridLanService.EXTRA_MAX_SEQ, maxSeq)
             putExtra(WarpGridLanService.EXTRA_USE_VULKAN, useVulkan)
             putExtra(WarpGridLanService.EXTRA_KV_Q8, true)
-            putExtra(WarpGridLanService.EXTRA_MAX_SLOTS, 1)
+            putExtra(WarpGridLanService.EXTRA_MAX_SLOTS, maxSlots)
         }
         ContextCompat.startForegroundService(this, intent)
         statusBadge.text = "● LOADING"

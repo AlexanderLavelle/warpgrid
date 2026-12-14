@@ -24,6 +24,7 @@ final class WarpGridLanController: ObservableObject {
     @Published var modelPath: String = ""
     @Published var portText: String = "8000"
     @Published var maxSeqText: String = "8192"
+    @Published var maxSlots: Int = 2
     @Published var isRunning: Bool = false
     @Published var isLoading: Bool = false
     @Published var lanUrl: String = ""
@@ -136,9 +137,10 @@ final class WarpGridLanController: ObservableObject {
                 return
             }
 
+            let slots = Int32(max(1, self.maxSlots))
             let startRc = "0.0.0.0".withCString { cHost in
                 key.withCString { cKey in
-                    wg_mobile_server_start(cHost, port, cKey, 1)
+                    wg_mobile_server_start(cHost, port, cKey, slots)
                 }
             }
             if startRc != WG_MOBILE_OK {
@@ -296,6 +298,65 @@ final class WarpGridLanController: ObservableObject {
     }
 }
 
+private struct CgLabDiamondShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        let sx = rect.width / 340.25
+        let sy = rect.height / 340.25
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: rect.minX + x * sx, y: rect.minY + y * sy)
+        }
+        var p = Path()
+        p.move(to: pt(106.11, 98.98))
+        p.addCurve(to: pt(234.13, 98.98), control1: pt(144.21, 126.91), control2: pt(196.03, 126.91))
+        p.addCurve(to: pt(241.26, 106.11), control1: pt(238.83, 95.53), control2: pt(244.71, 101.40))
+        p.addCurve(to: pt(241.26, 234.13), control1: pt(213.33, 144.21), control2: pt(213.33, 196.03))
+        p.addCurve(to: pt(234.13, 241.26), control1: pt(244.71, 238.83), control2: pt(238.84, 244.71))
+        p.addCurve(to: pt(106.11, 241.26), control1: pt(196.03, 213.33), control2: pt(144.21, 213.33))
+        p.addCurve(to: pt(98.98, 234.13), control1: pt(101.41, 244.71), control2: pt(95.53, 238.84))
+        p.addCurve(to: pt(98.98, 106.11), control1: pt(126.91, 196.03), control2: pt(126.91, 144.21))
+        p.addCurve(to: pt(106.11, 98.98), control1: pt(95.53, 101.41), control2: pt(101.40, 95.53))
+        p.closeSubpath()
+        return p
+    }
+}
+
+private struct CgLabDiamondMark: View {
+    var size: CGFloat = 34
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: size * (37.72 / 340.25))
+                .fill(
+                    LinearGradient(
+                        colors: [
+                            Color(red: 42/255, green: 53/255, blue: 122/255),
+                            Color(red: 7/255, green: 17/255, blue: 36/255),
+                            Color(red: 4/255, green: 182/255, blue: 138/255)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+            CgLabDiamondShape()
+                .stroke(
+                    LinearGradient(
+                        stops: [
+                            .init(color: .white, location: 0.0),
+                            .init(color: Color(red: 219/255, green: 247/255, blue: 240/255), location: 0.08),
+                            .init(color: Color(red: 127/255, green: 229/255, blue: 202/255), location: 0.26),
+                            .init(color: Color(red: 4/255, green: 204/255, blue: 152/255), location: 0.49),
+                            .init(color: Color(red: 5/255, green: 111/255, blue: 113/255), location: 0.75),
+                            .init(color: Color(red: 8/255, green: 16/255, blue: 73/255), location: 1.0)
+                        ],
+                        startPoint: .bottomLeading,
+                        endPoint: .topTrailing
+                    ),
+                    style: StrokeStyle(lineWidth: size * (22.0 / 340.25), lineCap: .round, lineJoin: .round)
+                )
+        }
+        .frame(width: size, height: size)
+    }
+}
+
 private struct WGCard<Content: View>: View {
     let title: String
     @ViewBuilder let content: Content
@@ -355,9 +416,12 @@ struct WarpGridLanApp: App {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("WarpGrid")
-                        .font(.system(size: 28, weight: .bold))
-                        .foregroundColor(WGPalette.textPrimary)
+                    HStack(spacing: 10) {
+                        CgLabDiamondMark(size: 34)
+                        Text("WarpGrid")
+                            .font(.system(size: 28, weight: .bold))
+                            .foregroundColor(WGPalette.textPrimary)
+                    }
                     Text("Mobile LAN OpenAI Runtime")
                         .font(.subheadline)
                         .foregroundColor(WGPalette.textSecondary)
@@ -533,6 +597,22 @@ struct WarpGridLanApp: App {
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 7)
                             .background(controller.maxSeqText == val ? WGPalette.cyan : WGPalette.inputBg)
+                            .cornerRadius(8)
+                    }
+                }
+            }
+
+            HStack(spacing: 8) {
+                ForEach([("1 Slot", 1), ("2 Slots", 2), ("4 Slots", 4)], id: \.1) { label, val in
+                    Button {
+                        controller.maxSlots = val
+                    } label: {
+                        Text(label)
+                            .font(.caption2.weight(.bold))
+                            .foregroundColor(controller.maxSlots == val ? WGPalette.bg : WGPalette.cyan)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 7)
+                            .background(controller.maxSlots == val ? WGPalette.cyan : WGPalette.inputBg)
                             .cornerRadius(8)
                     }
                 }
