@@ -225,13 +225,15 @@ final class WarpGridLanController: ObservableObject {
     }
 
     private func startPolling() {
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
             guard let self = self else { return }
             self.isRunning = (wg_mobile_server_is_running() != 0)
+            var mDec = 0.0
+            var mPre = 0.0
             if let mData = String(cString: wg_mobile_metrics_json()).data(using: .utf8),
                let m = try? JSONSerialization.jsonObject(with: mData) as? [String: Any] {
-                self.decodeTps = (m["last_decode_tps"] as? Double) ?? 0.0
-                self.prefillTps = (m["last_prefill_tps"] as? Double) ?? 0.0
+                mDec = (m["last_decode_tps"] as? Double) ?? 0.0
+                mPre = (m["last_prefill_tps"] as? Double) ?? 0.0
                 self.rssMb = (m["process_rss_mb"] as? Double) ?? 0.0
                 self.kvMb = (m["kv_allocated_mb"] as? Double) ?? 0.0
                 self.availMb = (m["ram_available_mb"] as? Double) ?? 0.0
@@ -244,6 +246,13 @@ final class WarpGridLanController: ObservableObject {
                let s = try? JSONSerialization.jsonObject(with: sData) as? [String: Any] {
                 self.activeRequests = (s["active_requests"] as? Int) ?? 0
                 self.totalRequests = (s["total_requests"] as? Int) ?? 0
+                let sDec = (s["last_decode_tps"] as? Double) ?? 0.0
+                let sPre = (s["last_prefill_tps"] as? Double) ?? 0.0
+                self.decodeTps = sDec > 0.0 ? sDec : mDec
+                self.prefillTps = sPre > 0.0 ? sPre : mPre
+            } else {
+                self.decodeTps = mDec
+                self.prefillTps = mPre
             }
         }
     }

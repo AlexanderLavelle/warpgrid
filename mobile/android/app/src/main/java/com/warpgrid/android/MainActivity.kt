@@ -99,7 +99,7 @@ class MainActivity : AppCompatActivity() {
     private val pollRunnable = object : Runnable {
         override fun run() {
             refreshStatus()
-            handler.postDelayed(this, 1000L)
+            handler.postDelayed(this, if (serverRunning) 350L else 1000L)
         }
     }
 
@@ -775,8 +775,10 @@ class MainActivity : AppCompatActivity() {
             serverRunning = running
             val active = srv.optInt("active_requests", 0)
             val total = srv.optLong("total_requests", 0)
-            val decTps = met.optDouble("last_decode_tps", 0.0)
-            val preTps = met.optDouble("last_prefill_tps", 0.0)
+            val srvDecTps = srv.optDouble("last_decode_tps", 0.0)
+            val srvPreTps = srv.optDouble("last_prefill_tps", 0.0)
+            val decTps = if (srvDecTps > 0.0) srvDecTps else met.optDouble("last_decode_tps", 0.0)
+            val preTps = if (srvPreTps > 0.0) srvPreTps else met.optDouble("last_prefill_tps", 0.0)
             val rssMb = met.optDouble("process_rss_mb", 0.0)
             val kvMb = met.optDouble("kv_allocated_mb", 0.0)
             val availMb = met.optDouble("ram_available_mb", 0.0)
