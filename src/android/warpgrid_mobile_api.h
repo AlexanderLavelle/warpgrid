@@ -1055,11 +1055,6 @@ WG_MOBILE_API int wg_mobile_load_model(const char* model_path,
                 (mem_plan.kv_quant == ink::MobileKvQuant::Q4_1)
                     ? ink::KvCacheType::Q4
                     : ((mem_plan.kv_quant == ink::MobileKvQuant::Q8_0) ? ink::KvCacheType::Q8 : ink::KvCacheType::F16);
-            const uint64_t non_kv_bytes = mem_plan.est_weights_bytes + mem_plan.est_scratch_bytes;
-            const uint64_t avail_kv_budget = (mem_plan.safe_budget_bytes > non_kv_bytes)
-                ? (mem_plan.safe_budget_bytes - non_kv_bytes)
-                : mem_plan.est_kv_bytes;
-
             auto m = std::make_unique<ink::GenericTransformerModel>();
             m->quiet = true;
             m->kv_type = kv_type;
@@ -1067,7 +1062,9 @@ WG_MOBILE_API int wg_mobile_load_model(const char* model_path,
             m->cpu_pin = true;
             m->use_vulkan = enable_vk;
             m->ram_budget_gb = static_cast<double>(mem_plan.safe_budget_bytes) / 1e9;
-            m->kv_pool_max_bytes = static_cast<size_t>(enable_vk ? (avail_kv_budget / 2ull) : avail_kv_budget);
+            // Honor eff_seq already approved by plan_mobile_memory without double-shrinking
+            // via kv_pool_max_bytes on Gemma 3/4/5 sliding-window layer tables.
+            m->kv_pool_max_bytes = 0;
             m->load(resolved_path, eff_seq, eff_chunk, 1);
             return m;
         };
