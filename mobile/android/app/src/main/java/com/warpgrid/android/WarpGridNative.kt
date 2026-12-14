@@ -48,4 +48,5 @@ object WarpGridNative {
     external fun nativeClearMemoryPressure()
     external fun nativeSetThermalState(thermalStatus: Int)
     external fun nativeSetMemoryBudgetOverride(budgetBytes: Long)
+    external fun nativeProbeLiteRtNpu(runtimeLibPath: String?, dispatchDir: String?): String
 }

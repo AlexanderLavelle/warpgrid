@@ -572,10 +572,12 @@ inline void configure_tokenizer_from_gguf(const gguf::GgufFile& g, const ModelFa
     if (!tokens || tokens->empty()) throw std::runtime_error("gguf: no tokenizer.ggml.tokens in " + g.path());
     if (!gguf_tokenizer_model_supported(model)) {
         throw std::runtime_error("gguf: tokenizer model '" + model +
-                                 "' is not supported (only byte-level BPE 'gpt2' tokenizers: Qwen, Llama-3, DeepSeek)");
+                                 "' is not supported (only 'gpt2' BPE and 'llama' SentencePiece tokenizers)");
     }
     static const std::vector<std::string> kNoMerges;
-    tok.load_from_vocab(*tokens, g.get_arr_num("tokenizer.ggml.token_type"), merges ? *merges : kNoMerges, quiet);
+    const bool is_spm = (model == "llama");
+    tok.load_from_vocab(*tokens, g.get_arr_num("tokenizer.ggml.token_type"), merges ? *merges : kNoMerges, quiet,
+                        g.get_arr_num("tokenizer.ggml.scores"), is_spm);
     const std::string pre = g.get_str("tokenizer.ggml.pre");
     bool pre_known = true;
     tok.pre_tokenizer = Tokenizer::pre_tokenizer_from_gguf(pre, &pre_known);

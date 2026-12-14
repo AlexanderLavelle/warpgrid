@@ -15,6 +15,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import org.json.JSONObject
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.security.SecureRandom
@@ -39,6 +40,7 @@ class WarpGridLanService : Service() {
         private const val CHANNEL_ID = "warpgrid_lan_server"
         private const val NOTIFICATION_ID = 4201
         private const val SERVICE_TYPE = "_openai._tcp."
+        private const val ACTION_UNLOAD_MODEL = 3
 
         val activeLanUrl = AtomicReference("")
         val activeApiKey = AtomicReference("")
@@ -123,7 +125,22 @@ class WarpGridLanService : Service() {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        WarpGridNative.nativeOnMemoryPressure(level)
+        val action = WarpGridNative.nativeOnMemoryPressure(level)
+        if (action == ACTION_UNLOAD_MODEL) {
+            worker.execute {
+                stopServerInternal()
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
+        }
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        worker.execute {
+            stopServerInternal()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
     }
 
     override fun onDestroy() {
@@ -176,12 +193,19 @@ class WarpGridLanService : Service() {
             return
         }
 
+        val boundPort = try {
+            val st = JSONObject(WarpGridNative.nativeServerStatusJson())
+            val p = st.optInt("port", port)
+            if (p > 0) p else port
+        } catch (_: Exception) {
+            port
+        }
         val lanIp = resolveLanIpv4()
-        val url = "http://$lanIp:$port/v1"
+        val url = "http://$lanIp:$boundPort/v1"
         activeLanUrl.set(url)
         activeApiKey.set(apiKey)
         lastStatusMessage.set("Serving on $url")
-        registerNsd(port)
+        registerNsd(boundPort)
         updateNotification("LAN: $url")
     }
 

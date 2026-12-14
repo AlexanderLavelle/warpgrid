@@ -8,7 +8,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(WARPGRID_ENABLE_VULKAN "Enable Vulkan SPIR-V offload in libwarpgrid_android.so" ON)
 set(WARPGRID_ARM64_MARCH "-march=armv8.2-a+dotprod+fp16+i8mm" CACHE STRING "ARM64 march flags")
 
-get_filename_component(WARPGRID_ROOT "${CMAKE_CURRENT_LIST_DIR}/../../../../.." ABSOLUTE)
+get_filename_component(WARPGRID_ROOT "${CMAKE_CURRENT_LIST_DIR}/../../../../../.." ABSOLUTE)
 set(WARPGRID_SRC "${WARPGRID_ROOT}/src")
 
 if(NOT EXISTS "${WARPGRID_SRC}/version_stamp.hpp")

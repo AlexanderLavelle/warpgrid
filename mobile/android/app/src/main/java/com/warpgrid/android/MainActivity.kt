@@ -4,9 +4,11 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.OpenableColumns
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
@@ -14,14 +16,22 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import org.json.JSONObject
+import java.io.File
+import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
 
     private val handler = Handler(Looper.getMainLooper())
+    private val ioExecutor = Executors.newSingleThreadExecutor()
     private lateinit var modelPathInput: EditText
+
+    private val pickModelLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) importModelFromUri(uri)
+    }
     private lateinit var portInput: EditText
     private lateinit var maxSeqInput: EditText
     private lateinit var vulkanCheck: CheckBox
@@ -49,9 +59,15 @@ class MainActivity : AppCompatActivity() {
             text = "WarpGrid Mobile LAN Server"
             textSize = 20f
         }
+        val defaultModelDir = getExternalFilesDir("models") ?: filesDir
+        defaultModelDir.mkdirs()
         modelPathInput = EditText(this).apply {
             hint = "GGUF model path"
-            setText("/sdcard/Download/gemma-3-4b-it-q4_k_m.gguf")
+            setText(File(defaultModelDir, "gemma-3-4b-it-q4_k_m.gguf").absolutePath)
+        }
+        val importBtn = Button(this).apply {
+            text = "Import GGUF Model..."
+            setOnClickListener { pickModelLauncher.launch(arrayOf("*/*")) }
         }
         portInput = EditText(this).apply {
             hint = "Port"
@@ -85,6 +101,7 @@ class MainActivity : AppCompatActivity() {
 
         root.addView(title)
         root.addView(modelPathInput)
+        root.addView(importBtn)
         root.addView(portInput)
         root.addView(maxSeqInput)
         root.addView(vulkanCheck)
@@ -138,6 +155,40 @@ class MainActivity : AppCompatActivity() {
         refreshStatus()
     }
 
+    override fun onDestroy() {
+        ioExecutor.shutdownNow()
+        super.onDestroy()
+    }
+
+    private fun importModelFromUri(uri: Uri) {
+        Toast.makeText(this, "Importing GGUF into app storage...", Toast.LENGTH_SHORT).show()
+        ioExecutor.execute {
+            try {
+                var displayName = "imported.gguf"
+                contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) {
+                        val name = c.getString(0)
+                        if (!name.isNullOrBlank()) displayName = name
+                    }
+                }
+                val dir = getExternalFilesDir("models") ?: filesDir
+                dir.mkdirs()
+                val dst = File(dir, displayName)
+                contentResolver.openInputStream(uri)?.use { input ->
+                    dst.outputStream().use { output -> input.copyTo(output) }
+                }
+                runOnUiThread {
+                    modelPathInput.setText(dst.absolutePath)
+                    Toast.makeText(this, "Imported ${dst.name}", Toast.LENGTH_SHORT).show()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    Toast.makeText(this, "Import failed: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
     private fun copyApiKey() {
         val key = WarpGridLanService.activeApiKey.get()
         if (key.isEmpty()) return
@@ -159,8 +210,8 @@ class MainActivity : AppCompatActivity() {
             val running = srv.optBoolean("running", false)
             val activeReqs = srv.optInt("active_requests", 0)
             val totalReqs = srv.optLong("total_requests", 0)
-            val decodeTps = metrics.optDouble("last_decode_tps", 0.0)
-            val prefillTps = metrics.optDouble("last_prefill_tps", 0.0)
+            val decodeTps = if (running) srv.optDouble("last_decode_tps", 0.0) else metrics.optDouble("last_decode_tps", 0.0)
+            val prefillTps = if (running) srv.optDouble("last_prefill_tps", 0.0) else metrics.optDouble("last_prefill_tps", 0.0)
             val rssMb = metrics.optDouble("process_rss_mb", 0.0)
             val availMb = metrics.optDouble("ram_available_mb", 0.0)
             val kvMb = metrics.optDouble("kv_allocated_mb", 0.0)

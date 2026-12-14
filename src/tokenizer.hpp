@@ -223,6 +223,8 @@ private:
     std::unordered_map<int32_t, std::string> special_id_to_str_;
     std::unordered_map<int32_t, std::string> added_id_to_str_;
     bool ignore_merges_ = false;
+    bool is_sentencepiece_ = false;
+    std::vector<float> spm_scores_;
 
     // GPT-2 ByteLevel mapping: byte [0..255] <-> UTF-8 string
     std::string byte_to_u8_[256];
@@ -284,8 +286,9 @@ private:
 
     void bpe_encode_piece(const std::string& piece, std::vector<int32_t>& out) const {
         if (piece.empty()) return;
+        const bool spm_mode = (is_sentencepiece_ || chat_template == ChatTemplate::Ergo);
         std::string bpe;
-        if (chat_template == ChatTemplate::Ergo) {
+        if (spm_mode) {
             bpe.reserve(piece.size() * 2);
             for (char ch : piece) {
                 if (ch == ' ') bpe += "\xE2\x96\x81";
@@ -330,20 +333,42 @@ private:
                 next[i] = (i + 1 < n) ? (int32_t)(i + 1) : -1;
             }
             struct Cand {
+                double score;
                 int32_t rank;
                 int32_t left;
                 uint32_t vl;
                 uint32_t vr;
+                bool use_score;
                 bool operator>(const Cand& o) const {
+                    if (use_score) {
+                        if (score != o.score) return score < o.score;
+                        return left > o.left;
+                    }
                     if (rank != o.rank) return rank > o.rank;
                     return left > o.left;
                 }
             };
+            const bool use_spm_scores = (spm_mode && merges_.empty());
             std::priority_queue<Cand, std::vector<Cand>, std::greater<Cand>> pq;
             auto push_pair = [&](int32_t l) {
                 if (l < 0 || !alive[l]) return;
                 int32_t r = next[l];
                 if (r < 0 || !alive[r]) return;
+                if (use_spm_scores) {
+                    std::string merged;
+                    merged.reserve(syms[l].size() + syms[r].size());
+                    merged.append(syms[l]);
+                    merged.append(syms[r]);
+                    auto it = vocab_.find(merged);
+                    if (it != vocab_.end()) {
+                        const int32_t id = it->second;
+                        const double sc = (id >= 0 && (size_t)id < spm_scores_.size())
+                            ? static_cast<double>(spm_scores_[(size_t)id])
+                            : -static_cast<double>(id);
+                        pq.push(Cand{sc, id, l, ver[l], ver[r], true});
+                    }
+                    return;
+                }
                 std::string pair;
                 pair.reserve(syms[l].size() + 1 + syms[r].size());
                 pair.append(syms[l]);
@@ -351,7 +376,7 @@ private:
                 pair.append(syms[r]);
                 auto it = merges_.find(pair);
                 if (it != merges_.end()) {
-                    pq.push(Cand{it->second, l, ver[l], ver[r]});
+                    pq.push(Cand{0.0, it->second, l, ver[l], ver[r], false});
                 }
             };
             for (size_t i = 0; i + 1 < n; ++i) push_pair((int32_t)i);
@@ -382,7 +407,7 @@ private:
             auto it = vocab_.find(s);
             if (it != vocab_.end()) {
                 out.push_back(it->second);
-            } else if (chat_template == ChatTemplate::Ergo) {
+            } else if (spm_mode) {
                 char buf[8];
                 for (unsigned char b : s) {
                     std::snprintf(buf, sizeof(buf), "<0x%02X>", (unsigned)b);
@@ -1340,13 +1365,20 @@ public:
     // token_types (llama.cpp: 1 normal, 2 unknown, 3 control, 4 user-defined, 5 unused, 6 byte) marks
     // control/user-defined tokens as specials; merges are "a b" strings in rank order.
     void load_from_vocab(const std::vector<std::string>& tokens, const std::vector<double>* token_types,
-                         const std::vector<std::string>& merges, bool quiet = false) {
+                         const std::vector<std::string>& merges, bool quiet = false,
+                         const std::vector<double>* scores = nullptr, bool sentencepiece = false) {
         init_byte_table();
         vocab_.clear();
         merges_.clear();
         special_tokens_.clear();
         non_special_added_tokens_.clear();
         special_id_to_str_.clear();
+        is_sentencepiece_ = sentencepiece;
+        spm_scores_.clear();
+        if (scores && !scores->empty()) {
+            spm_scores_.reserve(scores->size());
+            for (double v : *scores) spm_scores_.push_back(static_cast<float>(v));
+        }
         vocab_.reserve(tokens.size() * 2);
         for (size_t i = 0; i < tokens.size(); ++i) {
             const std::string& t = tokens[i];
@@ -1461,7 +1493,7 @@ public:
         if (text.empty()) return;
         const auto& match_tokens = allow_special ? special_tokens_ : non_special_added_tokens_;
         if (match_tokens.empty()) {
-            if (chat_template == ChatTemplate::Ergo) {
+            if (is_sentencepiece_ || chat_template == ChatTemplate::Ergo) {
                 bpe_encode_piece(text, ids);
                 return;
             }
@@ -1489,7 +1521,7 @@ public:
             }
             std::string chunk = (next_pos == std::string::npos) ? text.substr(pos) : text.substr(pos, next_pos - pos);
             if (!chunk.empty()) {
-                if (chat_template == ChatTemplate::Ergo) {
+                if (is_sentencepiece_ || chat_template == ChatTemplate::Ergo) {
                     bpe_encode_piece(chunk, ids);
                 } else {
                     std::vector<std::string> pieces;
@@ -1518,7 +1550,7 @@ public:
         if (sit != special_id_to_str_.end()) return skip_special ? "" : sit->second;
         auto ait = added_id_to_str_.find(id);
         if (ait != added_id_to_str_.end()) return ait->second;
-        if (chat_template == ChatTemplate::Ergo) {
+        if (is_sentencepiece_ || chat_template == ChatTemplate::Ergo) {
             const std::string& raw = id_to_token_[id];
             if (raw.size() == 6 && raw[0] == '<' && raw[1] == '0' && raw[2] == 'x' && raw[5] == '>') {
                 unsigned int bv = 0;

@@ -280,4 +280,22 @@ Java_com_warpgrid_android_WarpGridNative_nativeSetMemoryBudgetOverride(JNIEnv*, 
     wg_mobile_set_memory_budget_override(budget_bytes > 0 ? static_cast<uint64_t>(budget_bytes) : 0ull);
 }
 
+JNIEXPORT jstring JNICALL
+Java_com_warpgrid_android_WarpGridNative_nativeProbeLiteRtNpu(JNIEnv* env,
+                                                              jobject,
+                                                              jstring runtime_lib_path,
+                                                              jstring dispatch_dir) {
+    std::string lib_utf8;
+    std::string dir_utf8;
+    if (runtime_lib_path != nullptr && !jstring_to_utf8(env, runtime_lib_path, lib_utf8)) {
+        return utf8_to_jstring(env, "{\"available\":false,\"fallback_reason\":\"invalid runtime_lib_path\"}");
+    }
+    if (dispatch_dir != nullptr && !jstring_to_utf8(env, dispatch_dir, dir_utf8)) {
+        return utf8_to_jstring(env, "{\"available\":false,\"fallback_reason\":\"invalid dispatch_dir\"}");
+    }
+    return utf8_to_jstring(env, wg_mobile_probe_litert_npu(
+        runtime_lib_path != nullptr ? lib_utf8.c_str() : nullptr,
+        dispatch_dir != nullptr ? dir_utf8.c_str() : nullptr));
+}
+
 }  // extern "C"

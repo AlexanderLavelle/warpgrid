@@ -113,6 +113,10 @@ class OpenAIServer : public HttpServerBase {
     std::condition_variable sched_cv_;
     std::deque<std::shared_ptr<RequestState>> pending_;
     std::atomic<bool> stop_worker_{false};
+    std::atomic<bool> kv_trim_requested_{false};
+    std::atomic<int> dynamic_prefill_chunk_cap_{0};
+    std::atomic<double> last_prefill_tps_{0.0};
+    std::atomic<double> last_decode_tps_{0.0};
     std::thread worker_;
 
     void worker_loop() {
@@ -267,8 +271,28 @@ class OpenAIServer : public HttpServerBase {
             {
                 std::unique_lock<std::mutex> lk(sched_mu_);
                 if (active.empty() && pending_.empty()) {
-                    sched_cv_.wait(lk, [&]() { return stop_worker_ || !pending_.empty(); });
+                    sched_cv_.wait(lk, [&]() {
+                        return stop_worker_ || !pending_.empty() ||
+                               kv_trim_requested_.load(std::memory_order_acquire);
+                    });
                     if (stop_worker_) break;
+                }
+                if (active.empty() && kv_trim_requested_.exchange(false, std::memory_order_acq_rel)) {
+                    for (int s = 0; s < max_slots; ++s) {
+                        slot_used[s] = false;
+                        slot_blocks[s].clear();
+                        slot_inplace_toks[s].clear();
+                        slot_inplace_hwm[s] = 0;
+                        slot_dspark_valid[s] = false;
+                        slot_dspark_written[s] = 0;
+                        if constexpr (requires { model_.clear_slot_block_table(s); }) {
+                            model_.clear_slot_block_table(s);
+                        }
+                        model_.reset_cache(s);
+                    }
+                    prefix_cache.init(model_.num_kv_blocks, model_.num_snapshots);
+                    metrics_.update_kv_usage(prefix_cache.total_blocks() - prefix_cache.free_block_count(),
+                                             prefix_cache.total_blocks());
                 }
                 prune_cancelled_pending_locked(pending_);
                 while (!pending_.empty() && (int)active.size() < max_slots && !has_active_leader()) {
@@ -395,6 +419,8 @@ class OpenAIServer : public HttpServerBase {
             //    - Otherwise run ONE prefill chunk (max_chunk) on ONE prefilling request (leader first),
             //      then interleave batched decode steps for all ready-to-decode slots!
             int chunk = model_.max_batch_tokens;
+            const int dyn_cap = dynamic_prefill_chunk_cap_.load(std::memory_order_acquire);
+            if (dyn_cap > 0 && dyn_cap < chunk) chunk = dyn_cap;
             bool defer_heavy_for_ttft = false;
             size_t prefilling_cnt = 0;
             size_t decoding_cnt = 0;
@@ -1781,6 +1807,16 @@ class OpenAIServer : public HttpServerBase {
             tin.finish_reason = fin_reason;
             tin.error = worker_err.message;
             record_request_telemetry(tin);
+            const double total_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - st->t_start).count();
+            const int uncached_prompt = std::max(0, tin.prompt_tokens - tin.cached_tokens);
+            if (uncached_prompt > 0 && ttft_ms > 1e-6) {
+                last_prefill_tps_.store((double)uncached_prompt * 1000.0 / ttft_ms, std::memory_order_release);
+            }
+            const double decode_ms = std::max(0.0, total_ms - ttft_ms);
+            if (completion_tokens > 0 && decode_ms > 1e-6) {
+                last_decode_tps_.store((double)completion_tokens * 1000.0 / decode_ms, std::memory_order_release);
+            }
         };
 
         if (!client_ok) {
@@ -1984,6 +2020,26 @@ public:
 
     void set_prefill_scout(const PrefillScoutConfig& cfg) {
         prefill_scout_.configure(cfg);
+    }
+
+    void request_kv_trim() {
+        {
+            std::lock_guard<std::mutex> lk(sched_mu_);
+            kv_trim_requested_.store(true, std::memory_order_release);
+        }
+        sched_cv_.notify_all();
+    }
+
+    void set_dynamic_prefill_chunk_cap(int cap) {
+        dynamic_prefill_chunk_cap_.store(std::max(0, cap), std::memory_order_release);
+    }
+
+    double last_prefill_tps() const {
+        return last_prefill_tps_.load(std::memory_order_acquire);
+    }
+
+    double last_decode_tps() const {
+        return last_decode_tps_.load(std::memory_order_acquire);
     }
 };
 

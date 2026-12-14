@@ -353,10 +353,10 @@ Turn an Android flagship (e.g., Pixel 11 Pro XL, Snapdragon 8 Elite, Dimensity 9
 
 ### Android (`mobile/android/` — Pixel 11 Pro XL / ARM64 Vulkan + NEON + Opt-in LiteRT NPU)
 
-1. **Build & install the APK (`arm64-v8a`, Vulkan + NEON `dotprod`/`fp16`/`i8mm`):**
+1. **Build & install the APK (`arm64-v8a`, Vulkan + NEON `dotprod`/`fp16`/`i8mm`, requires Android SDK 35 + NDK + Gradle 8.x):**
    ```bash
    cd mobile/android
-   ./gradlew assembleDebug
+   gradle assembleDebug
    adb install -r app/build/outputs/apk/debug/app-debug.apk
    ```
    Or cross-compile only the JNI library / standalone Android CLI directly via `Makefile`:
@@ -366,15 +366,16 @@ Turn an Android flagship (e.g., Pixel 11 Pro XL, Snapdragon 8 Elite, Dimensity 9
    # Standalone Android CLI (warpgrid-android-arm64)
    make ANDROID=1 VULKAN=1 ANDROID_ARM64_MARCH="-march=armv8.2-a+dotprod+fp16+i8mm"
    ```
-2. **Push a Gemma 3 / 4 / 5 GGUF model to the phone:**
+2. **Push a Gemma 3 / 4 / 5 GGUF model to app-scoped storage (or use the in-app **Import GGUF Model...** picker):**
    ```bash
-   adb push ./gemma-3-4b-it-q4_k_m.gguf /sdcard/Download/gemma-3-4b-it-q4_k_m.gguf
+   adb shell mkdir -p /sdcard/Android/data/com.warpgrid.android/files/models
+   adb push ./gemma-3-4b-it-q4_k_m.gguf /sdcard/Android/data/com.warpgrid.android/files/models/gemma-3-4b-it-q4_k_m.gguf
    ```
 3. **Launch `WarpGrid LAN` on the phone** and tap **Start LAN Server (`0.0.0.0`)**:
-   - Runs inside `WarpGridLanService` (`FOREGROUND_SERVICE_DATA_SYNC`) with `PARTIAL_WAKE_LOCK` + Wi-Fi low-latency lock.
+   - Runs inside `WarpGridLanService` (`FOREGROUND_SERVICE_DATA_SYNC`) with `PARTIAL_WAKE_LOCK`, Wi-Fi low-latency lock, and Android 15 `onTimeout` graceful shutdown.
    - Advertises `_openai._tcp` over mDNS/NSD on the local Wi-Fi network.
-   - Automatically forwards Android `onTrimMemory()` and `PowerManager` thermal status changes to WarpGrid's LMK memory-budget guard and thermal prefill chunker.
-   - Supports opt-in `dlopen` LiteRT NPU/TPU prefill offload (`src/android/litert_npu_plugin.hpp`, probing `libLiteRtRuntimeCApi.so` + Pixel Tensor G5/G6 TPU, Qualcomm QNN, or MediaTek NeuroPilot dispatch libraries) with automatic graceful fallback to Vulkan/NEON when absent.
+   - Automatically forwards Android `onTrimMemory()` and `PowerManager` thermal status changes to WarpGrid's LMK memory-budget guard, server KV trimmer, and live thermal prefill chunker.
+   - Includes opt-in `dlopen` LiteRT NPU/TPU runtime probing (`src/android/litert_npu_plugin.hpp` / `wg_mobile_probe_litert_npu`, probing `libLiteRtRuntimeCApi.so` + Pixel Tensor G5/G6 TPU, Qualcomm QNN, or MediaTek NeuroPilot dispatch libraries + `AHardwareBuffer` handle hooks) with automatic graceful fallback to Vulkan/NEON when absent.
 
 ### iOS / iPadOS (`mobile/ios/` — `libwarpgrid.xcframework` + SwiftUI LAN App)
 

@@ -116,6 +116,9 @@ WG_MOBILE_API void wg_mobile_set_thermal_state(int android_thermal_status);
 
 WG_MOBILE_API void wg_mobile_set_memory_budget_override(uint64_t budget_bytes);
 
+WG_MOBILE_API const char* wg_mobile_probe_litert_npu(const char* runtime_lib_path,
+                                                     const char* dispatch_dir);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif
@@ -125,6 +128,7 @@ WG_MOBILE_API void wg_mobile_set_memory_budget_override(uint64_t budget_bytes);
 // ============================================================================
 #if defined(__cplusplus) && defined(WARPGRID_MOBILE_API_IMPLEMENTATION)
 
+#include "litert_npu_plugin.hpp"
 #include "../auth.hpp"
 #include "../generic_model.hpp"
 #include "../hw_affinity.hpp"
@@ -539,13 +543,30 @@ struct MobileServerInstance {
         }
     }
 
-    bool read_counts(int64_t& active_out, uint64_t& total_out) {
+    void request_kv_trim_nonblocking() {
+        std::lock_guard<std::mutex> lk(srv_mu);
+        if (server) {
+            server->request_kv_trim();
+        }
+    }
+
+    void set_thermal_chunk_cap(int cap) {
+        std::lock_guard<std::mutex> lk(srv_mu);
+        if (server) {
+            server->set_dynamic_prefill_chunk_cap(cap);
+        }
+    }
+
+    bool read_counts(int64_t& active_out, uint64_t& total_out,
+                     double& prefill_tps_out, double& decode_tps_out) {
         std::lock_guard<std::mutex> lk(srv_mu);
         if (!running.load(std::memory_order_acquire) || !server) {
             return false;
         }
         active_out = server->active_requests();
         total_out = server->total_requests();
+        prefill_tps_out = server->last_prefill_tps();
+        decode_tps_out = server->last_decode_tps();
         return true;
     }
 
@@ -757,8 +778,12 @@ struct MobileEngine {
         }
         int64_t active_reqs = 0;
         uint64_t total_reqs = 0;
-        const bool is_running = (inst != nullptr && inst->read_counts(active_reqs, total_reqs));
+        double prefill_tps = 0.0;
+        double decode_tps = 0.0;
+        const bool is_running = (inst != nullptr && inst->read_counts(active_reqs, total_reqs, prefill_tps, decode_tps));
         std::ostringstream os;
+        os.setf(std::ios::fixed);
+        os.precision(2);
         os << "{";
         if (is_running) {
             os << "\"running\":true,";
@@ -767,6 +792,8 @@ struct MobileEngine {
             os << "\"auth_required\":" << (inst->auth_required ? "true" : "false") << ",";
             os << "\"active_requests\":" << active_reqs << ",";
             os << "\"total_requests\":" << total_reqs << ",";
+            os << "\"last_prefill_tps\":" << prefill_tps << ",";
+            os << "\"last_decode_tps\":" << decode_tps << ",";
             os << "\"model_id\":\"" << json_escape(inst->model_id) << "\"";
         } else {
             os << "\"running\":false,";
@@ -775,6 +802,8 @@ struct MobileEngine {
             os << "\"auth_required\":false,";
             os << "\"active_requests\":0,";
             os << "\"total_requests\":0,";
+            os << "\"last_prefill_tps\":0.00,";
+            os << "\"last_decode_tps\":0.00,";
             os << "\"model_id\":\"\"";
         }
         os << "}";
@@ -1485,6 +1514,11 @@ WG_MOBILE_API int wg_mobile_server_start(const char* bind_host,
         inst->server->set_bind_host(host);
         inst->server->set_install_sigpipe_ignore(false);
         inst->server->set_max_connections(std::clamp(eff_slots * 8, 8, 64));
+        const int init_therm_cap = ink::mobile_thermal_prefill_chunk(
+            lm->model->max_batch_tokens,
+            static_cast<ink::MobileThermalState>(eng.thermal_state.load(std::memory_order_acquire)),
+            eng.detected_platform);
+        inst->server->set_dynamic_prefill_chunk_cap(init_therm_cap);
 
         auto sync = std::make_shared<StartSync>();
         std::weak_ptr<MobileServerInstance> weak_inst = inst;
@@ -1728,16 +1762,23 @@ inline int apply_mobile_pressure(ink::MobileMemoryPressure p, bool from_ios_warn
     if (act == ink::MobilePressureAction::UnloadModel) {
         wg_mobile_unload();
     } else if (act == ink::MobilePressureAction::ShrinkKvCache) {
-        std::lock_guard<std::mutex> lk(eng.mu);
-        if (eng.generating.load(std::memory_order_acquire) ||
-            eng.server_starting.load(std::memory_order_acquire) ||
-            eng.server_stopping.load(std::memory_order_acquire) ||
-            eng.server_inst != nullptr) {
-            eng.trim_pending.store(true, std::memory_order_release);
-        } else if (eng.active_model && eng.active_model->model) {
-            eng.active_model->model->reset_cache(0);
-            eng.metrics.kv_allocated_mb =
-                static_cast<double>(eng.active_model->model->kv_bytes_allocated()) / (1024.0 * 1024.0);
+        std::shared_ptr<MobileServerInstance> srv_to_trim;
+        {
+            std::lock_guard<std::mutex> lk(eng.mu);
+            if (eng.server_inst != nullptr) {
+                srv_to_trim = eng.server_inst;
+            } else if (eng.generating.load(std::memory_order_acquire) ||
+                       eng.server_starting.load(std::memory_order_acquire) ||
+                       eng.server_stopping.load(std::memory_order_acquire)) {
+                eng.trim_pending.store(true, std::memory_order_release);
+            } else if (eng.active_model && eng.active_model->model) {
+                eng.active_model->model->reset_cache(0);
+                eng.metrics.kv_allocated_mb =
+                    static_cast<double>(eng.active_model->model->kv_bytes_allocated()) / (1024.0 * 1024.0);
+            }
+        }
+        if (srv_to_trim) {
+            srv_to_trim->request_kv_trim_nonblocking();
         }
     }
     return static_cast<int>(act);
@@ -1766,12 +1807,37 @@ WG_MOBILE_API void wg_mobile_clear_memory_pressure(void) {
 }
 
 WG_MOBILE_API void wg_mobile_set_thermal_state(int android_thermal_status) {
+    auto& eng = warpgrid::mobile::detail::engine();
     const ink::MobileThermalState st = ink::mobile_thermal_from_android_status(android_thermal_status);
-    warpgrid::mobile::detail::engine().thermal_state.store(static_cast<int>(st), std::memory_order_release);
+    eng.thermal_state.store(static_cast<int>(st), std::memory_order_release);
+    std::shared_ptr<warpgrid::mobile::detail::MobileServerInstance> srv;
+    int base_chunk = 256;
+    {
+        std::lock_guard<std::mutex> lk(eng.mu);
+        srv = eng.server_inst;
+        if (eng.active_model && eng.active_model->model) {
+            base_chunk = eng.active_model->model->max_batch_tokens;
+        }
+    }
+    if (srv) {
+        srv->set_thermal_chunk_cap(ink::mobile_thermal_prefill_chunk(base_chunk, st, eng.detected_platform));
+    }
 }
 
 WG_MOBILE_API void wg_mobile_set_memory_budget_override(uint64_t budget_bytes) {
     warpgrid::mobile::detail::engine().budget_override_bytes.store(budget_bytes, std::memory_order_release);
+}
+
+WG_MOBILE_API const char* wg_mobile_probe_litert_npu(const char* runtime_lib_path,
+                                                     const char* dispatch_dir) {
+    static thread_local std::string tl_npu;
+    warpgrid::android_npu::LiteRtProbeConfig cfg;
+    if (runtime_lib_path && runtime_lib_path[0] != '\0') cfg.runtime_lib_path = runtime_lib_path;
+    if (dispatch_dir && dispatch_dir[0] != '\0') cfg.dispatch_library_dir = dispatch_dir;
+    warpgrid::android_npu::LiteRtNpuRuntime rt;
+    (void)rt.probe(cfg);
+    tl_npu = rt.status_json();
+    return tl_npu.c_str();
 }
 
 }  // extern "C"

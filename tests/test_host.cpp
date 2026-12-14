@@ -6431,15 +6431,15 @@ static void test_model_family_detection() {
         EXPECT_TRUE(f.note.find("MLA") != std::string::npos && f.runnable_generic);
         std::remove(p.c_str());
     }
-    {   // Wave 5B: runnable weights + a tokenizer the engine cannot run (SentencePiece 'llama', or none) are
+    {   // Runnable weights + an unsupported tokenizer ('bert', or none) are
         // refused at detection time, with the reason in the note (no late failure in configure_tokenizer).
-        EXPECT_TRUE(ink::gguf_tokenizer_model_supported("gpt2"));
-        EXPECT_TRUE(!ink::gguf_tokenizer_model_supported("llama") && !ink::gguf_tokenizer_model_supported(""));
-        for (const char* tm : {"llama", ""}) {
+        EXPECT_TRUE(ink::gguf_tokenizer_model_supported("gpt2") && ink::gguf_tokenizer_model_supported("llama"));
+        EXPECT_TRUE(!ink::gguf_tokenizer_model_supported("bert") && !ink::gguf_tokenizer_model_supported(""));
+        for (const char* tm : {"bert", ""}) {
             e7::GgufBuilder gb;
             gb.string("general.architecture", "llama");
             if (*tm) gb.string("tokenizer.ggml.model", tm);
-            std::string p = e7::tmp_path("spm.gguf");
+            std::string p = e7::tmp_path("unsupported_tok.gguf");
             e7::write_bytes(p, gb.build());
             auto f = ink::detect_model_family(p);
             EXPECT_TRUE(f.family == ModelFamily::LlamaGeneric && !f.runnable_generic);
@@ -19235,6 +19235,76 @@ int main() {
         EXPECT_EQ(empty_rt.fallback_reason, std::string("empty runtime_lib_path"));
 
         std::filesystem::remove_all(tmp_dir, ec);
+    });
+
+    run_test("gemma3_sentencepiece_llama_tokenizer_roundtrip", [] {
+        EXPECT_TRUE(ink::gguf_tokenizer_model_supported("gpt2"));
+        EXPECT_TRUE(ink::gguf_tokenizer_model_supported("llama"));
+        EXPECT_TRUE(!ink::gguf_tokenizer_model_supported("bert"));
+
+        ink::Tokenizer tok;
+        std::vector<std::string> vocab = {
+            "<pad>", "<eos>", "<bos>", "<unk>",
+            "<start_of_turn>", "<end_of_turn>",
+            "h", "e", "l", "o", "\xE2\x96\x81", "w", "r", "d",
+            "he", "ll", "hello", "\xE2\x96\x81world",
+            "<0x0A>", "<0x21>"
+        };
+        std::vector<double> ttypes(vocab.size(), 1.0);
+        ttypes[0] = 3.0; ttypes[1] = 3.0; ttypes[2] = 3.0; ttypes[3] = 2.0;
+        ttypes[4] = 3.0; ttypes[5] = 3.0;
+        ttypes[18] = 6.0; ttypes[19] = 6.0;
+        std::vector<double> scores(vocab.size(), -10.0);
+        scores[14] = -3.0;  // "he"
+        scores[15] = -2.0;  // "ll"
+        scores[16] = -1.0;  // "hello"
+        scores[17] = -0.5;  // "▁world"
+        static const std::vector<std::string> kNoMerges;
+        tok.load_from_vocab(vocab, &ttypes, kNoMerges, true, &scores, true);
+        tok.set_chat_template(ink::Tokenizer::ChatTemplate::Gemma);
+
+        const auto ids = tok.encode("hello world\n!", false);
+        EXPECT_TRUE(!ids.empty());
+        EXPECT_EQ(tok.decode(ids, false), std::string("hello world\n!"));
+
+        const auto sp_ids = tok.encode("<start_of_turn>hello<end_of_turn>", true);
+        EXPECT_EQ(sp_ids.front(), 4);
+        EXPECT_EQ(sp_ids.back(), 5);
+    });
+
+    run_test("mobile_lan_server_kv_trim_thermal_and_litert_probe", [] {
+        const auto npu = json::parse(wg_mobile_probe_litert_npu(
+            "/nonexistent/libLiteRtRuntimeCApi.so", "/nonexistent/vendor/lib64"));
+        EXPECT_TRUE(!npu["available"].b);
+        EXPECT_EQ(npu["fallback_backend"].str, std::string("vulkan_or_neon"));
+
+        const std::string path = e7::tmp_path("tiny_mobile_trim_srv.gguf");
+        e7::TinySpec spec;
+        spec.bias = false;
+        spec.seed = 9101;
+        (void)e7::build_tiny_gguf(spec, path);
+
+        EXPECT_EQ(wg_mobile_init(), WG_MOBILE_OK);
+        wg_mobile_clear_memory_pressure();
+        wg_mobile_set_memory_budget_override(0);
+        wg_mobile_set_thermal_state(0);
+        EXPECT_EQ(wg_mobile_load_model(path.c_str(), 512, 2, 0, 1), WG_MOBILE_OK);
+        EXPECT_EQ(wg_mobile_server_start("127.0.0.1", 0, "wg-test-trim-key", 1), WG_MOBILE_OK);
+
+        const auto st = json::parse(wg_mobile_server_status_json());
+        EXPECT_TRUE(st["running"].b);
+        EXPECT_TRUE(st.contains("last_prefill_tps"));
+        EXPECT_TRUE(st.contains("last_decode_tps"));
+
+        wg_mobile_set_thermal_state(4);
+        EXPECT_EQ(wg_mobile_on_memory_pressure(10), static_cast<int>(ink::MobilePressureAction::ShrinkKvCache));
+        EXPECT_EQ(wg_mobile_server_is_running(), 1);
+
+        wg_mobile_set_thermal_state(0);
+        wg_mobile_clear_memory_pressure();
+        wg_mobile_server_stop();
+        wg_mobile_unload();
+        std::remove(path.c_str());
     });
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

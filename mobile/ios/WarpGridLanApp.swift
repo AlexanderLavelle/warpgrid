@@ -23,7 +23,7 @@ final class WarpGridLanController: ObservableObject {
 
     init() {
         _ = wg_mobile_init()
-        apiKey = Self.generateBearerToken()
+        apiKey = Self.generateBearerToken() ?? ""
         installSystemObservers()
         startPolling()
     }
@@ -32,16 +32,31 @@ final class WarpGridLanController: ObservableObject {
         pollTimer?.invalidate()
         if let o = memObserver { NotificationCenter.default.removeObserver(o) }
         if let o = thermalObserver { NotificationCenter.default.removeObserver(o) }
-        stopServer()
+        bonjourService?.stop()
+        bonjourService = nil
+        if wg_mobile_server_is_running() != 0 {
+            wg_mobile_server_stop()
+        }
+        if wg_mobile_is_loaded() != 0 {
+            wg_mobile_unload()
+        }
+        DispatchQueue.main.async {
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
     }
 
     func startServer() {
         let path = modelPath.trimmingCharacters(in: .whitespacesAndNewlines)
         let port = Int32(portText) ?? 8000
         let maxSeq = Int32(maxSeqText) ?? 4096
-        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? Self.generateBearerToken()
-            : apiKey
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let key = trimmedKey.isEmpty ? Self.generateBearerToken() : trimmedKey else {
+            DispatchQueue.main.async {
+                self.statusLine = "Error: failed to generate secure bearer token"
+                self.isRunning = false
+            }
+            return
+        }
 
         DispatchQueue.main.async {
             self.apiKey = key
@@ -80,13 +95,14 @@ final class WarpGridLanController: ObservableObject {
                 return
             }
 
+            let boundPort = Self.parseBoundPort(fallback: port)
             let ip = Self.resolveLanIpv4()
-            let url = "http://\(ip):\(port)/v1"
+            let url = "http://\(ip):\(boundPort)/v1"
             DispatchQueue.main.async {
                 self.lanUrl = url
                 self.isRunning = true
                 self.statusLine = "Serving on \(url)"
-                self.publishBonjour(port: port)
+                self.publishBonjour(port: boundPort)
             }
         }
     }
@@ -125,8 +141,11 @@ final class WarpGridLanController: ObservableObject {
             forName: UIApplication.didReceiveMemoryWarningNotification,
             object: nil,
             queue: .main
-        ) { _ in
-            _ = wg_mobile_on_ios_memory_warning()
+        ) { [weak self] _ in
+            let action = wg_mobile_on_ios_memory_warning()
+            if action == 3 {
+                self?.stopServer()
+            }
         }
         thermalObserver = NotificationCenter.default.addObserver(
             forName: ProcessInfo.thermalStateDidChangeNotification,
@@ -155,10 +174,21 @@ final class WarpGridLanController: ObservableObject {
         }
     }
 
-    private static func generateBearerToken() -> String {
+    private static func generateBearerToken() -> String? {
         var bytes = [UInt8](repeating: 0, count: 16)
-        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        guard status == errSecSuccess else { return nil }
         return "wg-" + bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func parseBoundPort(fallback: Int32) -> Int32 {
+        let raw = String(cString: wg_mobile_server_status_json())
+        guard let data = raw.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let p = obj["port"] as? Int, p > 0 else {
+            return fallback
+        }
+        return Int32(p)
     }
 
     private static func resolveLanIpv4() -> String {
