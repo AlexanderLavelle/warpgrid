@@ -39,6 +39,10 @@ if(ANDROID_ABI STREQUAL "arm64-v8a" AND WARPGRID_ARM64_MARCH)
     target_compile_options(warpgrid_android PRIVATE ${WARPGRID_ARM64_MARCH})
 endif()
 
+target_link_options(warpgrid_android PRIVATE
+    -Wl,-z,max-page-size=16384
+)
+
 target_link_libraries(warpgrid_android PRIVATE
     log
     dl
@@ -47,5 +51,9 @@ target_link_libraries(warpgrid_android PRIVATE
 
 if(WARPGRID_ENABLE_VULKAN)
     target_compile_definitions(warpgrid_android PRIVATE WARPGRID_VULKAN=1)
-    target_link_libraries(warpgrid_android PRIVATE vulkan)
+    target_link_options(warpgrid_android PRIVATE
+    -Wl,-z,max-page-size=16384
+)
+
+target_link_libraries(warpgrid_android PRIVATE vulkan)
 endif()
