@@ -2499,6 +2499,37 @@ private:
                 quantize_act(x, T, K, actq_tmp_);
                 xq = &actq_tmp_;
             }
+            const gguf::Q8Gemm16x16Fn gemm16 = T >= gguf::kQ8PackMinT ? gguf::q8_gemm_16x16_sme2_fn(W.type) : nullptr;
+            if (gemm16 && xq->packed()) {
+                // ARMv9.2 SME2 16x16 streaming outer-product GEMM (16 weight rows x 16 tokens per call).
+                const gguf::Q8ActPacked& Pk = *xq->packed();
+                const int64_t want = (N + (int64_t)nthr * 4 - 1) / ((int64_t)nthr * 4);
+                const int64_t gchunk = std::clamp<int64_t>((want + 15) / 16 * 16, 16, 64);
+                const int g_tasks = (int)((N + gchunk - 1) / gchunk);
+                const int panels = (T + gguf::kQ8Panel - 1) / gguf::kQ8Panel;
+                active_pool.run(g_tasks, [&](int task, int) {
+                    const int64_t n0 = (int64_t)task * gchunk, n1 = std::min(N, n0 + gchunk);
+                    alignas(64) float out[16 * 16];
+                    const uint8_t* rows[16];
+                    for (int p = 0; p < panels; p += 2) {
+                        const gguf::Q8Panel xp0 = Pk.panel(p);
+                        const gguf::Q8Panel xp1 = (p + 1 < panels) ? Pk.panel(p + 1) : xp0;
+                        const int t0 = p * gguf::kQ8Panel;
+                        const int nt = std::min(16, T - t0);
+                        for (int64_t n = n0; n < n1; n += 16) {
+                            const int nr = (int)std::min<int64_t>(16, n1 - n);
+                            for (int i = 0; i < 16; ++i) rows[i] = W.row(n + std::min(i, nr - 1));
+                            gemm16(rows, xp0, xp1, K, out);
+                            for (int t = 0; t < nt; ++t) {
+                                float* yt = y + (size_t)(t0 + t) * N + n;
+                                for (int i = 0; i < nr; ++i)
+                                    yt[i] = out[i * 16 + t] + (has_bias ? (*bias)[(size_t)(n + i)] : 0.0f);
+                            }
+                        }
+                    }
+                });
+                return;
+            }
             const gguf::Q8GemmFn gemm = T >= gguf::kQ8PackMinT ? gguf::q8_gemm_4x8_fn(W.type) : nullptr;
             if (gemm && xq->packed()) {
                 // Packed GEMM: 4 weight rows x 8 tokens per kernel call, every output bit-identical to
