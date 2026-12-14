@@ -130,6 +130,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/cold_moe_cache.hpp"
 #include "metal/metal_smallbox.hpp"
 #include "../src/tier_policy.hpp"
+#include "../src/mobile_memory_policy.hpp"
 #include "../src/telemetry.hpp"
 #include "../src/tokenizer.hpp"
 #include "../src/tp_comm.hpp"
@@ -18672,6 +18673,504 @@ int main() {
     run_test("test_cold_moe_cold_start_prefill_warmup", test_cold_moe_cold_start_prefill_warmup);
     run_test("test_cold_moe_fast_victim_selector_and_ghost_admission", test_cold_moe_fast_victim_selector_and_ghost_admission);
     run_test("test_cold_moe_telemetry_counters_export", test_cold_moe_telemetry_counters_export);
+
+    run_test("mobile_memory_policy_proc_meminfo_and_host_probe", [] {
+        uint64_t total = 0, avail = 0;
+        const std::string sample =
+            "MemTotal:       12288000 kB\n"
+            "MemFree:         2048000 kB\n"
+            "MemAvailable:    7680000 kB\n"
+            "Buffers:          128000 kB\n"
+            "Cached:          3072000 kB\n";
+        EXPECT_TRUE(ink::parse_proc_meminfo(sample, total, avail));
+        EXPECT_EQ(total, 12288000ull * 1024ull);
+        EXPECT_EQ(avail, 7680000ull * 1024ull);
+
+        uint64_t total_legacy = 0, avail_legacy = 0;
+        const std::string legacy_kernel =
+            "MemTotal:        8192000 kB\n"
+            "MemFree:         1000000 kB\n"
+            "Buffers:          200000 kB\n"
+            "Cached:          2500000 kB\n";
+        EXPECT_TRUE(ink::parse_proc_meminfo(legacy_kernel, total_legacy, avail_legacy));
+        EXPECT_EQ(total_legacy, 8192000ull * 1024ull);
+        EXPECT_EQ(avail_legacy, 3700000ull * 1024ull);
+
+        uint64_t bad_t = 99, bad_a = 99;
+        EXPECT_TRUE(!ink::parse_proc_meminfo("garbage without meminfo fields\n", bad_t, bad_a));
+        EXPECT_EQ(bad_t, 0ull);
+        EXPECT_EQ(bad_a, 0ull);
+
+        const ink::MobileMemoryProbe probe = ink::probe_mobile_memory_budget();
+        EXPECT_TRUE(probe.probe_ok);
+        EXPECT_TRUE(probe.total_ram_bytes > 0ull);
+        EXPECT_TRUE(probe.available_bytes > 0ull);
+        EXPECT_TRUE(probe.available_bytes <= probe.total_ram_bytes);
+        EXPECT_TRUE(probe.safe_headroom_fraction > 0.0 && probe.safe_headroom_fraction <= 1.0);
+    });
+
+    run_test("mobile_memory_policy_expert_slot_count", [] {
+        constexpr uint64_t kMiB = 1024ull * 1024ull;
+        EXPECT_EQ(ink::expert_slot_count(0, 2 * kMiB, 1024, 8), 0);
+        EXPECT_EQ(ink::expert_slot_count(512 * kMiB, 0, 1024, 8), 0);
+        EXPECT_EQ(ink::expert_slot_count(512 * kMiB, 2 * kMiB, 0, 8), 0);
+        EXPECT_EQ(ink::expert_slot_count(10 * kMiB, 2 * kMiB, 1024, 8), 0);
+        EXPECT_EQ(ink::expert_slot_count(16 * kMiB, 2 * kMiB, 1024, 8), 8);
+        EXPECT_EQ(ink::expert_slot_count(512 * kMiB, 2 * kMiB, 1024, 8), 256);
+        EXPECT_EQ(ink::expert_slot_count(4096 * kMiB, 2 * kMiB, 1024, 8), 1024);
+    });
+
+    run_test("mobile_memory_policy_iphone_8gb_and_12gb_pro_jetsam", [] {
+        constexpr uint64_t kGiB = 1024ull * 1024ull * 1024ull;
+
+        ink::MobileMemoryPlanInput ip8_small;
+        ip8_small.platform = ink::MobilePlatform::IOS;
+        ip8_small.total_ram_bytes = 8ull * kGiB;
+        ip8_small.available_ram_bytes = static_cast<uint64_t>(4.5 * (double)kGiB);
+        ip8_small.model_file_bytes = static_cast<uint64_t>(2.2 * (double)kGiB);
+        ip8_small.n_layers = 28;
+        ip8_small.num_kv_heads = 4;
+        ip8_small.head_dim = 128;
+        ip8_small.requested_seq_len = 8192;
+        const auto p8_small = ink::plan_mobile_memory(ip8_small);
+        EXPECT_TRUE(!p8_small.budget_impossible);
+        EXPECT_EQ(p8_small.weight_mode, ink::MobileWeightMode::Resident);
+        EXPECT_TRUE(!p8_small.use_mmap);
+        EXPECT_TRUE(p8_small.safe_budget_bytes <= static_cast<uint64_t>(ip8_small.available_ram_bytes * 0.70 + 1.0));
+        EXPECT_TRUE(p8_small.est_total_bytes <= p8_small.safe_budget_bytes);
+        EXPECT_EQ(p8_small.final_seq_len, 8192);
+        EXPECT_EQ(p8_small.prefill_chunk_size, 256);
+
+        ink::MobileMemoryPlanInput ip8_med = ip8_small;
+        ip8_med.model_file_bytes = static_cast<uint64_t>(4.6 * (double)kGiB);
+        ip8_med.n_layers = 32;
+        ip8_med.num_kv_heads = 8;
+        ip8_med.head_dim = 128;
+        ip8_med.requested_seq_len = 8192;
+        const auto p8_med = ink::plan_mobile_memory(ip8_med);
+        EXPECT_TRUE(!p8_med.budget_impossible);
+        EXPECT_EQ(p8_med.weight_mode, ink::MobileWeightMode::MmapDirect);
+        EXPECT_TRUE(p8_med.use_mmap);
+        EXPECT_TRUE(p8_med.kv_quant != ink::MobileKvQuant::F16);
+        EXPECT_TRUE(p8_med.est_total_bytes <= p8_med.safe_budget_bytes);
+
+        ink::MobileMemoryPlanInput ip12_pro = ip8_med;
+        ip12_pro.total_ram_bytes = 12ull * kGiB;
+        ip12_pro.available_ram_bytes = static_cast<uint64_t>(7.8 * (double)kGiB);
+        const auto p12 = ink::plan_mobile_memory(ip12_pro);
+        EXPECT_TRUE(!p12.budget_impossible);
+        EXPECT_TRUE(p12.safe_budget_bytes > p8_med.safe_budget_bytes);
+        EXPECT_EQ(p12.weight_mode, ink::MobileWeightMode::Resident);
+        EXPECT_TRUE(p12.est_total_bytes <= p12.safe_budget_bytes);
+        EXPECT_TRUE(p12.final_seq_len >= p8_med.final_seq_len);
+    });
+
+    run_test("mobile_memory_policy_android_8_12_16gb_lmk_and_kv_quant_ladder", [] {
+        constexpr uint64_t kGiB = 1024ull * 1024ull * 1024ull;
+
+        auto make_android = [&](uint64_t total_gb, uint64_t avail_gb, uint64_t model_mb, int req_seq) {
+            ink::MobileMemoryPlanInput in;
+            in.platform = ink::MobilePlatform::Android;
+            in.total_ram_bytes = total_gb * kGiB;
+            in.available_ram_bytes = avail_gb * kGiB;
+            in.model_file_bytes = model_mb * 1024ull * 1024ull;
+            in.n_layers = 32;
+            in.num_kv_heads = 8;
+            in.head_dim = 128;
+            in.requested_seq_len = req_seq;
+            return ink::plan_mobile_memory(in);
+        };
+
+        const auto a8 = make_android(8, 5, 3400, 16384);
+        const auto a12 = make_android(12, 8, 3400, 16384);
+        const auto a16 = make_android(16, 11, 3400, 16384);
+
+        EXPECT_TRUE(!a8.budget_impossible);
+        EXPECT_TRUE(!a12.budget_impossible);
+        EXPECT_TRUE(!a16.budget_impossible);
+        EXPECT_TRUE(a8.safe_budget_bytes < a12.safe_budget_bytes);
+        EXPECT_TRUE(a12.safe_budget_bytes < a16.safe_budget_bytes);
+        EXPECT_TRUE(a8.est_total_bytes <= a8.safe_budget_bytes);
+        EXPECT_TRUE(a12.est_total_bytes <= a12.safe_budget_bytes);
+        EXPECT_TRUE(a16.est_total_bytes <= a16.safe_budget_bytes);
+        EXPECT_EQ(a16.kv_quant, ink::MobileKvQuant::F16);
+        EXPECT_EQ(a16.final_seq_len, 16384);
+
+        const auto tight_q8 = make_android(8, 6, 3600, 8192);
+        EXPECT_TRUE(!tight_q8.budget_impossible);
+        EXPECT_EQ(tight_q8.kv_quant, ink::MobileKvQuant::Q8_0);
+        EXPECT_EQ(tight_q8.final_seq_len, 8192);
+
+        const auto tight_q4 = make_android(8, 6, 4000, 8192);
+        EXPECT_TRUE(!tight_q4.budget_impossible);
+        EXPECT_EQ(tight_q4.kv_quant, ink::MobileKvQuant::Q4_1);
+        EXPECT_EQ(tight_q4.final_seq_len, 8192);
+        EXPECT_TRUE(tight_q4.est_total_bytes <= tight_q4.safe_budget_bytes);
+
+        const auto capped_seq = make_android(8, 6, 4200, 8192);
+        EXPECT_TRUE(!capped_seq.budget_impossible);
+        EXPECT_EQ(capped_seq.kv_quant, ink::MobileKvQuant::Q4_1);
+        EXPECT_TRUE(capped_seq.final_seq_len < 8192 && capped_seq.final_seq_len >= 512);
+        EXPECT_TRUE(capped_seq.est_total_bytes <= capped_seq.safe_budget_bytes);
+
+        ink::MobileMemoryPlanInput eq_ios, eq_and;
+        eq_ios.platform = ink::MobilePlatform::IOS;
+        eq_and.platform = ink::MobilePlatform::Android;
+        eq_ios.available_ram_bytes = eq_and.available_ram_bytes = 6ull * kGiB;
+        eq_ios.model_file_bytes = eq_and.model_file_bytes = 2ull * kGiB;
+        const auto p_ios = ink::plan_mobile_memory(eq_ios);
+        const auto p_and = ink::plan_mobile_memory(eq_and);
+        EXPECT_TRUE(p_ios.safe_budget_bytes < p_and.safe_budget_bytes);
+        EXPECT_TRUE(p_ios.reserve_bytes > p_and.reserve_bytes);
+    });
+
+    run_test("mobile_memory_policy_thermal_throttling_chunk_scaling", [] {
+        constexpr uint64_t kGiB = 1024ull * 1024ull * 1024ull;
+        ink::MobileMemoryPlanInput base;
+        base.platform = ink::MobilePlatform::IOS;
+        base.total_ram_bytes = 12ull * kGiB;
+        base.available_ram_bytes = 7ull * kGiB;
+        base.model_file_bytes = 2ull * kGiB;
+        base.requested_seq_len = 4096;
+        base.requested_chunk_size = 512;
+
+        base.thermal_state = ink::MobileThermalState::Nominal;
+        const auto p_nom = ink::plan_mobile_memory(base);
+        base.thermal_state = ink::MobileThermalState::Fair;
+        const auto p_fair = ink::plan_mobile_memory(base);
+        base.thermal_state = ink::MobileThermalState::Serious;
+        const auto p_ser = ink::plan_mobile_memory(base);
+        base.thermal_state = ink::MobileThermalState::Critical;
+        const auto p_crit = ink::plan_mobile_memory(base);
+
+        EXPECT_EQ(p_nom.prefill_chunk_size, 256);
+        EXPECT_EQ(p_fair.prefill_chunk_size, 128);
+        EXPECT_EQ(p_ser.prefill_chunk_size, 64);
+        EXPECT_EQ(p_crit.prefill_chunk_size, 32);
+        EXPECT_TRUE(p_nom.prefill_chunk_size > p_fair.prefill_chunk_size);
+        EXPECT_TRUE(p_fair.prefill_chunk_size > p_ser.prefill_chunk_size);
+        EXPECT_TRUE(p_ser.prefill_chunk_size > p_crit.prefill_chunk_size);
+
+        base.thermal_state = ink::MobileThermalState::Nominal;
+        base.requested_chunk_size = 48;
+        const auto p_small_req = ink::plan_mobile_memory(base);
+        EXPECT_EQ(p_small_req.prefill_chunk_size, 48);
+    });
+
+    run_test("mobile_memory_policy_moe_flash_cold_moe_and_hybrid_kv", [] {
+        constexpr uint64_t kGiB = 1024ull * 1024ull * 1024ull;
+        constexpr uint64_t kMiB = 1024ull * 1024ull;
+
+        auto make_gemma5_moe = [&](ink::MobilePlatform plat, uint64_t total_gb, uint64_t avail_gb, bool hybrid_kv) {
+            ink::MobileMemoryPlanInput in;
+            in.platform = plat;
+            in.total_ram_bytes = total_gb * kGiB;
+            in.available_ram_bytes = avail_gb * kGiB;
+            in.model_file_bytes = 12ull * kGiB;
+            in.dense_weight_bytes = 2ull * kGiB;
+            in.moe_weight_bytes = 10ull * kGiB;
+            in.expert_bytes = 2ull * kMiB;
+            in.n_layers = 30;
+            in.n_local_layers = hybrid_kv ? 25 : 0;
+            in.sliding_window_size = hybrid_kv ? 1024 : 0;
+            in.bounded_local_kv = hybrid_kv;
+            in.num_kv_heads = 8;
+            in.head_dim = 128;
+            in.n_moe_layers = 30;
+            in.n_experts_per_layer = 128;
+            in.n_active_experts = 8;
+            in.requested_seq_len = 8192;
+            return ink::plan_mobile_memory(in);
+        };
+
+        const auto p8 = make_gemma5_moe(ink::MobilePlatform::Android, 8, 5, true);
+        const auto p16 = make_gemma5_moe(ink::MobilePlatform::Android, 16, 11, true);
+        const auto p16_all_global = make_gemma5_moe(ink::MobilePlatform::Android, 16, 11, false);
+
+        EXPECT_TRUE(!p8.budget_impossible);
+        EXPECT_EQ(p8.weight_mode, ink::MobileWeightMode::FlashColdMoe);
+        EXPECT_TRUE(p8.enable_cold_moe);
+        EXPECT_TRUE(p8.use_mmap);
+        EXPECT_TRUE(p8.cold_moe_pool_slots >= p8.cold_moe_min_slots);
+        EXPECT_TRUE(p8.cold_moe_pool_slots <= 30 * 128);
+        EXPECT_TRUE(p8.est_total_bytes <= p8.safe_budget_bytes);
+
+        EXPECT_TRUE(!p16.budget_impossible);
+        EXPECT_EQ(p16.weight_mode, ink::MobileWeightMode::FlashColdMoe);
+        EXPECT_TRUE(p16.enable_cold_moe);
+        EXPECT_TRUE(p16.cold_moe_pool_slots > p8.cold_moe_pool_slots);
+        EXPECT_TRUE(p16.est_total_bytes <= p16.safe_budget_bytes);
+
+        EXPECT_TRUE(!p16_all_global.budget_impossible);
+        EXPECT_TRUE(p16.est_kv_bytes < p16_all_global.est_kv_bytes);
+
+        ink::MobileMemoryPlanInput unbounded_sw;
+        unbounded_sw.platform = ink::MobilePlatform::Android;
+        unbounded_sw.total_ram_bytes = 16ull * kGiB;
+        unbounded_sw.available_ram_bytes = 11ull * kGiB;
+        unbounded_sw.model_file_bytes = 2ull * kGiB;
+        unbounded_sw.n_layers = 32;
+        unbounded_sw.n_local_layers = 32;
+        unbounded_sw.sliding_window_size = 1024;
+        unbounded_sw.bounded_local_kv = false;
+        unbounded_sw.num_kv_heads = 8;
+        unbounded_sw.head_dim = 128;
+        unbounded_sw.requested_seq_len = 8192;
+        const auto p_unbounded = ink::plan_mobile_memory(unbounded_sw);
+        EXPECT_TRUE(!p_unbounded.budget_impossible);
+        EXPECT_EQ(p_unbounded.est_kv_bytes, 1024ull * kMiB);
+    });
+
+    run_test("mobile_memory_policy_budget_impossible_fail_closed", [] {
+        constexpr uint64_t kGiB = 1024ull * 1024ull * 1024ull;
+
+        ink::MobileMemoryPlanInput huge_dense;
+        huge_dense.platform = ink::MobilePlatform::IOS;
+        huge_dense.total_ram_bytes = 8ull * kGiB;
+        huge_dense.available_ram_bytes = static_cast<uint64_t>(4.5 * (double)kGiB);
+        huge_dense.model_file_bytes = 14ull * kGiB;
+        huge_dense.n_layers = 40;
+        huge_dense.num_kv_heads = 8;
+        huge_dense.head_dim = 128;
+        huge_dense.requested_seq_len = 4096;
+        const auto p_huge = ink::plan_mobile_memory(huge_dense);
+        EXPECT_TRUE(p_huge.budget_impossible);
+        EXPECT_TRUE(!p_huge.reason.empty());
+        EXPECT_TRUE(p_huge.min_required_bytes > p_huge.safe_budget_bytes);
+
+        ink::MobileMemoryPlanInput crit_press;
+        crit_press.platform = ink::MobilePlatform::Android;
+        crit_press.available_ram_bytes = 6ull * kGiB;
+        crit_press.model_file_bytes = 2ull * kGiB;
+        crit_press.memory_pressure = ink::MobileMemoryPressure::Critical;
+        const auto p_crit = ink::plan_mobile_memory(crit_press);
+        EXPECT_TRUE(p_crit.budget_impossible);
+        EXPECT_TRUE(!p_crit.reason.empty());
+
+        ink::MobileMemoryPlanInput bad_geom;
+        bad_geom.platform = ink::MobilePlatform::Android;
+        bad_geom.available_ram_bytes = 6ull * kGiB;
+        bad_geom.model_file_bytes = 2ull * kGiB;
+        bad_geom.n_layers = 0;
+        const auto p_bad = ink::plan_mobile_memory(bad_geom);
+        EXPECT_TRUE(p_bad.budget_impossible);
+        EXPECT_TRUE(!p_bad.reason.empty());
+
+        ink::MobileMemoryPlanInput locked_f16;
+        locked_f16.platform = ink::MobilePlatform::IOS;
+        locked_f16.available_ram_bytes = 3ull * kGiB;
+        locked_f16.model_file_bytes = 2ull * kGiB;
+        locked_f16.allow_mmap = false;
+        locked_f16.n_layers = 32;
+        locked_f16.num_kv_heads = 8;
+        locked_f16.head_dim = 128;
+        locked_f16.requested_seq_len = 4096;
+        locked_f16.min_seq_len = 4096;
+        locked_f16.force_kv_quant = true;
+        locked_f16.preferred_kv_quant = ink::MobileKvQuant::F16;
+        const auto p_locked = ink::plan_mobile_memory(locked_f16);
+        EXPECT_TRUE(p_locked.budget_impossible);
+        EXPECT_TRUE(!p_locked.reason.empty());
+    });
+
+    run_test("mobile_memory_policy_pressure_and_lmk_trim_actions", [] {
+        EXPECT_EQ(ink::mobile_pressure_action(ink::MobileMemoryPressure::Normal),
+                  ink::MobilePressureAction::None);
+        EXPECT_EQ(ink::mobile_pressure_action(ink::MobileMemoryPressure::Moderate),
+                  ink::MobilePressureAction::EvictColdExperts);
+        EXPECT_EQ(ink::mobile_pressure_action(ink::MobileMemoryPressure::Low),
+                  ink::MobilePressureAction::ShrinkKvCache);
+        EXPECT_EQ(ink::mobile_pressure_action(ink::MobileMemoryPressure::Critical),
+                  ink::MobilePressureAction::UnloadModel);
+
+        EXPECT_EQ(ink::mobile_pressure_from_android_trim(0), ink::MobileMemoryPressure::Normal);
+        EXPECT_EQ(ink::mobile_pressure_from_android_trim(5), ink::MobileMemoryPressure::Moderate);
+        EXPECT_EQ(ink::mobile_pressure_from_android_trim(10), ink::MobileMemoryPressure::Low);
+        EXPECT_EQ(ink::mobile_pressure_from_android_trim(15), ink::MobileMemoryPressure::Critical);
+        EXPECT_EQ(ink::mobile_pressure_from_android_trim(20), ink::MobileMemoryPressure::Moderate);
+        EXPECT_EQ(ink::mobile_pressure_from_android_trim(40), ink::MobileMemoryPressure::Low);
+        EXPECT_EQ(ink::mobile_pressure_from_android_trim(80), ink::MobileMemoryPressure::Critical);
+
+        constexpr uint64_t kMiB = 1024ull * 1024ull;
+        EXPECT_EQ(ink::mobile_pressure_from_ios_memory_warning(128ull * kMiB, 2048ull * kMiB),
+                  ink::MobileMemoryPressure::Critical);
+        EXPECT_EQ(ink::mobile_pressure_from_ios_memory_warning(600ull * kMiB, 2048ull * kMiB),
+                  ink::MobileMemoryPressure::Low);
+    });
+
+    run_test("mobile_memory_policy_zero_headroom_incomplete_moe_head_dim_and_android_thermal", [] {
+        constexpr uint64_t kGiB = 1024ull * 1024ull * 1024ull;
+
+        ink::MobileMemoryPlanInput exhausted;
+        exhausted.platform = ink::MobilePlatform::IOS;
+        exhausted.total_ram_bytes = 8ull * kGiB;
+        exhausted.available_ram_bytes = 0;
+        exhausted.model_file_bytes = 1ull * kGiB;
+        const auto p_exh = ink::plan_mobile_memory(exhausted);
+        EXPECT_TRUE(p_exh.budget_impossible);
+        EXPECT_TRUE(!p_exh.reason.empty());
+
+        ink::MobileMemoryPlanInput unknown_avail = exhausted;
+        unknown_avail.available_ram_bytes = ink::kMobileRamUnknown;
+        const auto p_unk = ink::plan_mobile_memory(unknown_avail);
+        EXPECT_TRUE(!p_unk.budget_impossible);
+        EXPECT_TRUE(p_unk.safe_budget_bytes > 0ull);
+
+        ink::MobileMemoryPlanInput incomplete_moe;
+        incomplete_moe.platform = ink::MobilePlatform::Android;
+        incomplete_moe.total_ram_bytes = 8ull * kGiB;
+        incomplete_moe.available_ram_bytes = 5ull * kGiB;
+        incomplete_moe.model_file_bytes = 12ull * kGiB;
+        incomplete_moe.moe_weight_bytes = 10ull * kGiB;
+        incomplete_moe.expert_bytes = 0;
+        const auto p_inc = ink::plan_mobile_memory(incomplete_moe);
+        EXPECT_TRUE(p_inc.budget_impossible);
+        EXPECT_TRUE(p_inc.min_required_bytes >= 6ull * kGiB);
+
+        ink::MobileMemoryPlanInput odd_hdim;
+        odd_hdim.platform = ink::MobilePlatform::Android;
+        odd_hdim.available_ram_bytes = 6ull * kGiB;
+        odd_hdim.model_file_bytes = 2ull * kGiB;
+        odd_hdim.n_layers = 32;
+        odd_hdim.num_kv_heads = 8;
+        odd_hdim.head_dim = 80;
+        odd_hdim.requested_seq_len = 4096;
+        odd_hdim.preferred_kv_quant = ink::MobileKvQuant::Q4_1;
+        EXPECT_TRUE(!ink::mobile_kv_quant_supported(80, ink::MobileKvQuant::Q8_0));
+        EXPECT_TRUE(!ink::mobile_kv_quant_supported(80, ink::MobileKvQuant::Q4_1));
+        EXPECT_TRUE(ink::mobile_kv_quant_supported(80, ink::MobileKvQuant::F16));
+        const auto p_odd = ink::plan_mobile_memory(odd_hdim);
+        EXPECT_TRUE(!p_odd.budget_impossible);
+        EXPECT_EQ(p_odd.kv_quant, ink::MobileKvQuant::F16);
+        EXPECT_EQ(p_odd.est_kv_bytes, 32ull * 8ull * 80ull * 4ull * 4096ull);
+
+        odd_hdim.force_kv_quant = true;
+        const auto p_odd_forced = ink::plan_mobile_memory(odd_hdim);
+        EXPECT_TRUE(p_odd_forced.budget_impossible);
+
+        EXPECT_EQ(ink::mobile_thermal_from_android_status(0), ink::MobileThermalState::Nominal);
+        EXPECT_EQ(ink::mobile_thermal_from_android_status(1), ink::MobileThermalState::Fair);
+        EXPECT_EQ(ink::mobile_thermal_from_android_status(2), ink::MobileThermalState::Fair);
+        EXPECT_EQ(ink::mobile_thermal_from_android_status(3), ink::MobileThermalState::Serious);
+        EXPECT_EQ(ink::mobile_thermal_from_android_status(4), ink::MobileThermalState::Critical);
+        EXPECT_EQ(ink::mobile_thermal_from_android_status(5), ink::MobileThermalState::Critical);
+        EXPECT_EQ(ink::mobile_thermal_from_android_status(6), ink::MobileThermalState::Critical);
+        EXPECT_EQ(ink::mobile_thermal_prefill_chunk(
+            256, static_cast<ink::MobileThermalState>(6), ink::MobilePlatform::Android), 32);
+
+        ink::MobileMemoryPlanInput pg_in;
+        pg_in.platform = ink::MobilePlatform::Android;
+        pg_in.available_ram_bytes = 8ull * kGiB;
+        pg_in.model_file_bytes = 1ull * kGiB;
+        pg_in.n_layers = 8;
+        pg_in.num_kv_heads = 4;
+        pg_in.head_dim = 128;
+        pg_in.kv_page_tokens = 256;
+        pg_in.requested_seq_len = 513;
+        const auto p_pg = ink::plan_mobile_memory(pg_in);
+        EXPECT_TRUE(!p_pg.budget_impossible);
+        EXPECT_EQ(p_pg.final_seq_len, 513);
+        EXPECT_EQ(p_pg.est_kv_bytes, 8ull * 4ull * 128ull * 4ull * 768ull);
+
+        ink::MobileMemoryPlanInput tiny_seq = pg_in;
+        tiny_seq.requested_seq_len = 32;
+        const auto p_tiny = ink::plan_mobile_memory(tiny_seq);
+        EXPECT_TRUE(!p_tiny.budget_impossible);
+        EXPECT_EQ(p_tiny.final_seq_len, 32);
+
+        ink::MobileMemoryPlanInput strict_cap;
+        strict_cap.platform = ink::MobilePlatform::Android;
+        strict_cap.available_ram_bytes = 8ull * kGiB;
+        strict_cap.explicit_budget_bytes = 3ull * kGiB;
+        strict_cap.model_file_bytes = 4ull * kGiB;
+        const auto p_strict = ink::plan_mobile_memory(strict_cap);
+        EXPECT_TRUE(p_strict.budget_impossible);
+
+        ink::MobileMemoryPlanInput mla_in = pg_in;
+        mla_in.mla_kv_dim = 576;
+        mla_in.requested_seq_len = 512;
+        const auto p_mla = ink::plan_mobile_memory(mla_in);
+        EXPECT_TRUE(!p_mla.budget_impossible);
+        EXPECT_EQ(p_mla.est_kv_bytes, 8ull * 576ull * 2ull * 512ull);
+
+        ink::MobileMemoryPlanInput gqa_scratch;
+        gqa_scratch.platform = ink::MobilePlatform::Android;
+        gqa_scratch.available_ram_bytes = 12ull * kGiB;
+        gqa_scratch.model_file_bytes = 2ull * kGiB;
+        gqa_scratch.n_layers = 8;
+        gqa_scratch.num_q_heads = 32;
+        gqa_scratch.num_kv_heads = 1;
+        gqa_scratch.head_dim = 128;
+        gqa_scratch.num_threads = 8;
+        gqa_scratch.requested_seq_len = 131072;
+        gqa_scratch.requested_chunk_size = 32;
+        const auto p_gqa = ink::plan_mobile_memory(gqa_scratch);
+        EXPECT_TRUE(!p_gqa.budget_impossible);
+        EXPECT_TRUE(p_gqa.est_scratch_bytes >= 128ull * 1024ull * 1024ull);
+
+        ink::MobileMemoryPlanInput q4_sink_cmp;
+        q4_sink_cmp.platform = ink::MobilePlatform::Android;
+        q4_sink_cmp.available_ram_bytes = 8ull * kGiB;
+        q4_sink_cmp.explicit_budget_bytes = 4165ull * 1024ull * 1024ull;
+        q4_sink_cmp.model_file_bytes = 4000ull * 1024ull * 1024ull;
+        q4_sink_cmp.n_layers = 32;
+        q4_sink_cmp.num_kv_heads = 8;
+        q4_sink_cmp.head_dim = 128;
+        q4_sink_cmp.requested_seq_len = 512;
+        q4_sink_cmp.min_seq_len = 512;
+        q4_sink_cmp.q4_sink_per_block = true;
+        const auto p_q8_cheaper = ink::plan_mobile_memory(q4_sink_cmp);
+        EXPECT_TRUE(!p_q8_cheaper.budget_impossible);
+        EXPECT_EQ(p_q8_cheaper.kv_quant, ink::MobileKvQuant::Q8_0);
+    });
+
+    run_test("mobile_memory_policy_runtime_load_guard_integration", [] {
+        const std::string path = e7::tmp_path("tiny_mobile_guard.gguf");
+        e7::TinySpec spec;
+        spec.bias = false;
+        spec.seed = 8421;
+        (void)e7::build_tiny_gguf(spec, path);
+
+        EXPECT_EQ(wg_mobile_init(), WG_MOBILE_OK);
+        wg_mobile_set_thermal_state(0);
+        wg_mobile_on_memory_pressure(0);
+
+        wg_mobile_set_memory_budget_override(1024ull);
+        EXPECT_EQ(wg_mobile_load_model(path.c_str(), 512, 2, 0, 1), WG_MOBILE_ERR_LOAD);
+        EXPECT_EQ(wg_mobile_is_loaded(), 0);
+        EXPECT_TRUE(std::strlen(wg_mobile_last_error()) > 0);
+
+        wg_mobile_set_memory_budget_override(0);
+        EXPECT_EQ(wg_mobile_load_model(path.c_str(), 512, 2, 0, 2), WG_MOBILE_OK);
+        EXPECT_EQ(wg_mobile_is_loaded(), 1);
+        EXPECT_TRUE(std::string(wg_mobile_metrics_json()).find("\"max_seq_len\":512") != std::string::npos);
+        EXPECT_TRUE(wg_mobile_generate("hello", 4, 0.0f, nullptr, nullptr) >= 0);
+
+        EXPECT_EQ(wg_mobile_on_memory_pressure(5), static_cast<int>(ink::MobilePressureAction::None));
+        EXPECT_EQ(wg_mobile_on_memory_pressure(10), static_cast<int>(ink::MobilePressureAction::ShrinkKvCache));
+        EXPECT_EQ(wg_mobile_is_loaded(), 1);
+        EXPECT_TRUE(std::string(wg_mobile_metrics_json()).find("\"kv_allocated_mb\":0.00") != std::string::npos);
+
+        wg_mobile_set_thermal_state(4);
+        EXPECT_TRUE(wg_mobile_generate("hello again", 4, 0.0f, nullptr, nullptr) >= 0);
+        wg_mobile_set_thermal_state(0);
+
+        const int ios_act = wg_mobile_on_ios_memory_warning();
+        EXPECT_TRUE(ios_act == static_cast<int>(ink::MobilePressureAction::ShrinkKvCache) ||
+                    ios_act == static_cast<int>(ink::MobilePressureAction::UnloadModel));
+
+        wg_mobile_on_memory_pressure(0);
+        if (!wg_mobile_is_loaded()) {
+            EXPECT_EQ(wg_mobile_load_model(path.c_str(), 512, 2, 0, 1), WG_MOBILE_OK);
+        }
+        EXPECT_EQ(wg_mobile_on_memory_pressure(80), static_cast<int>(ink::MobilePressureAction::UnloadModel));
+        EXPECT_EQ(wg_mobile_is_loaded(), 0);
+        EXPECT_EQ(wg_mobile_load_model(path.c_str(), 512, 2, 0, 1), WG_MOBILE_ERR_LOAD);
+
+        wg_mobile_on_memory_pressure(0);
+        wg_mobile_unload();
+        std::remove(path.c_str());
+    });
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

@@ -260,4 +260,24 @@ Java_com_warpgrid_android_WarpGridNative_nativeServerStatusJson(JNIEnv* env, job
     return utf8_to_jstring(env, wg_mobile_server_status_json());
 }
 
+JNIEXPORT jint JNICALL
+Java_com_warpgrid_android_WarpGridNative_nativeOnMemoryPressure(JNIEnv*, jobject, jint trim_level) {
+    return static_cast<jint>(wg_mobile_on_memory_pressure(static_cast<int>(trim_level)));
+}
+
+JNIEXPORT void JNICALL
+Java_com_warpgrid_android_WarpGridNative_nativeClearMemoryPressure(JNIEnv*, jobject) {
+    wg_mobile_clear_memory_pressure();
+}
+
+JNIEXPORT void JNICALL
+Java_com_warpgrid_android_WarpGridNative_nativeSetThermalState(JNIEnv*, jobject, jint thermal_status) {
+    wg_mobile_set_thermal_state(static_cast<int>(thermal_status));
+}
+
+JNIEXPORT void JNICALL
+Java_com_warpgrid_android_WarpGridNative_nativeSetMemoryBudgetOverride(JNIEnv*, jobject, jlong budget_bytes) {
+    wg_mobile_set_memory_budget_override(budget_bytes > 0 ? static_cast<uint64_t>(budget_bytes) : 0ull);
+}
+
 }  // extern "C"
