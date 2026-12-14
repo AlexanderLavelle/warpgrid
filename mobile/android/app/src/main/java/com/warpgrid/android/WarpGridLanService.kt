@@ -45,6 +45,7 @@ class WarpGridLanService : Service() {
         val activeLanUrl = AtomicReference("")
         val activeApiKey = AtomicReference("")
         val lastStatusMessage = AtomicReference("Idle")
+        val activeLiteRtServer = AtomicReference<LiteRtLmOpenAiServer?>(null)
 
         fun generateBearerToken(): String {
             val bytes = ByteArray(16)
@@ -179,6 +180,30 @@ class WarpGridLanService : Service() {
         }
 
         acquireLocks()
+        if (LiteRtLmOpenAiServer.isLiteRtModelPath(modelPath)) {
+            lastStatusMessage.set("Loading LiteRT-LM on Tensor TPU...")
+            val srv = LiteRtLmOpenAiServer(applicationContext, modelPath, port, maxSeq, apiKey)
+            val res = srv.start()
+            if (res.isFailure) {
+                val err = res.exceptionOrNull()?.message ?: "unknown LiteRT-LM error"
+                lastStatusMessage.set("TPU load failed: $err")
+                releaseLocks()
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                return
+            }
+            activeLiteRtServer.set(srv)
+            val boundPort = res.getOrDefault(port)
+            val lanIp = resolveLanIpv4()
+            val url = "http://$lanIp:$boundPort/v1"
+            activeLanUrl.set(url)
+            activeApiKey.set(apiKey)
+            lastStatusMessage.set("Serving on $url (${srv.activeBackendLabel.get()})")
+            registerNsd(boundPort)
+            updateNotification("LAN TPU: $url")
+            return
+        }
+
         WarpGridNative.nativeClearMemoryPressure()
         lastStatusMessage.set("Loading model...")
 
@@ -221,6 +246,7 @@ class WarpGridLanService : Service() {
 
     private fun stopServerInternal(preserveStatus: Boolean = false) {
         unregisterNsd()
+        activeLiteRtServer.getAndSet(null)?.stop()
         if (WarpGridNative.nativeServerIsRunning()) {
             WarpGridNative.nativeServerStop()
         }

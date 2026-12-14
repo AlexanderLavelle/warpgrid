@@ -29,5 +29,11 @@
             android:name=".WarpGridLanService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+
+        <!-- Google Tensor EdgeTPU public vendor libraries (optional; non-Pixel devices ignore) -->
+        <uses-native-library android:name="libedgetpu_litert.so" android:required="false" />
+        <uses-native-library android:name="libedgetpu_util.so" android:required="false" />
+        <uses-native-library android:name="libedgetpu_client.google.so" android:required="false" />
+        <uses-native-library android:name="libedgetpu_tachyon.google.so" android:required="false" />
     </application>
 </manifest>

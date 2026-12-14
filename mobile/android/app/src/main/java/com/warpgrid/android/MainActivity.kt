@@ -497,6 +497,8 @@ class MainActivity : AppCompatActivity() {
 
         val defaultModelDir = getExternalFilesDir("models") ?: filesDir
         defaultModelDir.mkdirs()
+        val tpuCandidate = File(defaultModelDir, "gemma-4-E2B-it_Google_Tensor_G6.litertlm")
+        val initialModel = if (tpuCandidate.exists()) tpuCandidate else File(defaultModelDir, "gemma-3-4b-it-q4_k_m.gguf")
         val modelRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -506,8 +508,8 @@ class MainActivity : AppCompatActivity() {
             ).apply { bottomMargin = dp(8) }
         }
         modelPathInput = makeInput(
-            "GGUF model path",
-            File(defaultModelDir, "gemma-3-4b-it-q4_k_m.gguf").absolutePath,
+            "GGUF or .litertlm model path",
+            initialModel.absolutePath,
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         ).apply {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
@@ -923,21 +925,23 @@ class MainActivity : AppCompatActivity() {
         }
 
         try {
+            val litertSrv = WarpGridLanService.activeLiteRtServer.get()
             val srv = JSONObject(WarpGridNative.nativeServerStatusJson())
             val met = JSONObject(WarpGridNative.nativeMetricsJson())
-            val running = srv.optBoolean("running", false)
+            val tpuLive = litertSrv != null && litertSrv.isRunning()
+            val running = tpuLive || srv.optBoolean("running", false)
             serverRunning = running
-            val active = srv.optInt("active_requests", 0)
-            val total = srv.optLong("total_requests", 0)
-            val srvDecTps = srv.optDouble("last_decode_tps", 0.0)
-            val srvPreTps = srv.optDouble("last_prefill_tps", 0.0)
+            val active = if (tpuLive) litertSrv!!.activeRequests.get() else srv.optInt("active_requests", 0)
+            val total = if (tpuLive) litertSrv!!.totalRequests.get().toLong() else srv.optLong("total_requests", 0)
+            val srvDecTps = if (tpuLive) litertSrv!!.lastDecodeTps.get() else srv.optDouble("last_decode_tps", 0.0)
+            val srvPreTps = if (tpuLive) litertSrv!!.lastPrefillTps.get() else srv.optDouble("last_prefill_tps", 0.0)
             val decTps = if (srvDecTps > 0.0) srvDecTps else met.optDouble("last_decode_tps", 0.0)
             val preTps = if (srvPreTps > 0.0) srvPreTps else met.optDouble("last_prefill_tps", 0.0)
             val rssMb = met.optDouble("process_rss_mb", 0.0)
             val kvMb = met.optDouble("kv_allocated_mb", 0.0)
             val availMb = met.optDouble("ram_available_mb", 0.0)
-            val backend = met.optString("backend", "none")
-            val cpuIsa = met.optString("cpu_isa", "")
+            val backend = if (tpuLive) litertSrv!!.activeBackendLabel.get() else met.optString("backend", "none")
+            val cpuIsa = if (tpuLive) "" else met.optString("cpu_isa", "")
 
             if (running) {
                 statusBadge.text = "● LIVE"
