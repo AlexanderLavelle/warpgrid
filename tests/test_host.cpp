@@ -6377,8 +6377,11 @@ static void test_model_family_detection() {
     auto mistral = cfg(R"({"architectures":["MistralForCausalLM"]})");
     EXPECT_TRUE(mistral.family == ModelFamily::LlamaGeneric);
     auto gemma3 = cfg(R"({"model_type":"gemma3","architectures":["Gemma3ForCausalLM"]})");
-    EXPECT_TRUE(gemma3.family == ModelFamily::LlamaGeneric && !gemma3.runnable_generic);
-    EXPECT_TRUE(gemma3.note.find("soft-capping") != std::string::npos);
+    EXPECT_TRUE(gemma3.family == ModelFamily::LlamaGeneric && gemma3.runnable_generic);
+    auto gemma4 = cfg(R"({"model_type":"gemma4","architectures":["Gemma4ForCausalLM"]})");
+    EXPECT_TRUE(gemma4.family == ModelFamily::LlamaGeneric && gemma4.runnable_generic);
+    auto gemma5 = cfg(R"({"model_type":"gemma5","architectures":["Gemma5ForCausalLM"],"num_experts":8})");
+    EXPECT_TRUE(gemma5.family == ModelFamily::LlamaGeneric && gemma5.is_moe && gemma5.runnable_generic);
 
     // DFlash2 drafter (model_type qwen3) must never be treated as a primary model.
     auto draft = cfg(R"({"model_type":"qwen3","architectures":["DFlash2DraftModel"]})");
@@ -6531,7 +6534,478 @@ static void test_retired_model_families_explicitly_blocked() {
     EXPECT_TRUE(ink::classify_arch("deepseek41_flash") == ModelFamily::DeepSeekV2MLA);
     EXPECT_TRUE(ink::classify_arch("kimi_k2") == ModelFamily::DeepSeekV2MLA);
     EXPECT_TRUE(ink::classify_arch("gemma3") == ModelFamily::LlamaGeneric);
+    EXPECT_TRUE(ink::classify_arch("gemma4") == ModelFamily::LlamaGeneric);
+    EXPECT_TRUE(ink::classify_arch("gemma5") == ModelFamily::LlamaGeneric);
     EXPECT_TRUE(ink::classify_arch("llama") == ModelFamily::LlamaGeneric);
+}
+
+static void test_gemma_3_4_5_gguf_support() {
+    using namespace ink;
+    using namespace ink::gguf;
+
+    struct GemmaRefLayer {
+        std::vector<float> an, pan, fn, pfn, qn, kn, wq, wk, wv, wo, wg, wu, wd;
+        float layer_scale = 1.0f;
+        bool has_layer_scale = false;
+    };
+    struct GemmaRef {
+        int D = 64, L = 4, Hq = 4, Hkv = 2, hd = 16, I = 128, V = 0, nV = 0;
+        float eps = 1e-6f;
+        float rms_offset = 1.0f;
+        bool v_norm_unweighted = false;
+        float theta_global = 1000000.0f;
+        float theta_local = 10000.0f;
+        int sw_size = 3;
+        int sw_pattern = 2;
+        std::vector<uint8_t> sw_layers;
+        float attn_scale = 0.0f;
+        float query_pre_attn_scalar = 256.0f;
+        float attn_softcap = 50.0f;
+        float final_softcap = 30.0f;
+        std::vector<float> emb, out, onorm;
+        std::vector<GemmaRefLayer> layers;
+    };
+
+    auto ref_rms_gemma = [](const std::vector<double>& x, const std::vector<float>& w, std::vector<double>& y,
+                            float eps, float offset) {
+        double ss = 0.0;
+        for (double v : x) ss += v * v;
+        double r = 1.0 / std::sqrt(ss / (double)x.size() + eps);
+        y.resize(x.size());
+        for (size_t i = 0; i < x.size(); ++i) y[i] = x[i] * r * ((double)offset + (double)w[i]);
+    };
+
+    auto ref_gelu_tanh = [](double x) {
+        return 0.5 * x * (1.0 + std::tanh(0.7978845608028654 * (x + 0.044715 * x * x * x)));
+    };
+
+    auto build_gemma_gguf = [&](const std::string& arch, const std::string& path, bool is_gemma4, uint32_t seed) -> GemmaRef {
+        GemmaRef R;
+        R.rms_offset = is_gemma4 ? 0.0f : 1.0f;
+        R.v_norm_unweighted = is_gemma4;
+        if (is_gemma4) {
+            R.sw_layers = {1u, 0u, 1u, 0u};
+            R.sw_pattern = 0;
+            R.attn_scale = 0.0f;
+            R.query_pre_attn_scalar = 0.0f;
+        }
+        std::mt19937 rng(seed);
+        e7::GgufBuilder gb;
+        gb.string("general.architecture", arch);
+        gb.string("general.name", "tiny-" + arch);
+        gb.u32(arch + ".block_count", (uint32_t)R.L);
+        gb.u32(arch + ".context_length", 4096);
+        gb.u32(arch + ".embedding_length", (uint32_t)R.D);
+        gb.u32(arch + ".feed_forward_length", (uint32_t)R.I);
+        gb.u32(arch + ".attention.head_count", (uint32_t)R.Hq);
+        gb.u32(arch + ".attention.head_count_kv", (uint32_t)R.Hkv);
+        gb.u32(arch + ".attention.key_length", (uint32_t)R.hd);
+        gb.u32(arch + ".attention.value_length", (uint32_t)R.hd);
+        gb.f32(arch + ".attention.layer_norm_rms_epsilon", R.eps);
+        if (!is_gemma4) {
+            gb.f32(arch + ".attention.layer_norm_rms_offset", R.rms_offset);
+        }
+        gb.f32(arch + ".rope.freq_base", R.theta_global);
+        gb.f32(arch + (is_gemma4 ? ".rope.local_freq_base" : ".rope.freq_base_swa"), R.theta_local);
+        gb.u32(arch + ".attention.sliding_window", (uint32_t)R.sw_size);
+        if (is_gemma4) {
+            gb.arr_i32(arch + ".attention.sliding_window_pattern", {1, 0, 1, 0});
+        } else {
+            gb.u32(arch + ".attention.sliding_window_pattern", (uint32_t)R.sw_pattern);
+            gb.f32(arch + ".attention.query_pre_attn_scalar", R.query_pre_attn_scalar);
+        }
+        gb.f32(arch + (is_gemma4 ? ".attention.logit_softcap" : ".attn_logit_softcapping"), R.attn_softcap);
+        gb.f32(arch + (is_gemma4 ? ".final_logit_softcap" : ".final_logit_softcapping"), R.final_softcap);
+
+        std::vector<std::string> toks = e7::gpt2_byte_tokens();
+        std::vector<int32_t> types(256, 1);
+        auto special = [&](const std::string& s) { toks.push_back(s); types.push_back(3); };
+        special("<bos>");
+        special("<eos>");
+        if (is_gemma4) {
+            special("<|turn>");
+            special("<turn|>");
+            special("<|channel>");
+            special("<channel|>");
+        } else {
+            special("<start_of_turn>");
+            special("<end_of_turn>");
+        }
+        toks.push_back("he");
+        types.push_back(1);
+        R.nV = (int)toks.size();
+        R.V = R.nV + 2;
+        gb.string("tokenizer.ggml.model", "gpt2");
+        gb.string("tokenizer.ggml.pre", "gpt2");
+        gb.arr_str("tokenizer.ggml.tokens", toks);
+        if (!is_gemma4) {
+            gb.arr_i32("tokenizer.ggml.token_type", types);
+        }
+        gb.arr_str("tokenizer.ggml.merges", {"h e"});
+        gb.u32("tokenizer.ggml.bos_token_id", 256);
+        gb.u32("tokenizer.ggml.eos_token_id", 257);
+
+        auto norm_init = [&](size_t n) {
+            auto v = e7::randn(rng, n, 0.15f);
+            if (is_gemma4) {
+                for (auto& x : v) x += 1.0f;
+            }
+            return v;
+        };
+
+        const int qd = R.Hq * R.hd, kvd = R.Hkv * R.hd;
+        R.emb = gb.tensor("token_embd.weight", {R.D, R.V}, GGML_F32, e7::randn(rng, (size_t)R.V * R.D, 0.25f));
+        R.out = R.emb;
+        R.onorm = gb.tensor("output_norm.weight", {R.D}, GGML_F32, norm_init((size_t)R.D));
+        for (int l = 0; l < R.L; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            GemmaRefLayer Lr;
+            Lr.an = gb.tensor(p + "attn_norm.weight", {R.D}, GGML_F32, norm_init((size_t)R.D));
+            Lr.pan = gb.tensor(p + "post_attention_norm.weight", {R.D}, GGML_F32, norm_init((size_t)R.D));
+            Lr.fn = gb.tensor(p + "ffn_norm.weight", {R.D}, GGML_F32, norm_init((size_t)R.D));
+            Lr.pfn = gb.tensor(p + (is_gemma4 ? "post_ffn_norm.weight" : "post_ffw_norm.weight"), {R.D}, GGML_F32,
+                               norm_init((size_t)R.D));
+            if (is_gemma4) {
+                Lr.layer_scale = 0.85f + 0.05f * (float)l;
+                Lr.has_layer_scale = true;
+                gb.tensor(p + "layer_output_scale.weight", {1}, GGML_F32, std::vector<float>{Lr.layer_scale});
+            }
+            Lr.qn = gb.tensor(p + "attn_q_norm.weight", {R.hd}, GGML_F32, norm_init((size_t)R.hd));
+            Lr.kn = gb.tensor(p + "attn_k_norm.weight", {R.hd}, GGML_F32, norm_init((size_t)R.hd));
+            Lr.wq = gb.tensor(p + "attn_q.weight", {R.D, qd}, GGML_F32, e7::randn(rng, (size_t)qd * R.D, 0.2f));
+            Lr.wk = gb.tensor(p + "attn_k.weight", {R.D, kvd}, GGML_F32, e7::randn(rng, (size_t)kvd * R.D, 0.2f));
+            Lr.wv = gb.tensor(p + "attn_v.weight", {R.D, kvd}, GGML_F32, e7::randn(rng, (size_t)kvd * R.D, 0.2f));
+            Lr.wo = gb.tensor(p + "attn_output.weight", {qd, R.D}, GGML_F32, e7::randn(rng, (size_t)R.D * qd, 0.2f));
+            Lr.wg = gb.tensor(p + "ffn_gate.weight", {R.D, R.I}, GGML_F32, e7::randn(rng, (size_t)R.I * R.D, 0.2f));
+            Lr.wu = gb.tensor(p + "ffn_up.weight", {R.D, R.I}, GGML_F32, e7::randn(rng, (size_t)R.I * R.D, 0.2f));
+            Lr.wd = gb.tensor(p + "ffn_down.weight", {R.I, R.D}, GGML_F32, e7::randn(rng, (size_t)R.D * R.I, 0.2f));
+            R.layers.push_back(std::move(Lr));
+        }
+        e7::write_bytes(path, gb.build());
+        return R;
+    };
+
+    auto ref_gemma_forward = [&](const GemmaRef& R, const std::vector<int32_t>& toks) {
+        const int T = (int)toks.size(), D = R.D, hd = R.hd, G = R.Hq / R.Hkv;
+        const double emb_scale = std::sqrt((double)D);
+        const double attn_scale = (R.attn_scale > 0.0f)
+                                      ? (double)R.attn_scale
+                                      : ((R.query_pre_attn_scalar > 0.0f)
+                                             ? (1.0 / std::sqrt((double)R.query_pre_attn_scalar))
+                                             : (R.v_norm_unweighted ? 1.0 : (1.0 / std::sqrt((double)hd))));
+        std::vector<std::vector<double>> x((size_t)T, std::vector<double>((size_t)D));
+        for (int t = 0; t < T; ++t) {
+            for (int d = 0; d < D; ++d) {
+                x[(size_t)t][(size_t)d] = (double)R.emb[(size_t)toks[(size_t)t] * D + d] * emb_scale;
+            }
+        }
+        for (int li = 0; li < R.L; ++li) {
+            const GemmaRefLayer& Lr = R.layers[(size_t)li];
+            const bool is_sliding = !R.sw_layers.empty() ? (R.sw_layers[(size_t)li] != 0)
+                                                         : (((li + 1) % R.sw_pattern) != 0);
+            const float theta = is_sliding ? R.theta_local : R.theta_global;
+            const int win = is_sliding ? R.sw_size : 0;
+            std::vector<std::vector<double>> Q((size_t)T), Kc((size_t)T), Vc((size_t)T);
+            std::vector<double> xn;
+            for (int t = 0; t < T; ++t) {
+                ref_rms_gemma(x[(size_t)t], Lr.an, xn, R.eps, R.rms_offset);
+                Q[(size_t)t] = e7::ref_matvec(Lr.wq, xn, R.Hq * hd);
+                Kc[(size_t)t] = e7::ref_matvec(Lr.wk, xn, R.Hkv * hd);
+                Vc[(size_t)t] = e7::ref_matvec(Lr.wv, xn, R.Hkv * hd);
+                for (int h = 0; h < R.Hq; ++h) {
+                    double* q = Q[(size_t)t].data() + (size_t)h * hd;
+                    std::vector<double> tmp(q, q + hd), o;
+                    ref_rms_gemma(tmp, Lr.qn, o, R.eps, R.rms_offset);
+                    std::copy(o.begin(), o.end(), q);
+                    e7::ref_rope(q, t, hd, theta, true);
+                }
+                for (int h = 0; h < R.Hkv; ++h) {
+                    double* k = Kc[(size_t)t].data() + (size_t)h * hd;
+                    std::vector<double> tmp(k, k + hd), o;
+                    ref_rms_gemma(tmp, Lr.kn, o, R.eps, R.rms_offset);
+                    std::copy(o.begin(), o.end(), k);
+                    e7::ref_rope(k, t, hd, theta, true);
+                    if (R.v_norm_unweighted) {
+                        double* v = Vc[(size_t)t].data() + (size_t)h * hd;
+                        double ss = 0.0;
+                        for (int i = 0; i < hd; ++i) ss += v[i] * v[i];
+                        double r = 1.0 / std::sqrt(ss / (double)hd + R.eps);
+                        for (int i = 0; i < hd; ++i) v[i] *= r;
+                    }
+                }
+            }
+            for (int t = 0; t < T; ++t) {
+                std::vector<double> att((size_t)R.Hq * hd, 0.0);
+                const int j_lo = win > 0 ? std::max(0, t + 1 - win) : 0;
+                for (int h = 0; h < R.Hq; ++h) {
+                    const int kvh = h / G;
+                    std::vector<double> s((size_t)t + 1, 0.0);
+                    double mx = -1e300;
+                    for (int j = j_lo; j <= t; ++j) {
+                        double d = 0.0;
+                        for (int i = 0; i < hd; ++i) d += Q[(size_t)t][(size_t)h * hd + i] * Kc[(size_t)j][(size_t)kvh * hd + i];
+                        double sc = d * attn_scale;
+                        if (R.attn_softcap > 0.0f) sc = (double)R.attn_softcap * std::tanh(sc / (double)R.attn_softcap);
+                        s[(size_t)j] = sc;
+                        mx = std::max(mx, sc);
+                    }
+                    double sum = 0.0;
+                    for (int j = j_lo; j <= t; ++j) { s[(size_t)j] = std::exp(s[(size_t)j] - mx); sum += s[(size_t)j]; }
+                    for (int j = j_lo; j <= t; ++j) {
+                        for (int i = 0; i < hd; ++i) {
+                            att[(size_t)h * hd + i] += (s[(size_t)j] / sum) * Vc[(size_t)j][(size_t)kvh * hd + i];
+                        }
+                    }
+                }
+                auto o = e7::ref_matvec(Lr.wo, att, D);
+                std::vector<double> on;
+                ref_rms_gemma(o, Lr.pan, on, R.eps, R.rms_offset);
+                for (int d = 0; d < D; ++d) x[(size_t)t][(size_t)d] += on[(size_t)d];
+
+                ref_rms_gemma(x[(size_t)t], Lr.fn, xn, R.eps, R.rms_offset);
+                auto g = e7::ref_matvec(Lr.wg, xn, R.I);
+                auto u = e7::ref_matvec(Lr.wu, xn, R.I);
+                for (int i = 0; i < R.I; ++i) g[(size_t)i] = ref_gelu_tanh(g[(size_t)i]) * u[(size_t)i];
+                auto dn = e7::ref_matvec(Lr.wd, g, D);
+                std::vector<double> dnn;
+                ref_rms_gemma(dn, Lr.pfn, dnn, R.eps, R.rms_offset);
+                for (int d = 0; d < D; ++d) x[(size_t)t][(size_t)d] += dnn[(size_t)d];
+                if (Lr.has_layer_scale) {
+                    for (int d = 0; d < D; ++d) x[(size_t)t][(size_t)d] *= (double)Lr.layer_scale;
+                }
+            }
+        }
+        std::vector<double> logits((size_t)T * R.V, 0.0);
+        std::vector<double> hn;
+        for (int t = 0; t < T; ++t) {
+            ref_rms_gemma(x[(size_t)t], R.onorm, hn, R.eps, R.rms_offset);
+            auto l = e7::ref_matvec(R.out, hn, R.V);
+            for (int v = 0; v < R.nV; ++v) {
+                double val = l[(size_t)v];
+                if (R.final_softcap > 0.0f) val = (double)R.final_softcap * std::tanh(val / (double)R.final_softcap);
+                logits[(size_t)t * R.V + v] = val;
+            }
+        }
+        return logits;
+    };
+
+    for (const auto& tc : std::vector<std::pair<std::string, bool>>{{"gemma3", false}, {"gemma4", true}}) {
+        const bool is_g4 = tc.second;
+        const std::string path = e7::tmp_path("tiny_" + tc.first + ".gguf");
+        const GemmaRef R = build_gemma_gguf(tc.first, path, is_g4, is_g4 ? 4444u : 3333u);
+
+        auto fam = detect_model_family(path);
+        EXPECT_TRUE(fam.family == ModelFamily::LlamaGeneric);
+        EXPECT_TRUE(fam.runnable_generic);
+        EXPECT_TRUE(!fam.hybrid_linear_attention);
+
+        GenericTransformerModel m;
+        m.quiet = true;
+        m.n_threads = 2;
+        m.load(path, 256, 32, 2);
+        EXPECT_TRUE(m.cfg.is_gemma);
+        EXPECT_TRUE(m.cfg.use_geglu);
+        EXPECT_TRUE(m.cfg.rope_neox);
+        EXPECT_TRUE(m.cfg.qk_norm);
+        EXPECT_TRUE(std::fabs(m.cfg.rms_weight_offset - R.rms_offset) < 1e-6f);
+        EXPECT_TRUE(std::fabs(m.cfg.embedding_scale - std::sqrt((float)R.D)) < 1e-5f);
+        EXPECT_EQ(m.cfg.sliding_window_size, R.sw_size);
+        EXPECT_EQ(m.cfg.sliding_window_pattern, R.sw_pattern);
+        EXPECT_EQ(m.cfg.sliding_window_layers.size(), R.sw_layers.size());
+        EXPECT_TRUE(std::fabs(m.cfg.attn_scale - R.attn_scale) < 1e-6f);
+        EXPECT_TRUE(std::fabs(m.cfg.rope_theta - R.theta_global) < 1e-3f);
+        EXPECT_TRUE(std::fabs(m.cfg.rope_theta_local - R.theta_local) < 1e-3f);
+        EXPECT_TRUE(std::fabs(m.cfg.attn_logit_softcap - R.attn_softcap) < 1e-5f);
+        EXPECT_TRUE(std::fabs(m.cfg.final_logit_softcap - R.final_softcap) < 1e-5f);
+        EXPECT_TRUE(std::fabs(m.cfg.final_logit_softcapping) < 1e-6f);
+
+        const std::vector<int32_t> toks = e7::test_tokens(6, R.nV, 707);
+        const std::vector<double> ref = ref_gemma_forward(R, toks);
+
+        std::vector<float> all_logits;
+        m.forward_all_logits(toks.data(), (int)toks.size(), 0, all_logits, 0);
+        for (int t = 0; t < (int)toks.size(); ++t) {
+            std::vector<float> rf((size_t)R.nV);
+            double max_diff = 0.0;
+            for (int v = 0; v < R.nV; ++v) {
+                float got = all_logits[(size_t)t * R.V + v];
+                EXPECT_TRUE(std::isfinite(got));
+                EXPECT_TRUE(std::fabs(got) <= R.final_softcap + 1e-4f);
+                rf[(size_t)v] = (float)ref[(size_t)t * R.V + v];
+                max_diff = std::max(max_diff, std::fabs((double)got - ref[(size_t)t * R.V + v]));
+            }
+            EXPECT_TRUE(e7::cosine(all_logits.data() + (size_t)t * R.V, rf.data(), R.nV) > 0.9999);
+            EXPECT_TRUE(max_diff < 2e-2);
+            EXPECT_EQ(e7::argmax_n(all_logits.data() + (size_t)t * R.V, R.nV), e7::argmax_n(rf.data(), R.nV));
+        }
+
+        m.reset_cache(1);
+        for (int t = 0; t < (int)toks.size(); ++t) {
+            std::vector<float> step_logits;
+            m.forward_logits(&toks[(size_t)t], 1, t, step_logits, 1);
+            EXPECT_EQ(e7::argmax_n(step_logits.data(), R.nV),
+                      e7::argmax_n(all_logits.data() + (size_t)t * R.V, R.nV));
+        }
+
+        Tokenizer tok;
+        configure_tokenizer_from_gguf(m.gguf, fam, tok, true);
+        EXPECT_TRUE(tok.chat_template == Tokenizer::ChatTemplate::Gemma);
+        EXPECT_EQ(tok.bos_id, 256);
+        EXPECT_EQ(tok.eos_id, 259);
+        EXPECT_EQ(tok.eos_alt_id, 257);
+        const auto req = json::parse(
+            R"({"messages":[{"role":"system","content":"sys"},{"role":"user","content":"hi"},{"role":"assistant","content":"ok"},{"role":"user","content":"go"}],"reasoning_effort":"none"})");
+        const auto ids = tok.encode_chat(req);
+        EXPECT_EQ(ids.front(), 256);
+        EXPECT_EQ(std::count(ids.begin(), ids.end(), 258), is_g4 ? 5 : 4);
+        EXPECT_EQ(std::count(ids.begin(), ids.end(), 259), is_g4 ? 4 : 3);
+        const std::string rendered = tok.decode(ids, false);
+        if (is_g4) {
+            EXPECT_TRUE(tok.uses_think_tags());
+            EXPECT_EQ(tok.thinking_id, 260);
+            EXPECT_EQ(tok.thinking_end_id, 261);
+            EXPECT_TRUE(rendered.find("<|turn>system\nsys<turn|>\n<|turn>user\nhi<turn|>\n") != std::string::npos);
+            EXPECT_TRUE(rendered.find("<|turn>model\nok<turn|>\n") != std::string::npos);
+            EXPECT_TRUE(rendered.find("<|turn>user\ngo<turn|>\n<|turn>model\n<|channel>thought\n<channel|>") != std::string::npos);
+        } else {
+            EXPECT_TRUE(rendered.find("<start_of_turn>user\nsys\n\nhi<end_of_turn>\n") != std::string::npos);
+            EXPECT_TRUE(rendered.find("<start_of_turn>model\nok<end_of_turn>\n") != std::string::npos);
+            EXPECT_TRUE(rendered.find("<start_of_turn>user\ngo<end_of_turn>\n<start_of_turn>model\n") != std::string::npos);
+        }
+
+        std::remove(path.c_str());
+    }
+
+    {
+        const std::string path = e7::tmp_path("tiny_gemma5_moe.gguf");
+        std::mt19937 rng(5555u);
+        e7::GgufBuilder gb;
+        const int D = 64, L = 2, Hq = 4, Hkv = 2, hd = 16, I = 128, Ie = 64, E = 4;
+        gb.string("general.architecture", "gemma5");
+        gb.string("general.name", "tiny-gemma5");
+        gb.u32("gemma5.block_count", (uint32_t)L);
+        gb.u32("gemma5.context_length", 8192);
+        gb.u32("gemma5.embedding_length", (uint32_t)D);
+        gb.u32("gemma5.feed_forward_length", (uint32_t)I);
+        gb.u32("gemma5.attention.head_count", (uint32_t)Hq);
+        gb.u32("gemma5.attention.head_count_kv", (uint32_t)Hkv);
+        gb.u32("gemma5.attention.key_length", (uint32_t)hd);
+        gb.u32("gemma5.attention.value_length", (uint32_t)hd);
+        gb.f32("gemma5.attention.layer_norm_rms_epsilon", 1e-6f);
+        gb.f32("gemma5.rope.freq_base", 1000000.0f);
+        gb.f32("gemma5.rope.freq_base_swa", 10000.0f);
+        gb.u32("gemma5.attention.sliding_window", 4);
+        gb.u32("gemma5.full_attention_interval", 2);
+        gb.u32("gemma5.expert_count", (uint32_t)E);
+        gb.u32("gemma5.expert_used_count", 2);
+        gb.u32("gemma5.expert_feed_forward_length", (uint32_t)Ie);
+        gb.u32("gemma5.leading_dense_block_count", 1);
+
+        std::vector<std::string> toks = e7::gpt2_byte_tokens();
+        std::vector<int32_t> types(256, 1);
+        for (const char* sp : {"<bos>", "<eos>", "<|turn>", "<turn|>"}) {
+            toks.emplace_back(sp);
+            types.push_back(3);
+        }
+        const int V = (int)toks.size();
+        gb.string("tokenizer.ggml.model", "gpt2");
+        gb.string("tokenizer.ggml.pre", "gpt2");
+        gb.arr_str("tokenizer.ggml.tokens", toks);
+        gb.arr_i32("tokenizer.ggml.token_type", types);
+        gb.arr_str("tokenizer.ggml.merges", {});
+
+        auto ones_ish = [&](size_t n) {
+            auto v = e7::randn(rng, n, 0.1f);
+            for (auto& x : v) x += 1.0f;
+            return v;
+        };
+        const int qd = Hq * hd, kvd = Hkv * hd;
+        gb.tensor("token_embd.weight", {D, V}, GGML_F32, e7::randn(rng, (size_t)V * D, 0.2f));
+        gb.tensor("output_norm.weight", {D}, GGML_F32, ones_ish((size_t)D));
+        for (int l = 0; l < L; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            gb.tensor(p + "attn_norm.weight", {D}, GGML_F32, ones_ish((size_t)D));
+            gb.tensor(p + "post_attention_norm.weight", {D}, GGML_F32, ones_ish((size_t)D));
+            gb.tensor(p + "ffn_norm.weight", {D}, GGML_F32, ones_ish((size_t)D));
+            gb.tensor(p + "post_ffw_norm.weight", {D}, GGML_F32, ones_ish((size_t)D));
+            gb.tensor(p + "attn_q_norm.weight", {hd}, GGML_F32, ones_ish((size_t)hd));
+            gb.tensor(p + "attn_k_norm.weight", {hd}, GGML_F32, ones_ish((size_t)hd));
+            gb.tensor(p + "attn_q.weight", {D, qd}, GGML_F32, e7::randn(rng, (size_t)qd * D, 0.15f));
+            gb.tensor(p + "attn_k.weight", {D, kvd}, GGML_F32, e7::randn(rng, (size_t)kvd * D, 0.15f));
+            gb.tensor(p + "attn_v.weight", {D, kvd}, GGML_F32, e7::randn(rng, (size_t)kvd * D, 0.15f));
+            gb.tensor(p + "attn_output.weight", {qd, D}, GGML_F32, e7::randn(rng, (size_t)D * qd, 0.15f));
+            if (l == 0) {
+                gb.tensor(p + "ffn_gate.weight", {D, I}, GGML_F32, e7::randn(rng, (size_t)I * D, 0.15f));
+                gb.tensor(p + "ffn_up.weight", {D, I}, GGML_F32, e7::randn(rng, (size_t)I * D, 0.15f));
+                gb.tensor(p + "ffn_down.weight", {I, D}, GGML_F32, e7::randn(rng, (size_t)D * I, 0.15f));
+            } else {
+                gb.tensor(p + "ffn_gate_inp.weight", {D, E}, GGML_F32, e7::randn(rng, (size_t)E * D, 0.15f));
+                gb.tensor(p + "ffn_gate_exps.weight", {D, Ie, E}, GGML_F32, e7::randn(rng, (size_t)E * Ie * D, 0.15f));
+                gb.tensor(p + "ffn_up_exps.weight", {D, Ie, E}, GGML_F32, e7::randn(rng, (size_t)E * Ie * D, 0.15f));
+                gb.tensor(p + "ffn_down_exps.weight", {Ie, D, E}, GGML_F32, e7::randn(rng, (size_t)E * D * Ie, 0.15f));
+            }
+        }
+        e7::write_bytes(path, gb.build());
+
+        auto fam = detect_model_family(path);
+        EXPECT_TRUE(fam.family == ModelFamily::LlamaGeneric);
+        EXPECT_TRUE(fam.is_moe);
+        EXPECT_TRUE(fam.runnable_generic);
+
+        GenericTransformerModel m;
+        m.quiet = true;
+        m.n_threads = 2;
+        m.load(path, 256, 32, 1);
+        EXPECT_TRUE(m.cfg.is_gemma);
+        EXPECT_EQ(m.cfg.expert_count, E);
+
+        std::vector<int32_t> toks_in = {256, 10, 20, 30};
+        std::vector<float> logits;
+        m.forward_logits(toks_in.data(), (int)toks_in.size(), 0, logits, 0);
+        EXPECT_EQ((int)logits.size(), V);
+        for (float v : logits) EXPECT_TRUE(std::isfinite(v));
+        int32_t next_tok = m.forward_and_greedy(toks_in.data(), 1, (int)toks_in.size(), 0);
+        EXPECT_TRUE(next_tok >= 0 && next_tok < V);
+
+        std::remove(path.c_str());
+    }
+
+    {
+        auto check_gated = [&](const std::string& arch, const std::string& extra_k, uint32_t extra_v,
+                               const std::string& needle, int exp_ple, int exp_kv_shared) {
+            e7::GgufBuilder gb;
+            gb.string("general.architecture", arch);
+            gb.string("tokenizer.ggml.model", "gpt2");
+            gb.u32(arch + ".block_count", 2);
+            gb.u32(arch + ".embedding_length", 64);
+            gb.u32(arch + ".attention.head_count", 4);
+            gb.u32(arch + ".attention.key_length", 16);
+            gb.u32(arch + ".attention.value_length", 16);
+            gb.u32(extra_k, extra_v);
+            const std::string p = e7::tmp_path("gemma_gate_" + arch + ".gguf");
+            e7::write_bytes(p, gb.build());
+            auto f = detect_model_family(p);
+            EXPECT_TRUE(f.family == ModelFamily::LlamaGeneric);
+            EXPECT_TRUE(!f.runnable_generic);
+            EXPECT_TRUE(f.note.find(needle) != std::string::npos);
+            EXPECT_EQ(f.ple_dim, exp_ple);
+            EXPECT_EQ(f.kv_shared_layers, exp_kv_shared);
+            bool threw = false;
+            try {
+                GenericTransformerModel m;
+                m.quiet = true;
+                m.load(p, 256, 32, 1);
+            } catch (const std::exception&) {
+                threw = true;
+            }
+            EXPECT_TRUE(threw);
+            std::remove(p.c_str());
+        };
+        check_gated("gemma5", "gemma5.embedding_length_per_layer_input", 64, "PLE", 64, 0);
+        check_gated("gemma5", "gemma5.attention.shared_kv_layers", 1, "shared KV", 0, 1);
+        check_gated("gemma4", "gemma4.attention.key_length_swa", 32, "sliding-window head/RoPE", 0, 0);
+        check_gated("gemma4", "gemma4.expert_count", 4, "parallel dense+MoE", 0, 0);
+    }
 }
 
 static void test_gguf_loader_synthetic_v3_roundtrip() {
@@ -13722,6 +14196,7 @@ int main() {
     run_test("test_generic_model_tiny_forward_and_kv_parity", test_generic_model_tiny_forward_and_kv_parity);
     run_test("test_generic_kv_int4_sink_f16_and_q4_1", test_generic_kv_int4_sink_f16_and_q4_1);
     run_test("test_generic_tokenizer_templates_and_unsupported_archs", test_generic_tokenizer_templates_and_unsupported_archs);
+    run_test("test_gemma_3_4_5_gguf_support", test_gemma_3_4_5_gguf_support);
     run_test("test_generic_kv_block_pool_serves_openai_requests", test_generic_kv_block_pool_serves_openai_requests);
     run_test("test_gguf_pretokenizers_contractions_digits_whitespace", test_gguf_pretokenizers_contractions_digits_whitespace);
     run_test("test_generic_llama3_rope_scaling", test_generic_llama3_rope_scaling);

@@ -73,10 +73,17 @@ struct ModelFamilyInfo {
     double rope_scaling_factor = 0.0;
     int64_t rope_original_context = 0;
     bool deepseek_r1_template = false;
+    int ple_dim = 0;
+    int ple_vocab_size = 0;
+    int kv_shared_layers = 0;
     MlaMoeInfo mla;
     bool runnable_generic = false; // can GenericTransformerModel execute it?
     std::string note;              // human-readable reason when not runnable
 };
+
+inline bool is_gemma_arch(const std::string& arch) {
+    return arch == "gemma3" || arch == "gemma4" || arch == "gemma5";
+}
 
 namespace detail {
 
@@ -117,9 +124,6 @@ inline void finalize_runnable(ModelFamilyInfo& info) {
                 info.runnable_generic = false;
                 info.note = "hybrid Gated-DeltaNet linear attention (" + info.arch +
                             ") is detected but not yet executed by the generic CPU engine";
-            } else if (info.arch == "gemma3") {
-                info.runnable_generic = false;
-                info.note = info.arch + " needs logit soft-capping + sandwich norms (not yet in the generic engine)";
             } else if (info.is_moe) {
                 info.note = "routed MoE FFN (" + info.arch + ")";
             }
@@ -197,7 +201,7 @@ inline ModelFamily classify_arch(const std::string& arch) {
         arch == "deepseek_v4_flash" || arch == "deepseek_v4_1_flash" ||
         arch == "kimi_k2")
         return ModelFamily::DeepSeekV2MLA;
-    if (arch == "llama" || arch == "mistral" || arch == "smollm3" || arch == "gemma3" || arch == "gemma4")
+    if (arch == "llama" || arch == "mistral" || arch == "smollm3" || is_gemma_arch(arch))
         return ModelFamily::LlamaGeneric;
     return ModelFamily::Unknown;
 }
@@ -245,15 +249,16 @@ inline ModelFamilyInfo detect_from_config_json(const json::Value& root, const st
         else if (detail::icontains(archs, "DeepseekV4") || detail::icontains(archs, "Deepseek4")) info.family = ModelFamily::DeepSeekV2MLA;
         else if (detail::icontains(archs, "Qwen3_7") || detail::icontains(archs, "Qwen37")) info.family = ModelFamily::QwenDense;
         else if (detail::icontains(archs, "Gemma3") || detail::icontains(archs, "Gemma4") ||
-                 detail::icontains(archs, "Llama") || detail::icontains(archs, "Mistral") ||
-                 detail::icontains(archs, "SmolLM3")) info.family = ModelFamily::LlamaGeneric;
+                 detail::icontains(archs, "Gemma5") || detail::icontains(archs, "Llama") ||
+                 detail::icontains(archs, "Mistral") || detail::icontains(archs, "SmolLM3"))
+            info.family = ModelFamily::LlamaGeneric;
     }
 
     info.context_length = tc.contains("max_position_embeddings") ? tc["max_position_embeddings"].as_i64(0) : 0;
     info.num_layers = tc["num_hidden_layers"].as_int(0);
     info.hidden_size = tc["hidden_size"].as_int(0);
     info.is_moe = arch_is_moe(mt) || (tc.contains("num_experts") && tc["num_experts"].as_int(0) > 0 &&
-                                      info.family == ModelFamily::QwenDense);
+                                      (info.family == ModelFamily::QwenDense || is_gemma_arch(mt)));
     info.hybrid_linear_attention = (tc.contains("layer_types") && tc["layer_types"].is_array() &&
                                     tc["layer_types"].arr.size() > 0 &&
                                     tc["layer_types"].arr[0].is_string() &&
@@ -314,7 +319,14 @@ inline ModelFamilyInfo detect_from_gguf(const gguf::GgufFile& g) {
     info.num_layers = (int)g.arch_int("block_count", 0);
     info.hidden_size = (int)g.arch_int("embedding_length", 0);
     info.is_moe = arch_is_moe(info.arch) || g.arch_int("expert_count", 0) > 0;
-    info.hybrid_linear_attention = g.has(info.arch + ".ssm.inner_size") || g.has(info.arch + ".full_attention_interval");
+    info.hybrid_linear_attention = g.has(info.arch + ".ssm.inner_size") ||
+                                   (!is_gemma_arch(info.arch) && g.has(info.arch + ".full_attention_interval"));
+    if (is_gemma_arch(info.arch)) {
+        info.ple_dim = (int)g.arch_int("embedding_length_per_layer_input",
+                                       g.arch_int("ple.embedding_length", g.arch_int("per_layer_input_dim", 0)));
+        info.ple_vocab_size = (int)g.arch_int("vocab_size_per_layer_input", g.arch_int("ple.vocab_size", 0));
+        info.kv_shared_layers = (int)g.arch_int("attention.shared_kv_layers", 0);
+    }
     info.rope_scaling_type = g.get_str(info.arch + ".rope.scaling.type");
     info.rope_scaling_factor = g.arch_f("rope.scaling.factor", 0.0);
     info.rope_original_context = g.arch_int("rope.scaling.original_context_length", 0);
@@ -341,6 +353,34 @@ inline ModelFamilyInfo detect_from_gguf(const gguf::GgufFile& g) {
     std::string tmpl = g.get_str("tokenizer.chat_template");
     info.deepseek_r1_template = detail::has_deepseek_r1_markers(tmpl);
     detail::finalize_runnable(info);
+    if (info.runnable_generic && is_gemma_arch(info.arch)) {
+        if (info.arch == "gemma4" && info.is_moe) {
+            info.runnable_generic = false;
+            info.note = "Gemma 4 parallel dense+MoE layers are not yet executed by the generic CPU engine";
+        } else if (info.ple_dim > 0 || info.ple_vocab_size > 0) {
+            info.runnable_generic = false;
+            info.note = "per-layer embeddings (PLE) in " + info.arch + " are not yet executed by the generic CPU engine";
+        } else if (info.kv_shared_layers > 0) {
+            info.runnable_generic = false;
+            info.note = "shared KV layers in " + info.arch + " are not yet executed by the generic CPU engine";
+        } else {
+            const int64_t nh = g.arch_int("attention.head_count", 0);
+            int64_t kdim = g.arch_int("attention.key_length", 0);
+            if (kdim <= 0 && nh > 0) kdim = info.hidden_size / nh;
+            int64_t vdim = g.arch_int("attention.value_length", kdim);
+            int64_t rdim = g.arch_int("rope.dimension_count", kdim);
+            const int64_t kdim_swa = g.arch_int("attention.key_length_swa", 0);
+            const int64_t vdim_swa = g.arch_int("attention.value_length_swa", 0);
+            const int64_t rdim_swa = g.arch_int("rope.dimension_count_swa", 0);
+            if ((kdim_swa > 0 && kdim > 0 && kdim_swa != kdim) ||
+                (vdim_swa > 0 && vdim > 0 && vdim_swa != vdim) ||
+                (rdim_swa > 0 && rdim > 0 && rdim_swa != rdim)) {
+                info.runnable_generic = false;
+                info.note = "distinct sliding-window head/RoPE dimensions in " + info.arch +
+                            " are not yet supported by the generic CPU engine";
+            }
+        }
+    }
     // The weights may be runnable while the tokenizer is not (e.g. Mistral/Llama-2 SentencePiece GGUFs):
     // refuse at detection time instead of failing later in configure_tokenizer_from_gguf.
     if (info.runnable_generic) {

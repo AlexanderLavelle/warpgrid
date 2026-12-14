@@ -1108,12 +1108,15 @@ public:
     int32_t think_end_id = -1;
     // ChatML: Qwen2/2.5/3/3.5 (<|im_start|>...); DeepSeekR1: R1 / R1-Distill (<｜User｜>/<｜Assistant｜>);
     // Llama3: <|start_header_id|>...<|eot_id|>.
-    enum class ChatTemplate { Inkling, Qwen4, Ergo, ChatML, DeepSeekR1, Llama3 };
+    enum class ChatTemplate { Inkling, Qwen4, Ergo, ChatML, DeepSeekR1, Llama3, Gemma };
     ChatTemplate chat_template = ChatTemplate::Inkling;
     // ChatML thinking style: 0 = none (Qwen2/2.5), 1 = Qwen3 (model opens <think>), 2 = Qwen3.5 (prompt opens <think>)
     int chatml_think_mode = 0;
-    int32_t bos_id = -1;      // prepended by DeepSeekR1 / Llama3 templates when >= 0
-    std::string bos_text;     // textual BOS special token for those templates
+    int32_t bos_id = -1;
+    std::string bos_text;
+    std::string gemma_turn_start = "<start_of_turn>";
+    std::string gemma_turn_end = "<end_of_turn>";
+    bool gemma_v4_template = false;
 
     int32_t eos_id = 200006;         // <|content_model_end_sampling|> (or <|im_end|> for Qwen4)
     int32_t eos_alt_id = -1;         // <|endoftext|> for Qwen4
@@ -1133,7 +1136,8 @@ public:
     // Templates whose assistant turns use <think>...</think> and <tool_call> tags (stream parser mode).
     bool uses_think_tags() const {
         return chat_template == ChatTemplate::Qwen4 || chat_template == ChatTemplate::ChatML ||
-               chat_template == ChatTemplate::DeepSeekR1 || chat_template == ChatTemplate::Ergo;
+               chat_template == ChatTemplate::DeepSeekR1 || chat_template == ChatTemplate::Ergo ||
+               (chat_template == ChatTemplate::Gemma && thinking_id >= 0 && thinking_end_id >= 0);
     }
 
     // True when the rendered prompt leaves a <think> block open (generation starts inside reasoning).
@@ -1152,6 +1156,19 @@ public:
     bool parse_tool_call(const std::string& raw, std::string& fname, std::string& fargs,
                          const json::Value* req_tools = nullptr) const;
 
+    void ensure_special_registered(const std::string& s) {
+        if (s.empty()) return;
+        for (const auto& sp : special_tokens_) {
+            if (sp.first == s) return;
+        }
+        auto it = vocab_.find(s);
+        if (it == vocab_.end()) return;
+        special_tokens_.emplace_back(s, it->second);
+        special_id_to_str_[it->second] = s;
+        std::sort(special_tokens_.begin(), special_tokens_.end(),
+                  [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+    }
+
     int32_t find_special_or_vocab(const std::string& s, int32_t fallback) const {
         for (const auto& sp : special_tokens_) {
             if (sp.first == s) return sp.second;
@@ -1163,7 +1180,8 @@ public:
 
     void set_chat_template(ChatTemplate tpl) {
         chat_template = tpl;
-        if (tpl == ChatTemplate::ChatML || tpl == ChatTemplate::DeepSeekR1 || tpl == ChatTemplate::Llama3) {
+        if (tpl == ChatTemplate::ChatML || tpl == ChatTemplate::DeepSeekR1 || tpl == ChatTemplate::Llama3 ||
+            tpl == ChatTemplate::Gemma) {
             auto find_sp = [&](const std::string& s, int32_t fallback) { return find_special_or_vocab(s, fallback); };
             content_text_id = -1;
             message_model_id = -1;
@@ -1178,13 +1196,40 @@ public:
                 bos_id = -1;
                 bos_text.clear();
             } else if (tpl == ChatTemplate::DeepSeekR1) {
-                const std::string bar = "\xEF\xBD\x9C"; // U+FF5C FULLWIDTH VERTICAL LINE
-                const std::string sp = "\xE2\x96\x81";  // U+2581 LOWER ONE EIGHTH BLOCK
+                const std::string bar = "\xEF\xBD\x9C";
+                const std::string sp = "\xE2\x96\x81";
                 bos_text = "<" + bar + "begin" + sp + "of" + sp + "sentence" + bar + ">";
                 bos_id = find_sp(bos_text, -1);
                 if (bos_id < 0) bos_text.clear();
                 eos_id = find_sp("<" + bar + "end" + sp + "of" + sp + "sentence" + bar + ">", eos_id);
                 eos_alt_id = find_sp("<|im_end|>", find_sp("<|eot_id|>", -1));
+            } else if (tpl == ChatTemplate::Gemma) {
+                bos_text = "<bos>";
+                bos_id = find_sp(bos_text, -1);
+                if (bos_id < 0) bos_text.clear();
+                if (find_sp("<|turn>", -1) >= 0 && find_sp("<start_of_turn>", -1) < 0) {
+                    gemma_v4_template = true;
+                    gemma_turn_start = "<|turn>";
+                    gemma_turn_end = "<turn|>";
+                    thinking_id = find_sp("<|channel>", thinking_id);
+                    thinking_end_id = find_sp("<channel|>", thinking_end_id);
+                } else {
+                    gemma_v4_template = false;
+                    gemma_turn_start = "<start_of_turn>";
+                    gemma_turn_end = "<end_of_turn>";
+                    thinking_id = find_sp("<thought>", thinking_id);
+                    thinking_end_id = find_sp("</thought>", thinking_end_id);
+                }
+                ensure_special_registered(bos_text);
+                ensure_special_registered(gemma_turn_start);
+                ensure_special_registered(gemma_turn_end);
+                ensure_special_registered("<|channel>");
+                ensure_special_registered("<channel|>");
+                ensure_special_registered("<thought>");
+                ensure_special_registered("</thought>");
+                eos_id = find_sp(gemma_turn_end, find_sp("<eos>", eos_id));
+                eos_alt_id = find_sp("<eos>", -1);
+                if (eos_alt_id == eos_id) eos_alt_id = -1;
             } else {
                 bos_text = "<|begin_of_text|>";
                 bos_id = find_sp(bos_text, -1);
@@ -2031,6 +2076,66 @@ public:
         return segs;
     }
 
+    std::vector<ChatSegment> render_gemma_segments(const json::Value& req) const {
+        std::vector<ChatSegment> segs;
+        auto sp = [&](const std::string& s) { if (!s.empty()) segs.push_back({s, true}); };
+        auto lit = [&](const std::string& s) { if (!s.empty()) segs.push_back({s, false}); };
+        sp(bos_text);
+        std::string pending_sys;
+        if (req.contains("messages") && req["messages"].is_array()) {
+            for (const auto& m : req["messages"].arr) {
+                std::string role = m.contains("role") && m["role"].is_string() ? m["role"].as_str() : "user";
+                std::string content = m.contains("content") ? chat_extract_text(m["content"]) : std::string();
+                if (role == "system" || role == "developer") {
+                    if (gemma_v4_template) {
+                        sp(gemma_turn_start);
+                        lit("system\n");
+                        lit(content);
+                        sp(gemma_turn_end);
+                        lit("\n");
+                    } else if (!content.empty()) {
+                        if (!pending_sys.empty()) pending_sys += "\n\n";
+                        pending_sys += content;
+                    }
+                    continue;
+                }
+                if (role == "assistant" || role == "model") {
+                    sp(gemma_turn_start);
+                    lit("model\n");
+                    lit(content);
+                    sp(gemma_turn_end);
+                    lit("\n");
+                } else {
+                    sp(gemma_turn_start);
+                    lit("user\n");
+                    if (!pending_sys.empty()) {
+                        lit(pending_sys);
+                        if (!content.empty()) lit("\n\n");
+                        pending_sys.clear();
+                    }
+                    lit(content);
+                    sp(gemma_turn_end);
+                    lit("\n");
+                }
+            }
+        }
+        if (!pending_sys.empty()) {
+            sp(gemma_turn_start);
+            lit("user\n");
+            lit(pending_sys);
+            sp(gemma_turn_end);
+            lit("\n");
+        }
+        sp(gemma_turn_start);
+        lit("model\n");
+        if (gemma_v4_template && !chat_thinking_enabled(req) && find_special_or_vocab("<|channel>", -1) >= 0) {
+            sp("<|channel>");
+            lit("thought\n");
+            sp("<channel|>");
+        }
+        return segs;
+    }
+
     std::vector<ChatSegment> render_ergo_chat_segments(const json::Value& req) const {
         std::vector<ChatSegment> segs;
         auto sp = [&](const std::string& s) { segs.push_back({s, true}); };
@@ -2125,6 +2230,7 @@ public:
             : (chat_template == ChatTemplate::ChatML) ? render_chatml_segments(req, chatml_think_mode)
             : (chat_template == ChatTemplate::DeepSeekR1) ? render_deepseek_r1_segments(req)
             : (chat_template == ChatTemplate::Llama3) ? render_llama3_segments(req)
+            : (chat_template == ChatTemplate::Gemma) ? render_gemma_segments(req)
             : render_chat_segments(req, image_token_counts);
         for (const auto& seg : segs) {
             encode_into(seg.text, ids, seg.allow_special);

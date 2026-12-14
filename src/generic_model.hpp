@@ -349,6 +349,21 @@ struct GenericConfig {
     // Sliding-window attention (<arch>.attention.sliding_window, e.g. Mistral): a query at position p attends
     // to keys [max(0, p + 1 - window), p]. 0 = full causal attention.
     int sliding_window_size = 0;
+    int sliding_window_pattern = 0;
+    std::vector<uint8_t> sliding_window_layers;
+    bool is_gemma = false;
+    bool use_geglu = false;
+    bool v_norm_unweighted = false;
+    float rms_weight_offset = 0.0f;
+    float embedding_scale = 1.0f;
+    float rope_theta_local = 0.0f;
+    float attn_scale = 0.0f;
+    float query_pre_attn_scalar = 0.0f;
+    float attn_logit_softcap = 0.0f;
+    float final_logit_softcap = 0.0f;
+    int ple_dim = 0;
+    int ple_vocab_size = 0;
+    int kv_shared_layers = 0;
     // Routed MoE parameters (Qwen3-MoE, Qwen2-MoE, Mixtral, DeepSeek-V2/V3, ...). expert_count == 0 for dense models.
     int expert_count = 0;
     int expert_used_count = 0;
@@ -382,7 +397,9 @@ struct GgufMatrix {
 };
 
 struct GenericLayer {
-    std::vector<float> attn_norm, ffn_norm, q_norm, k_norm, bq, bk, bv;
+    std::vector<float> attn_norm, post_attn_norm, ffn_norm, post_ffn_norm, q_norm, k_norm, bq, bk, bv;
+    float layer_output_scale = 1.0f;
+    bool has_layer_output_scale = false;
     GgufMatrix wq, wk, wv, wo, w_gate, w_up, w_down;
     // MLA attention weights (active when cfg.is_mla == true)
     GgufMatrix wq_a, wq_b, wkv_a, wkv_b, wk_b, wv_b;
@@ -494,16 +511,30 @@ struct RopeTable {
     }
 };
 
-inline void rms_norm_row(const float* x, const float* w, float* y, int n, float eps) {
+inline void rms_norm_row(const float* x, const float* w, float* y, int n, float eps, float weight_offset = 0.0f) {
     double ss = 0.0;
     for (int i = 0; i < n; ++i) ss += (double)x[i] * x[i];
     float r = (float)(1.0 / std::sqrt(ss / n + eps));
-    for (int i = 0; i < n; ++i) y[i] = x[i] * r * w[i];
+    for (int i = 0; i < n; ++i) y[i] = x[i] * r * (w[i] + weight_offset);
+}
+
+inline void rms_norm_row_unweighted(const float* x, float* y, int n, float eps) {
+    double ss = 0.0;
+    for (int i = 0; i < n; ++i) ss += (double)x[i] * x[i];
+    float r = (float)(1.0 / std::sqrt(ss / n + eps));
+    for (int i = 0; i < n; ++i) y[i] = x[i] * r;
+}
+
+inline float ffn_gate_act(float x, bool geglu) {
+    if (geglu) {
+        return 0.5f * x * (1.0f + std::tanh(0.7978845608028654f * (x + 0.044715f * x * x * x)));
+    }
+    return x / (1.0f + std::exp(-x));
 }
 
 inline bool gguf_arch_uses_neox_rope(const std::string& arch) {
     return arch.rfind("qwen", 0) == 0 || arch == "phi2" || arch == "phi3" ||
-           arch == "gemma3" || arch == "gemma4" || arch == "stablelm" || arch == "gptneox" || arch == "olmo2";
+           is_gemma_arch(arch) || arch == "stablelm" || arch == "gptneox" || arch == "olmo2";
 }
 
 // llama.cpp hard-codes SmolLM3's NoPE period (n_no_rope_layer_step = 4); other archs rope every layer.
@@ -556,6 +587,9 @@ inline void configure_tokenizer_from_gguf(const gguf::GgufFile& g, const ModelFa
     if (fam.family == ModelFamily::DeepSeekDistill ||
         (fam.family == ModelFamily::DeepSeekV2MLA && fam.deepseek_r1_template)) {
         tok.set_chat_template(Tokenizer::ChatTemplate::DeepSeekR1);
+    } else if (tok.find_special_or_vocab("<start_of_turn>", -1) >= 0 ||
+               tok.find_special_or_vocab("<|turn>", -1) >= 0 || is_gemma_arch(arch)) {
+        tok.set_chat_template(Tokenizer::ChatTemplate::Gemma);
     } else if (tok.find_special_or_vocab("<|im_start|>", -1) >= 0) {
         tok.chatml_think_mode = (arch.rfind("qwen3_7", 0) == 0 || arch.rfind("qwen37", 0) == 0) ? 1 : 0;
         tok.set_chat_template(Tokenizer::ChatTemplate::ChatML);
@@ -647,6 +681,8 @@ public:
     std::vector<float> output_norm;
     std::vector<GenericLayer> layers;
     RopeTable rope;
+    RopeTable rope_local;
+    bool has_local_rope_ = false;
 
     GenericTransformerModel() = default;
     GenericTransformerModel(const GenericTransformerModel&) = delete;
@@ -730,6 +766,20 @@ public:
             }
         }
         rope.build(cfg, rope_freq_factors_.empty() ? nullptr : &rope_freq_factors_);
+        const bool has_global_rope_mod = (!cfg.rope_scaling_type.empty() && cfg.rope_scaling_type != "none") ||
+                                         !rope_freq_factors_.empty();
+        const bool has_swa_layers = (cfg.sliding_window_pattern > 0 || !cfg.sliding_window_layers.empty());
+        has_local_rope_ = cfg.rope_theta_local > 0.0f &&
+                          (cfg.rope_theta_local != cfg.rope_theta || (has_swa_layers && has_global_rope_mod));
+        if (has_local_rope_) {
+            GenericConfig local_cfg = cfg;
+            local_cfg.rope_theta = cfg.rope_theta_local;
+            local_cfg.rope_scaling_type.clear();
+            local_cfg.rope_scaling_factor = 1.0f;
+            local_cfg.yarn_ext_factor = 0.0f;
+            local_cfg.yarn_attn_factor = 1.0f;
+            rope_local.build(local_cfg, nullptr);
+        }
         // Coordinated single host RAM envelope: unified-memory Vulkan weights and KV pool share it.
         const uint64_t host_env = compute_host_ram_envelope();
         const int req_max_seq = (max_seq <= 0) ? 4096 : std::min(max_seq, kGenericMaxContext);
@@ -1633,7 +1683,7 @@ private:
     std::vector<float> rope_freq_factors_;
 
     // Scratch
-    std::vector<float> x_, xn_, q_, k_, v_, q_a_, kv_a_, att_, gate_, up_, logits_, cs_, tmp_d_;
+    std::vector<float> x_, xn_, q_, k_, v_, q_a_, kv_a_, att_, gate_, up_, logits_, cs_, cs_local_, tmp_d_;
     std::vector<float> part_;                    // split-K partials
     std::vector<std::vector<float>> thr_scores_; // per-thread score buffers
     std::vector<std::vector<float>> thr_vrow_;   // per-thread V row dequant buffer
@@ -1670,6 +1720,26 @@ private:
         add_u64((uint64_t)cfg.rope_neox);
         add_u64((uint64_t)cfg.no_rope_layer_step);
         add_u64((uint64_t)cfg.sliding_window_size);
+        add_u64((uint64_t)cfg.sliding_window_pattern);
+        add_u64((uint64_t)cfg.sliding_window_layers.size());
+        if (!cfg.sliding_window_layers.empty()) {
+            h.update(cfg.sliding_window_layers.data(), cfg.sliding_window_layers.size());
+        }
+        add_u64((uint64_t)cfg.is_gemma);
+        add_u64((uint64_t)cfg.use_geglu);
+        add_u64((uint64_t)cfg.v_norm_unweighted);
+        auto add_f32 = [&](float v) {
+            uint32_t bits = 0;
+            std::memcpy(&bits, &v, 4);
+            add_u64(bits);
+        };
+        add_f32(cfg.rms_weight_offset);
+        add_f32(cfg.embedding_scale);
+        add_f32(cfg.rope_theta_local);
+        add_f32(cfg.attn_scale);
+        add_f32(cfg.query_pre_attn_scalar);
+        add_f32(cfg.attn_logit_softcap);
+        add_f32(cfg.final_logit_softcap);
         add_u64((uint64_t)cfg.expert_count);
         add_u64((uint64_t)cfg.expert_used_count);
         add_u64((uint64_t)cfg.expert_group_count);
@@ -1913,6 +1983,72 @@ private:
         }
         const int64_t sw = g.arch_int("attention.sliding_window", 0);
         cfg.sliding_window_size = (sw > 0 && sw < (int64_t)std::numeric_limits<int>::max()) ? (int)sw : 0;
+        cfg.is_gemma = is_gemma_arch(cfg.arch);
+        cfg.rms_weight_offset = (float)g.arch_f("attention.layer_norm_rms_offset", g.arch_f("rms_norm_offset", 0.0));
+        if (const auto* sw_arr = g.get_arr_num(cfg.arch + ".attention.sliding_window_pattern")) {
+            if ((int)sw_arr->size() != cfg.num_layers) {
+                throw std::runtime_error("gguf: " + cfg.arch + ".attention.sliding_window_pattern length " +
+                                         std::to_string(sw_arr->size()) + " != block_count " +
+                                         std::to_string(cfg.num_layers));
+            }
+            cfg.sliding_window_layers.resize((size_t)cfg.num_layers);
+            for (int l = 0; l < cfg.num_layers; ++l) {
+                cfg.sliding_window_layers[(size_t)l] = ((*sw_arr)[(size_t)l] != 0.0) ? 1u : 0u;
+            }
+        }
+        if (cfg.is_gemma) {
+            if (cfg.arch == "gemma4" && cfg.expert_count > 0) {
+                throw std::runtime_error("gguf: Gemma 4 parallel dense+MoE layers are not yet executed by GenericTransformerModel");
+            }
+            cfg.use_geglu = true;
+            cfg.v_norm_unweighted = (cfg.arch == "gemma4");
+            cfg.embedding_scale = (float)g.arch_f("embedding_scale", std::sqrt((double)cfg.hidden_size));
+            if (cfg.sliding_window_layers.empty()) {
+                const int64_t default_pat = cfg.sliding_window_size > 0 ? 6 : 0;
+                int64_t pat = g.arch_int("attention.sliding_window_pattern",
+                                         g.arch_int("full_attention_interval", default_pat));
+                cfg.sliding_window_pattern = (pat > 0 && pat < (int64_t)std::numeric_limits<int>::max()) ? (int)pat : 0;
+            }
+            double swa_theta = g.arch_f("rope.freq_base_swa", g.arch_f("rope.local_freq_base", 0.0));
+            if (swa_theta <= 0.0 && (cfg.sliding_window_pattern > 0 || !cfg.sliding_window_layers.empty())) {
+                swa_theta = 10000.0;
+            }
+            cfg.rope_theta_local = (float)swa_theta;
+            cfg.ple_dim = (int)g.arch_int("embedding_length_per_layer_input",
+                                          g.arch_int("ple.embedding_length", g.arch_int("per_layer_input_dim", 0)));
+            cfg.ple_vocab_size = (int)g.arch_int("vocab_size_per_layer_input", g.arch_int("ple.vocab_size", 0));
+            cfg.kv_shared_layers = (int)g.arch_int("attention.shared_kv_layers", 0);
+            if (cfg.ple_dim > 0 || cfg.ple_vocab_size > 0) {
+                throw std::runtime_error("gguf: per-layer embeddings (PLE) in " + cfg.arch +
+                                         " are not yet executed by GenericTransformerModel");
+            }
+            if (cfg.kv_shared_layers > 0) {
+                throw std::runtime_error("gguf: shared KV layers in " + cfg.arch +
+                                         " are not yet executed by GenericTransformerModel");
+            }
+            const int64_t kdim_swa = g.arch_int("attention.key_length_swa", 0);
+            const int64_t vdim_swa = g.arch_int("attention.value_length_swa", 0);
+            const int64_t rdim_swa = g.arch_int("rope.dimension_count_swa", 0);
+            if ((kdim_swa > 0 && kdim_swa != cfg.head_dim) ||
+                (vdim_swa > 0 && vdim_swa != cfg.v_head_dim) ||
+                (rdim_swa > 0 && rdim_swa != cfg.rope_dim)) {
+                throw std::runtime_error("gguf: distinct sliding-window head/RoPE dimensions in " + cfg.arch +
+                                         " are not yet supported by GenericTransformerModel");
+            }
+        }
+        const std::string ffn_act = g.get_str(cfg.arch + ".feed_forward.activation");
+        if (ffn_act == "gelu_pytorch_tanh" || ffn_act == "geglu" || ffn_act == "gelu_tanh") {
+            cfg.use_geglu = true;
+        }
+        cfg.attn_scale = (float)g.arch_f("attention.scale", 0.0);
+        if (cfg.attn_scale < 0.0f) cfg.attn_scale = 0.0f;
+        cfg.query_pre_attn_scalar = (float)g.arch_f("attention.query_pre_attn_scalar", 0.0);
+        if (cfg.query_pre_attn_scalar < 0.0f) cfg.query_pre_attn_scalar = 0.0f;
+        cfg.attn_logit_softcap = (float)g.arch_f("attn_logit_softcapping",
+                                                 g.arch_f("attention.logit_softcap", g.arch_f("attn_logit_softcap", 0.0)));
+        if (cfg.attn_logit_softcap < 0.0f) cfg.attn_logit_softcap = 0.0f;
+        cfg.final_logit_softcap = (float)g.arch_f("final_logit_softcapping", g.arch_f("final_logit_softcap", 0.0));
+        if (cfg.final_logit_softcap < 0.0f) cfg.final_logit_softcap = 0.0f;
         const bool llama3_rope = cfg.rope_scaling_type == "llama3";
         cfg.rope_scaling_factor = (float)g.arch_f("rope.scaling.factor", llama3_rope ? 8.0 : 1.0);
         if (cfg.rope_scaling_factor <= 0.0f) cfg.rope_scaling_factor = 1.0f;
@@ -2017,8 +2153,20 @@ private:
             const std::string p = "blk." + std::to_string(l) + ".";
             GenericLayer& L = layers[(size_t)l];
             L.attn_norm = vec(p + "attn_norm.weight", D);
-            L.ffn_norm = gguf.tensor(p + "ffn_norm.weight") ? vec(p + "ffn_norm.weight", D)
-                                                            : vec(p + "post_attention_norm.weight", D);
+            if (gguf.tensor(p + "ffn_norm.weight")) {
+                L.ffn_norm = vec(p + "ffn_norm.weight", D);
+                L.post_attn_norm = vec(p + "post_attention_norm.weight", D, false);
+            } else {
+                L.ffn_norm = vec(p + "post_attention_norm.weight", D);
+            }
+            L.post_ffn_norm = gguf.tensor(p + "post_ffw_norm.weight")
+                                  ? vec(p + "post_ffw_norm.weight", D)
+                                  : vec(p + "post_ffn_norm.weight", D, false);
+            if (gguf.tensor(p + "layer_output_scale.weight")) {
+                auto sc = vec(p + "layer_output_scale.weight", 1);
+                L.layer_output_scale = sc[0];
+                L.has_layer_output_scale = true;
+            }
             if (cfg.is_mla) {
                 const int d_c = cfg.kv_lora_rank, d_q = cfg.q_lora_rank;
                 const int d_nope = cfg.qk_nope_head_dim, d_rope = cfg.qk_rope_head_dim, d_v = cfg.v_head_dim;
@@ -2459,7 +2607,19 @@ private:
         uint64_t kv_per_layer = 0;
         warpgrid::vulkan::VkKvFmt gpu_kv_fmt = warpgrid::vulkan::VkKvFmt::F32;
         size_t chosen_kl = 0;
-        if (!cfg.is_mla && cfg.expert_count == 0 && !layers.empty() && kvd > 0 && req_max_seq > 0 &&
+        bool has_post_norm = false;
+        for (const auto& L : layers) {
+            if (!L.post_attn_norm.empty() || !L.post_ffn_norm.empty() || L.has_layer_output_scale) {
+                has_post_norm = true;
+                break;
+            }
+        }
+        const bool resident_arch_ok = !cfg.is_mla && cfg.expert_count == 0 && !cfg.is_gemma && !cfg.use_geglu &&
+                                      !cfg.v_norm_unweighted && !has_post_norm && cfg.rms_weight_offset == 0.0f &&
+                                      cfg.attn_logit_softcap <= 0.0f && cfg.final_logit_softcap <= 0.0f &&
+                                      cfg.sliding_window_pattern == 0 && cfg.sliding_window_layers.empty() &&
+                                      cfg.attn_scale <= 0.0f && cfg.query_pre_attn_scalar <= 0.0f;
+        if (resident_arch_ok && !layers.empty() && kvd > 0 && req_max_seq > 0 &&
             cfg.head_dim % 4 == 0 && cfg.head_dim <= (int)warpgrid::vulkan::spirv::kAttnMaxHeadDim) {
             // Keep resident KV within <= 25% (F32), <= 33% (Q8), or <= 40% (Q4) of Vulkan budget and
             // maxStorageBufferRange. Honor --kv-int4 (Q4, 5.33x vs FP32) and --kv-q8 (Q8, 3.56x vs FP32),
@@ -2578,7 +2738,7 @@ private:
         }
         // Set up full-layer GPU residency (1 submit/token, zero intermediate CPU round-trips) for dense prefix layers.
         int n_res = 0;
-        if (!cfg.is_mla && cfg.expert_count == 0 && !layers.empty() && gpu_kv_seq > 0) {
+        if (resident_arch_ok && !layers.empty() && gpu_kv_seq > 0) {
             std::vector<VkGgufBackend::ResidentLayerDesc> rdescs(layers.size());
             for (size_t l = 0; l < layers.size(); ++l) {
                 const GenericLayer& L = layers[l];
@@ -2733,13 +2893,34 @@ private:
     }
 
     // ---- attention over the KV cache for every (token, kv-head, split) ----
+    bool layer_is_sliding(int layer) const {
+        if (cfg.sliding_window_size <= 0) return false;
+        if (!cfg.sliding_window_layers.empty()) {
+            return layer >= 0 && layer < (int)cfg.sliding_window_layers.size() &&
+                   cfg.sliding_window_layers[(size_t)layer] != 0;
+        }
+        if (cfg.sliding_window_pattern > 0) return ((layer + 1) % cfg.sliding_window_pattern) != 0;
+        return true;
+    }
+
+    float effective_attn_scale() const {
+        if (cfg.attn_scale > 0.0f) return cfg.attn_scale;
+        if (cfg.query_pre_attn_scalar > 0.0f) return 1.0f / std::sqrt(cfg.query_pre_attn_scalar);
+        if (cfg.arch == "gemma4") return 1.0f;
+        if (cfg.arch == "gemma3" && cfg.hidden_size >= 5376 && cfg.num_heads > 0) {
+            return 1.0f / std::sqrt((float)(cfg.hidden_size / cfg.num_heads));
+        }
+        return 1.0f / std::sqrt((float)cfg.head_dim);
+    }
+
     void attention(int layer, const int32_t* slots, const int32_t* pos, int T) {
         const int Hq = cfg.num_heads, Hkv = cfg.num_kv_heads, hd = cfg.head_dim, G = Hq / Hkv;
-        const float scale = 1.0f / std::sqrt((float)hd);
+        const float scale = effective_attn_scale();
+        const float softcap = cfg.attn_logit_softcap;
+        const float inv_softcap = softcap > 0.0f ? (1.0f / softcap) : 0.0f;
         CpuThreadPool& active_pool = (T == 1 && use_decode_pool_) ? decode_pool_ : pool_;
         const int nthr = active_pool.size();
-        // Sliding window: the query at position p sees keys [p + 1 - window, p] (clamped at 0).
-        const int window = cfg.sliding_window_size;
+        const int window = layer_is_sliding(layer) ? cfg.sliding_window_size : 0;
         auto first_key = [window](int p) { return window > 0 ? std::max(0, p + 1 - window) : 0; };
         int max_len = 0;
         for (int t = 0; t < T; ++t) max_len = std::max(max_len, pos[t] + 1 - first_key(pos[t]));
@@ -2781,6 +2962,7 @@ private:
                 const uint32_t ktype = kv_row_type_at(0, j0 + j);
                 for (int g = 0; g < G; ++g) {
                     float s = gguf::vec_dot(ktype, krow, qbase + (size_t)g * hd, hd) * scale;
+                    if (softcap > 0.0f) s = softcap * std::tanh(s * inv_softcap);
                     sc[(size_t)g * n + j] = s;
                     mm[g] = std::max(mm[g], s);
                 }
@@ -3153,6 +3335,10 @@ private:
             }
         }
 
+        const bool has_post_norm = !L.post_ffn_norm.empty();
+        float* moe_acc = has_post_norm ? tmp_d_.data() : x_.data();
+        if (has_post_norm) std::fill(moe_acc, moe_acc + (size_t)T * D, 0.0f);
+
         std::vector<float> ex_in, ex_g, ex_u, ex_out;
         for (int e = 0; e < E; ++e) {
             const auto& list = exp_tokens[(size_t)e];
@@ -3170,20 +3356,18 @@ private:
             matmul(L.exp_gate[(size_t)e], ex_in.data(), Te, ex_g.data(), nullptr, q8 ? &actq_ : nullptr);
             matmul(L.exp_up[(size_t)e], ex_in.data(), Te, ex_u.data(), nullptr, q8 ? &actq_ : nullptr);
             for (size_t i = 0; i < (size_t)Te * Ie; ++i) {
-                float gv = ex_g[i];
-                ex_g[i] = gv / (1.0f + std::exp(-gv)) * ex_u[i];
+                ex_g[i] = ffn_gate_act(ex_g[i], cfg.use_geglu) * ex_u[i];
             }
             matmul(L.exp_down[(size_t)e], ex_g.data(), Te, ex_out.data());
             for (int i = 0; i < Te; ++i) {
                 const int tok_i = list[(size_t)i].first;
                 const float w = list[(size_t)i].second;
-                float* dst = x_.data() + (size_t)tok_i * D;
+                float* dst = moe_acc + (size_t)tok_i * D;
                 const float* src = ex_out.data() + (size_t)i * D;
                 for (int d = 0; d < D; ++d) dst[d] += w * src[d];
             }
         }
 
-        // Optional shared expert (Qwen2-MoE / Qwen3-MoE / DeepSeek style)
         if (L.sh_gate.data) {
             const int Ish = (int)L.sh_gate.N;
             ex_g.resize((size_t)T * Ish);
@@ -3194,8 +3378,7 @@ private:
             matmul(L.sh_gate, xn_.data(), T, ex_g.data(), nullptr, q8 ? &actq_ : nullptr);
             matmul(L.sh_up, xn_.data(), T, ex_u.data(), nullptr, q8 ? &actq_ : nullptr);
             for (size_t i = 0; i < (size_t)T * Ish; ++i) {
-                float gv = ex_g[i];
-                ex_g[i] = gv / (1.0f + std::exp(-gv)) * ex_u[i];
+                ex_g[i] = ffn_gate_act(ex_g[i], cfg.use_geglu) * ex_u[i];
             }
             matmul(L.sh_down, ex_g.data(), T, ex_out.data());
             std::vector<float> sh_scale((size_t)T, 1.0f);
@@ -3204,11 +3387,18 @@ private:
                 for (int t = 0; t < T; ++t) sh_scale[(size_t)t] = 1.0f / (1.0f + std::exp(-sh_scale[(size_t)t]));
             }
             for (int t = 0; t < T; ++t) {
-                float* dst = x_.data() + (size_t)t * D;
+                float* dst = moe_acc + (size_t)t * D;
                 const float* src = ex_out.data() + (size_t)t * D;
                 const float sc = sh_scale[(size_t)t];
                 for (int d = 0; d < D; ++d) dst[d] += sc * src[d];
             }
+        }
+        if (has_post_norm) {
+            for (int t = 0; t < T; ++t) {
+                rms_norm_row(tmp_d_.data() + (size_t)t * D, L.post_ffn_norm.data(),
+                             tmp_d_.data() + (size_t)t * D, D, cfg.rms_eps, cfg.rms_weight_offset);
+            }
+            for (size_t i = 0; i < (size_t)T * D; ++i) x_[i] += tmp_d_[i];
         }
     }
 
@@ -3252,10 +3442,16 @@ private:
         up_.resize((size_t)T * I);
         tmp_d_.resize((size_t)T * D);
         cs_.resize((size_t)T * cfg.rope_dim);
+        if (has_local_rope_) cs_local_.resize((size_t)T * cfg.rope_dim);
 
         for (int t = 0; t < T; ++t) {
-            gguf::dequant_row(tok_embd.type, tok_embd.row(toks[t]), x_.data() + (size_t)t * D, D);
+            float* xt = x_.data() + (size_t)t * D;
+            gguf::dequant_row(tok_embd.type, tok_embd.row(toks[t]), xt, D);
+            if (cfg.embedding_scale != 1.0f) {
+                for (int d = 0; d < D; ++d) xt[d] *= cfg.embedding_scale;
+            }
             rope.angles(pos[t], cs_.data() + (size_t)t * cfg.rope_dim);
+            if (has_local_rope_) rope_local.angles(pos[t], cs_local_.data() + (size_t)t * cfg.rope_dim);
         }
 
         using clk = std::chrono::steady_clock;
@@ -3383,8 +3579,9 @@ private:
             const VkLayerIds& pid = plugin_ids_[(size_t)l];
             auto t0 = clk::now();
             for (int t = 0; t < T; ++t)
-                rms_norm_row(x_.data() + (size_t)t * D, L.attn_norm.data(), xn_.data() + (size_t)t * D, D, cfg.rms_eps);
+                rms_norm_row(x_.data() + (size_t)t * D, L.attn_norm.data(), xn_.data() + (size_t)t * D, D, cfg.rms_eps, cfg.rms_weight_offset);
             const bool use_rope = layer_uses_rope(l, cfg.no_rope_layer_step);
+            const std::vector<float>& active_cs = (has_local_rope_ && layer_is_sliding(l)) ? cs_local_ : cs_;
             if (cfg.is_mla) {
                 const int d_c = cfg.kv_lora_rank, d_q = cfg.q_lora_rank;
                 const int d_nope = cfg.qk_nope_head_dim, d_rope = cfg.qk_rope_head_dim;
@@ -3421,18 +3618,20 @@ private:
                     project_group(3, W, ids, xn_.data(), T, D, ys, bs, pids);
                 }
                 for (int t = 0; t < T; ++t) {
-                    const float* cs = cs_.data() + (size_t)t * cfg.rope_dim;
+                    const float* cs = active_cs.data() + (size_t)t * cfg.rope_dim;
                     for (int h = 0; h < Hq; ++h) {
                         float* qh = q_.data() + (size_t)t * qd + (size_t)h * hd;
-                        if (!L.q_norm.empty()) rms_norm_row(qh, L.q_norm.data(), qh, hd, cfg.rms_eps);
+                        if (!L.q_norm.empty()) rms_norm_row(qh, L.q_norm.data(), qh, hd, cfg.rms_eps, cfg.rms_weight_offset);
                         if (use_rope) RopeTable::apply(qh, cs, cfg.rope_dim, cfg.rope_neox);
                     }
                     for (int h = 0; h < Hkv; ++h) {
                         float* kh = k_.data() + (size_t)t * kvd + (size_t)h * hd;
-                        if (!L.k_norm.empty()) rms_norm_row(kh, L.k_norm.data(), kh, hd, cfg.rms_eps);
+                        if (!L.k_norm.empty()) rms_norm_row(kh, L.k_norm.data(), kh, hd, cfg.rms_eps, cfg.rms_weight_offset);
                         if (use_rope) RopeTable::apply(kh, cs, cfg.rope_dim, cfg.rope_neox);
                         store_kv_row(kh, kv_row(slots[t], l, 0, pos[t], h), 0, pos[t]);
-                        store_kv_row(v_.data() + (size_t)t * kvd + (size_t)h * hd, kv_row(slots[t], l, 1, pos[t], h), 1, pos[t]);
+                        float* vh = v_.data() + (size_t)t * kvd + (size_t)h * hd;
+                        if (cfg.v_norm_unweighted) rms_norm_row_unweighted(vh, vh, hd, cfg.rms_eps);
+                        store_kv_row(vh, kv_row(slots[t], l, 1, pos[t], h), 1, pos[t]);
                     }
                 }
             }
@@ -3444,9 +3643,15 @@ private:
             }
             auto t2 = clk::now();
             project(L.wo, vid.o, att_.data(), T, tmp_d_.data(), nullptr, nullptr, pid.o);
+            if (!L.post_attn_norm.empty()) {
+                for (int t = 0; t < T; ++t) {
+                    rms_norm_row(tmp_d_.data() + (size_t)t * D, L.post_attn_norm.data(),
+                                 tmp_d_.data() + (size_t)t * D, D, cfg.rms_eps, cfg.rms_weight_offset);
+                }
+            }
             for (size_t i = 0; i < (size_t)T * D; ++i) x_[i] += tmp_d_[i];
             for (int t = 0; t < T; ++t)
-                rms_norm_row(x_.data() + (size_t)t * D, L.ffn_norm.data(), xn_.data() + (size_t)t * D, D, cfg.rms_eps);
+                rms_norm_row(x_.data() + (size_t)t * D, L.ffn_norm.data(), xn_.data() + (size_t)t * D, D, cfg.rms_eps, cfg.rms_weight_offset);
             auto t3 = clk::now();
             if (L.is_moe) {
                 forward_moe_ffn(L, T);
@@ -3458,11 +3663,19 @@ private:
                 const std::vector<float>* bs[2] = {nullptr, nullptr};
                 project_group(2, W, ids, xn_.data(), T, D, ys, bs, pids);
                 for (size_t i = 0; i < (size_t)T * I; ++i) {
-                    float gv = gate_[i];
-                    gate_[i] = gv / (1.0f + std::exp(-gv)) * up_[i];
+                    gate_[i] = ffn_gate_act(gate_[i], cfg.use_geglu) * up_[i];
                 }
                 project(L.w_down, vid.down, gate_.data(), T, tmp_d_.data(), nullptr, nullptr, pid.down);
+                if (!L.post_ffn_norm.empty()) {
+                    for (int t = 0; t < T; ++t) {
+                        rms_norm_row(tmp_d_.data() + (size_t)t * D, L.post_ffn_norm.data(),
+                                     tmp_d_.data() + (size_t)t * D, D, cfg.rms_eps, cfg.rms_weight_offset);
+                    }
+                }
                 for (size_t i = 0; i < (size_t)T * D; ++i) x_[i] += tmp_d_[i];
+            }
+            if (L.has_layer_output_scale) {
+                for (size_t i = 0; i < (size_t)T * D; ++i) x_[i] *= L.layer_output_scale;
             }
             auto t4 = clk::now();
             if (profile_stages) {
@@ -3475,11 +3688,18 @@ private:
         auto th0 = clk::now();
         std::vector<float> hn((size_t)n_logits * D);
         for (int i = 0; i < n_logits; ++i)
-            rms_norm_row(x_.data() + (size_t)logit_rows[i] * D, output_norm.data(), hn.data() + (size_t)i * D, D, cfg.rms_eps);
+            rms_norm_row(x_.data() + (size_t)logit_rows[i] * D, output_norm.data(), hn.data() + (size_t)i * D, D, cfg.rms_eps, cfg.rms_weight_offset);
         logits_.resize((size_t)n_logits * cfg.vocab_size);
         project(output, vk_out_, hn.data(), n_logits, logits_.data(), nullptr, nullptr, plugin_out_);
+        const float fcap = cfg.final_logit_softcap;
+        const float inv_fcap = fcap > 0.0f ? (1.0f / fcap) : 0.0f;
         for (int i = 0; i < n_logits; ++i) {
             float* lr = logits_.data() + (size_t)i * cfg.vocab_size;
+            if (fcap > 0.0f) {
+                for (int vi = 0; vi < cfg.n_vocab_tokens; ++vi) {
+                    lr[vi] = fcap * std::tanh(lr[vi] * inv_fcap);
+                }
+            }
             for (int vi = cfg.n_vocab_tokens; vi < cfg.vocab_size; ++vi) lr[vi] = -std::numeric_limits<float>::infinity();
         }
         if (profile_stages) {
