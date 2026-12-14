@@ -110,6 +110,7 @@ struct LiteRtProbeConfig {
 
 struct LiteRtProbeResult {
     bool available = false;
+    bool tpu_hardware_detected = false;
     bool using_c99_plugin = false;
     bool ahwb_zero_copy = false;
     LiteRtDispatchVendor vendor = LiteRtDispatchVendor::None;
@@ -136,6 +137,7 @@ inline LiteRtDispatchVendor detect_dispatch_vendor_in_dir(const std::string& dir
     };
     static constexpr Candidate kCandidates[] = {
         {"libLiteRtDispatch_GoogleTensor.so", LiteRtDispatchVendor::GoogleTensorTpu},
+        {"libedgetpu_litert.so", LiteRtDispatchVendor::GoogleTensorTpu},
         {"libedgetpu_litert_dispatch.so", LiteRtDispatchVendor::GoogleTensorTpu},
         {"libLiteRtDispatch_Qualcomm.so", LiteRtDispatchVendor::QualcommQnn},
         {"libQnnHtp.so", LiteRtDispatchVendor::QualcommQnn},
@@ -204,6 +206,35 @@ public:
         void* h = ::dlopen(cfg.runtime_lib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
         if (!h) {
             const char* err = ::dlerror();
+            // On Pixel Tensor G5/G6 (Android 16/17), /vendor/lib64/libedgetpu_litert.so is a
+            // public vendor library exporting Google's Tachyon Hardware Runtime (thr*) and
+            // EdgeTpuCompiler*. Probe it directly so the app accurately surfaces Tensor TPU presence.
+            if (res.vendor == LiteRtDispatchVendor::GoogleTensorTpu) {
+                const char* edge_candidates[] = {
+                    res.dispatch_lib_found.empty() ? nullptr : res.dispatch_lib_found.c_str(),
+                    "libedgetpu_litert.so",
+                };
+                for (const char* cand : edge_candidates) {
+                    if (!cand || !cand[0]) continue;
+                    void* eh = ::dlopen(cand, RTLD_NOW | RTLD_LOCAL);
+                    if (eh) {
+                        const bool has_compiler = (::dlsym(eh, "EdgeTpuCompilerCreate") != nullptr);
+                        const bool has_thr = (::dlsym(eh, "thrInitialize") != nullptr);
+                        ::dlclose(eh);
+                        if (has_compiler || has_thr) {
+                            res.tpu_hardware_detected = true;
+                            res.runtime_lib_loaded = cand;
+                            res.fallback_backend = "neon_i8mm";
+                            res.fallback_reason =
+                                "Google Tensor EdgeTPU runtime (libedgetpu_litert.so) detected; "
+                                "GGUF models execute on ARM-NEON-I8MM CPU (LiteRT .tflite/.litertlm "
+                                "TPU dispatch activates when libLiteRtRuntimeCApi.so is bundled)";
+                            last_probe_ = res;
+                            return res;
+                        }
+                    }
+                }
+            }
             res.fallback_reason = std::string("dlopen failed for '") + cfg.runtime_lib_path +
                                   "': " + (err ? err : "not found");
             last_probe_ = res;
@@ -261,6 +292,7 @@ public:
         fn_destroy_tb_ = sym_destroy_tb;
 
         res.available = true;
+        res.tpu_hardware_detected = true;
         res.ahwb_zero_copy = (fn_create_ahwb_ != nullptr && fn_destroy_tb_ != nullptr);
         res.runtime_lib_loaded = cfg.runtime_lib_path;
         res.fallback_backend = "none";
@@ -327,8 +359,10 @@ public:
         std::ostringstream os;
         os << "{"
            << "\"available\":" << (last_probe_.available ? "true" : "false") << ","
+           << "\"tpu_hardware_detected\":" << (last_probe_.tpu_hardware_detected ? "true" : "false") << ","
            << "\"using_c99_plugin\":" << (last_probe_.using_c99_plugin ? "true" : "false") << ","
            << "\"vendor\":\"" << litert_vendor_name(last_probe_.vendor) << "\","
+           << "\"runtime_lib\":\"" << esc(last_probe_.runtime_lib_loaded) << "\","
            << "\"dispatch_dir\":\"" << esc(dispatch_dir_) << "\","
            << "\"dispatch_lib\":\"" << esc(last_probe_.dispatch_lib_found) << "\","
            << "\"ahwb_zero_copy\":" << (last_probe_.ahwb_zero_copy ? "true" : "false") << ","

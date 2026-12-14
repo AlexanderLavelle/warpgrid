@@ -6,15 +6,39 @@ import UniformTypeIdentifiers
 import WarpGridMobile
 import Darwin
 
+private enum WGPalette {
+    static let bg = Color(red: 11/255, green: 15/255, blue: 23/255)
+    static let card = Color(red: 19/255, green: 27/255, blue: 41/255)
+    static let cardBorder = Color(red: 34/255, green: 48/255, blue: 71/255)
+    static let inputBg = Color(red: 13/255, green: 20/255, blue: 32/255)
+    static let cyan = Color(red: 56/255, green: 189/255, blue: 248/255)
+    static let emerald = Color(red: 16/255, green: 185/255, blue: 129/255)
+    static let amber = Color(red: 245/255, green: 158/255, blue: 11/255)
+    static let red = Color(red: 239/255, green: 68/255, blue: 68/255)
+    static let textPrimary = Color(red: 248/255, green: 250/255, blue: 252/255)
+    static let textSecondary = Color(red: 148/255, green: 163/255, blue: 184/255)
+    static let textMuted = Color(red: 100/255, green: 116/255, blue: 139/255)
+}
+
 final class WarpGridLanController: ObservableObject {
     @Published var modelPath: String = ""
     @Published var portText: String = "8000"
-    @Published var maxSeqText: String = "4096"
+    @Published var maxSeqText: String = "8192"
     @Published var isRunning: Bool = false
+    @Published var isLoading: Bool = false
     @Published var lanUrl: String = ""
     @Published var apiKey: String = ""
     @Published var statusLine: String = "Idle"
-    @Published var metricsSummary: String = ""
+
+    @Published var decodeTps: Double = 0.0
+    @Published var prefillTps: Double = 0.0
+    @Published var activeRequests: Int = 0
+    @Published var totalRequests: Int = 0
+    @Published var rssMb: Double = 0.0
+    @Published var kvMb: Double = 0.0
+    @Published var availMb: Double = 0.0
+    @Published var backendLabel: String = "idle"
+    @Published var modelName: String = ""
 
     private let workQueue = DispatchQueue(label: "com.warpgrid.ios.server", qos: .userInitiated)
     private var bonjourService: NetService?
@@ -78,18 +102,20 @@ final class WarpGridLanController: ObservableObject {
     func startServer() {
         let path = modelPath.trimmingCharacters(in: .whitespacesAndNewlines)
         let port = Int32(portText) ?? 8000
-        let maxSeq = Int32(maxSeqText) ?? 4096
+        let maxSeq = Int32(maxSeqText) ?? 8192
         let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let key = trimmedKey.isEmpty ? Self.generateBearerToken() : trimmedKey else {
             DispatchQueue.main.async {
                 self.statusLine = "Error: failed to generate secure bearer token"
                 self.isRunning = false
+                self.isLoading = false
             }
             return
         }
 
         DispatchQueue.main.async {
             self.apiKey = key
+            self.isLoading = true
             self.statusLine = "Loading model..."
             UIApplication.shared.isIdleTimerDisabled = true
         }
@@ -104,6 +130,7 @@ final class WarpGridLanController: ObservableObject {
                 DispatchQueue.main.async {
                     self.statusLine = "Load failed (\(loadRc)): \(err)"
                     self.isRunning = false
+                    self.isLoading = false
                     UIApplication.shared.isIdleTimerDisabled = false
                 }
                 return
@@ -120,6 +147,7 @@ final class WarpGridLanController: ObservableObject {
                 DispatchQueue.main.async {
                     self.statusLine = "Server start failed (\(startRc)): \(err)"
                     self.isRunning = false
+                    self.isLoading = false
                     UIApplication.shared.isIdleTimerDisabled = false
                 }
                 return
@@ -131,6 +159,7 @@ final class WarpGridLanController: ObservableObject {
             DispatchQueue.main.async {
                 self.lanUrl = url
                 self.isRunning = true
+                self.isLoading = false
                 self.statusLine = "Serving on \(url)"
                 self.publishBonjour(port: boundPort)
             }
@@ -152,6 +181,7 @@ final class WarpGridLanController: ObservableObject {
             }
             DispatchQueue.main.async {
                 self.isRunning = false
+                self.isLoading = false
                 self.lanUrl = ""
                 self.statusLine = "Stopped"
             }
@@ -197,10 +227,24 @@ final class WarpGridLanController: ObservableObject {
     private func startPolling() {
         pollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             guard let self = self else { return }
-            let mJson = String(cString: wg_mobile_metrics_json())
-            let sJson = String(cString: wg_mobile_server_status_json())
-            self.metricsSummary = "Metrics: \(mJson)\nServer: \(sJson)"
             self.isRunning = (wg_mobile_server_is_running() != 0)
+            if let mData = String(cString: wg_mobile_metrics_json()).data(using: .utf8),
+               let m = try? JSONSerialization.jsonObject(with: mData) as? [String: Any] {
+                self.decodeTps = (m["last_decode_tps"] as? Double) ?? 0.0
+                self.prefillTps = (m["last_prefill_tps"] as? Double) ?? 0.0
+                self.rssMb = (m["process_rss_mb"] as? Double) ?? 0.0
+                self.kvMb = (m["kv_allocated_mb"] as? Double) ?? 0.0
+                self.availMb = (m["ram_available_mb"] as? Double) ?? 0.0
+                let bk = (m["backend"] as? String) ?? "idle"
+                let isa = (m["cpu_isa"] as? String) ?? ""
+                self.backendLabel = (bk == "cpu" && !isa.isEmpty) ? isa : bk
+                self.modelName = (m["model_name"] as? String) ?? ""
+            }
+            if let sData = String(cString: wg_mobile_server_status_json()).data(using: .utf8),
+               let s = try? JSONSerialization.jsonObject(with: sData) as? [String: Any] {
+                self.activeRequests = (s["active_requests"] as? Int) ?? 0
+                self.totalRequests = (s["total_requests"] as? Int) ?? 0
+            }
         }
     }
 
@@ -243,59 +287,273 @@ final class WarpGridLanController: ObservableObject {
     }
 }
 
+private struct WGCard<Content: View>: View {
+    let title: String
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title.uppercased())
+                .font(.caption2.weight(.bold))
+                .tracking(1.1)
+                .foregroundColor(WGPalette.textMuted)
+            content
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(WGPalette.card)
+        .overlay(
+            RoundedRectangle(cornerRadius: 16)
+                .stroke(WGPalette.cardBorder, lineWidth: 1)
+        )
+        .cornerRadius(16)
+    }
+}
+
 @main
 struct WarpGridLanApp: App {
     @StateObject private var controller = WarpGridLanController()
     @State private var showImporter = false
+    @State private var revealKey = true
+    @State private var copiedBanner = ""
 
     var body: some Scene {
         WindowGroup {
-            NavigationView {
-                Form {
-                    Section(header: Text("Model & Server")) {
-                        TextField("GGUF path", text: $controller.modelPath)
-                            .autocapitalization(.none)
-                            .disableAutocorrection(true)
-                        Button("Import GGUF from Files...") {
-                            showImporter = true
-                        }
-                        TextField("Port", text: $controller.portText)
-                            .keyboardType(.numberPad)
-                        TextField("Max Context", text: $controller.maxSeqText)
-                            .keyboardType(.numberPad)
-                        if controller.isRunning {
-                            Button("Stop LAN Server") { controller.stopServer() }
-                                .foregroundColor(.red)
-                        } else {
-                            Button("Start LAN Server (0.0.0.0)") { controller.startServer() }
-                        }
+            ZStack {
+                WGPalette.bg.ignoresSafeArea()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        headerView
+                        kpiRow
+                        runtimeCard
+                        endpointCard
+                        controlsCard
                     }
-
-                    Section(header: Text("LAN Connection")) {
-                        Text("Status: \(controller.statusLine)")
-                        if !controller.lanUrl.isEmpty {
-                            Text("Base URL: \(controller.lanUrl)")
-                                .textSelection(.enabled)
-                        }
-                        Text("API Key: \(controller.apiKey)")
-                            .textSelection(.enabled)
-                        Button("Copy API Key") {
-                            UIPasteboard.general.string = controller.apiKey
-                        }
-                    }
-
-                    Section(header: Text("Live Metrics")) {
-                        Text(controller.metricsSummary)
-                            .font(.caption.monospaced())
-                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 18)
                 }
-                .navigationTitle("WarpGrid LAN")
-                .fileImporter(isPresented: $showImporter, allowedContentTypes: [.data]) { result in
-                    if case .success(let url) = result {
-                        controller.importModel(from: url)
+            }
+            .preferredColorScheme(.dark)
+            .fileImporter(isPresented: $showImporter, allowedContentTypes: [.data]) { result in
+                if case .success(let url) = result {
+                    controller.importModel(from: url)
+                }
+            }
+        }
+    }
+
+    private var headerView: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("WarpGrid")
+                        .font(.system(size: 28, weight: .bold))
+                        .foregroundColor(WGPalette.textPrimary)
+                    Text("Mobile LAN OpenAI Runtime")
+                        .font(.subheadline)
+                        .foregroundColor(WGPalette.textSecondary)
+                }
+                Spacer()
+                Text(controller.isRunning ? "● LIVE" : (controller.isLoading ? "● LOADING" : "● IDLE"))
+                    .font(.caption.weight(.bold))
+                    .foregroundColor(controller.isRunning ? WGPalette.emerald : (controller.isLoading ? WGPalette.amber : WGPalette.textSecondary))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(controller.isRunning ? WGPalette.emerald.opacity(0.16) : WGPalette.card)
+                    .overlay(
+                        Capsule().stroke(controller.isRunning ? WGPalette.emerald : WGPalette.cardBorder, lineWidth: 1)
+                    )
+                    .clipShape(Capsule())
+            }
+            Text("\(UIDevice.current.name) • iOS \(UIDevice.current.systemVersion) • \(controller.modelName.isEmpty ? "No model loaded" : controller.modelName)")
+                .font(.caption)
+                .foregroundColor(WGPalette.cyan)
+        }
+    }
+
+    private var kpiRow: some View {
+        HStack(spacing: 10) {
+            kpiTile(label: "DECODE", value: String(format: "%.1f", controller.decodeTps), unit: "tok/s", accent: WGPalette.emerald)
+            kpiTile(label: "PREFILL", value: String(format: "%.1f", controller.prefillTps), unit: "tok/s", accent: WGPalette.cyan)
+            kpiTile(label: "REQUESTS", value: "\(controller.activeRequests)/\(controller.totalRequests)", unit: "act / tot", accent: WGPalette.textPrimary)
+        }
+    }
+
+    private func kpiTile(label: String, value: String, unit: String, accent: Color) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label)
+                .font(.caption2.weight(.bold))
+                .tracking(0.8)
+                .foregroundColor(WGPalette.textMuted)
+            Text(value)
+                .font(.system(size: 20, weight: .bold, design: .monospaced))
+                .foregroundColor(accent)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+            Text(unit)
+                .font(.caption2)
+                .foregroundColor(WGPalette.textSecondary)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(WGPalette.card)
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(WGPalette.cardBorder, lineWidth: 1))
+        .cornerRadius(14)
+    }
+
+    private var runtimeCard: some View {
+        let denom = max(1.0, controller.rssMb + controller.availMb)
+        let frac = min(1.0, max(0.0, controller.rssMb / denom))
+        return WGCard(title: "Runtime & Memory") {
+            ProgressView(value: frac)
+                .tint(frac > 0.75 ? WGPalette.red : (frac > 0.55 ? WGPalette.amber : WGPalette.emerald))
+            Text(String(format: "RSS: %.0f MB • KV: %.0f MB • Avail: %.0f MB", controller.rssMb, controller.kvMb, controller.availMb))
+                .font(.caption.monospaced())
+                .foregroundColor(WGPalette.textSecondary)
+            HStack(spacing: 8) {
+                Text("Backend: \(controller.backendLabel)")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundColor(WGPalette.textPrimary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(WGPalette.inputBg)
+                    .cornerRadius(8)
+                Text("Bonjour _openai._tcp")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundColor(controller.isRunning ? WGPalette.emerald : WGPalette.textMuted)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(WGPalette.inputBg)
+                    .cornerRadius(8)
+            }
+        }
+    }
+
+    private var endpointCard: some View {
+        WGCard(title: "OpenAI LAN Endpoint (0.0.0.0)") {
+            HStack {
+                Text(controller.lanUrl.isEmpty ? controller.statusLine : controller.lanUrl)
+                    .font(.caption.monospaced())
+                    .foregroundColor(WGPalette.textPrimary)
+                    .lineLimit(2)
+                    .textSelection(.enabled)
+                Spacer()
+                if !controller.lanUrl.isEmpty {
+                    pillButton("Copy URL") {
+                        UIPasteboard.general.string = controller.lanUrl
+                        copiedBanner = "Copied URL"
                     }
                 }
             }
+            HStack {
+                let shownKey = revealKey ? controller.apiKey : (String(controller.apiKey.prefix(7)) + "••••••••••••")
+                Text(controller.apiKey.isEmpty ? "Key generated on start" : shownKey)
+                    .font(.caption.monospaced())
+                    .foregroundColor(WGPalette.textSecondary)
+                    .lineLimit(1)
+                    .textSelection(.enabled)
+                Spacer()
+                pillButton(revealKey ? "Hide" : "Show") { revealKey.toggle() }
+                pillButton("Copy Key") {
+                    UIPasteboard.general.string = controller.apiKey
+                    copiedBanner = "Copied API Key"
+                }
+            }
+            if !copiedBanner.isEmpty {
+                Text(copiedBanner)
+                    .font(.caption2)
+                    .foregroundColor(WGPalette.emerald)
+            }
+        }
+    }
+
+    private var controlsCard: some View {
+        WGCard(title: "Model & Server") {
+            TextField("GGUF model path", text: $controller.modelPath)
+                .font(.caption.monospaced())
+                .foregroundColor(WGPalette.textPrimary)
+                .autocapitalization(.none)
+                .disableAutocorrection(true)
+                .padding(10)
+                .background(WGPalette.inputBg)
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(WGPalette.cardBorder, lineWidth: 1))
+                .cornerRadius(10)
+
+            Button {
+                showImporter = true
+            } label: {
+                Text("Import GGUF from Files...")
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(WGPalette.cyan)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 9)
+                    .background(WGPalette.cyan.opacity(0.12))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(WGPalette.cyan.opacity(0.35), lineWidth: 1))
+                    .cornerRadius(10)
+            }
+
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Port").font(.caption2).foregroundColor(WGPalette.textSecondary)
+                    TextField("8000", text: $controller.portText)
+                        .keyboardType(.numberPad)
+                        .font(.subheadline.monospaced())
+                        .padding(10)
+                        .background(WGPalette.inputBg)
+                        .cornerRadius(10)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Max Context").font(.caption2).foregroundColor(WGPalette.textSecondary)
+                    TextField("8192", text: $controller.maxSeqText)
+                        .keyboardType(.numberPad)
+                        .font(.subheadline.monospaced())
+                        .padding(10)
+                        .background(WGPalette.inputBg)
+                        .cornerRadius(10)
+                }
+            }
+
+            HStack(spacing: 8) {
+                ForEach([("4K", "4096"), ("8K", "8192"), ("16K", "16384"), ("32K", "32768")], id: \.0) { label, val in
+                    Button {
+                        controller.maxSeqText = val
+                    } label: {
+                        Text(label)
+                            .font(.caption2.weight(.bold))
+                            .foregroundColor(controller.maxSeqText == val ? WGPalette.bg : WGPalette.cyan)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 7)
+                            .background(controller.maxSeqText == val ? WGPalette.cyan : WGPalette.inputBg)
+                            .cornerRadius(8)
+                    }
+                }
+            }
+
+            Button {
+                if controller.isRunning { controller.stopServer() } else { controller.startServer() }
+            } label: {
+                Text(controller.isRunning ? "Stop LAN Server" : "Start LAN Server (0.0.0.0)")
+                    .font(.headline.weight(.bold))
+                    .foregroundColor(controller.isRunning ? .white : Color(red: 4/255, green: 17/255, blue: 11/255))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 14)
+                    .background(controller.isRunning ? WGPalette.red : WGPalette.emerald)
+                    .cornerRadius(12)
+            }
+            .padding(.top, 4)
+        }
+    }
+
+    private func pillButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption2.weight(.bold))
+                .foregroundColor(WGPalette.cyan)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(WGPalette.cyan.opacity(0.14))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(WGPalette.cyan.opacity(0.35), lineWidth: 1))
+                .cornerRadius(8)
         }
     }
 }
