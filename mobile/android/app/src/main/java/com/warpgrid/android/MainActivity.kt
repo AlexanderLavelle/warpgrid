@@ -28,6 +28,7 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -77,7 +78,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var apiKeyText: TextView
     private lateinit var toggleKeyBtn: TextView
 
-    private lateinit var modelPathInput: EditText
+    private var selectedModelPath: String = ""
+    private lateinit var modelChipsContainer: LinearLayout
+    private val modelChipViews = mutableListOf<Pair<String, TextView>>()
     private lateinit var portInput: EditText
     private lateinit var maxSeqInput: EditText
     private lateinit var primaryCtaBtn: Button
@@ -497,8 +500,15 @@ class MainActivity : AppCompatActivity() {
 
         val defaultModelDir = getExternalFilesDir("models") ?: filesDir
         defaultModelDir.mkdirs()
+        val e4bCandidate = File(defaultModelDir, "gemma-4-E4B-it.litertlm")
         val tpuCandidate = File(defaultModelDir, "gemma-4-E2B-it_Google_Tensor_G6.litertlm")
-        val initialModel = if (tpuCandidate.exists()) tpuCandidate else File(defaultModelDir, "gemma-3-4b-it-q4_k_m.gguf")
+        val initialModel = when {
+            e4bCandidate.exists() -> e4bCandidate
+            tpuCandidate.exists() -> tpuCandidate
+            else -> File(defaultModelDir, "gemma-3-4b-it-q4_k_m.gguf")
+        }
+        selectedModelPath = initialModel.absolutePath
+
         val modelRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -507,21 +517,24 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(8) }
         }
-        modelPathInput = makeInput(
-            "GGUF or .litertlm model path",
-            initialModel.absolutePath,
-            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-        ).apply {
+        modelChipsContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val modelScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginEnd = dp(6)
             }
+            addView(modelChipsContainer)
         }
-        val importBtn = makePillButton("Import") {
+        val importBtn = makePillButton("+ Import") {
             pickModelLauncher.launch(arrayOf("*/*"))
         }
-        modelRow.addView(modelPathInput)
+        modelRow.addView(modelScroll)
         modelRow.addView(importBtn)
         cfgCard.addView(modelRow)
+        refreshModelChips(selectedModelPath)
 
         // Backend segmented picker: Auto (Fastest) | CPU (i8mm) | Vulkan GPU
         val segRow = LinearLayout(this).apply {
@@ -734,6 +747,95 @@ class MainActivity : AppCompatActivity() {
         style(slotsBtn4, maxSlots == 4)
     }
 
+    private fun formatModelChipLabel(file: File): String {
+        val name = file.name
+        val isTpu = name.endsWith(".litertlm", ignoreCase = true)
+        val sizeGb = file.length() / (1024.0 * 1024.0 * 1024.0)
+        val sizeStr = String.format(java.util.Locale.US, "%.1fG", sizeGb)
+        var shortName = name
+            .replace(".litertlm", "", ignoreCase = true)
+            .replace(".gguf", "", ignoreCase = true)
+            .replace("_Google_Tensor_G6", "", ignoreCase = true)
+            .replace("_Google_Tensor_G5", "", ignoreCase = true)
+            .replace("-q4_k_m", "", ignoreCase = true)
+            .replace("-it", "", ignoreCase = true)
+            .replace("-", " ")
+            .replace("_", " ")
+            .trim()
+        if (shortName.isEmpty()) shortName = name
+        val tag = when {
+            isTpu && (name.contains("Tensor", ignoreCase = true) || name.contains("NPU", ignoreCase = true)) -> "TPU"
+            isTpu -> "LiteRT"
+            else -> "GGUF"
+        }
+        return "$shortName ($tag · $sizeStr)"
+    }
+
+    private fun refreshModelChips(preferPath: String? = null) {
+        val dir = getExternalFilesDir("models") ?: filesDir
+        val files = (dir.listFiles() ?: emptyArray())
+            .filter { f ->
+                f.isFile && (f.name.endsWith(".litertlm", ignoreCase = true) ||
+                    f.name.endsWith(".gguf", ignoreCase = true))
+            }
+            .sortedWith(compareByDescending<File> { it.name.endsWith(".litertlm", ignoreCase = true) }.thenBy { it.name })
+
+        if (preferPath != null && preferPath.isNotEmpty()) {
+            selectedModelPath = preferPath
+        } else if (files.isNotEmpty() && files.none { it.absolutePath == selectedModelPath }) {
+            selectedModelPath = files.first().absolutePath
+        }
+
+        modelChipsContainer.removeAllViews()
+        modelChipViews.clear()
+        if (files.isEmpty()) {
+            val emptyTv = TextView(this).apply {
+                text = "No models in models/ — tap + Import"
+                setTextColor(cTextMuted)
+                textSize = 11.5f
+                setPadding(dp(8), dp(8), dp(8), dp(8))
+            }
+            modelChipsContainer.addView(emptyTv)
+            return
+        }
+        for ((idx, f) in files.withIndex()) {
+            val path = f.absolutePath
+            val tv = TextView(this).apply {
+                text = formatModelChipLabel(f)
+                textSize = 11.5f
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                setSingleLine(true)
+                setPadding(dp(11), dp(8), dp(11), dp(8))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    if (idx < files.size - 1) marginEnd = dp(6)
+                }
+                setOnClickListener {
+                    selectedModelPath = path
+                    updateModelChipStyles()
+                }
+            }
+            modelChipViews.add(path to tv)
+            modelChipsContainer.addView(tv)
+        }
+        updateModelChipStyles()
+    }
+
+    private fun updateModelChipStyles() {
+        for ((path, tv) in modelChipViews) {
+            val selected = (path == selectedModelPath)
+            tv.setTextColor(if (selected) Color.parseColor("#04131E") else cTextPrimary)
+            tv.background = roundedBg(
+                if (selected) cCyan else cInput,
+                10,
+                if (selected) cCyan else cInputBorder,
+                1
+            )
+        }
+    }
+
     private fun updateContextChips() {
         val cur = maxSeqInput.text.toString().trim()
         for ((presetVal, tv) in ctxChipButtons) {
@@ -832,7 +934,7 @@ class MainActivity : AppCompatActivity() {
                     if (tmp.exists()) tmp.delete()
                 }
                 runOnUiThread {
-                    modelPathInput.setText(dst.absolutePath)
+                    refreshModelChips(dst.absolutePath)
                     Toast.makeText(this, "Imported ${dst.name}", Toast.LENGTH_SHORT).show()
                 }
             } catch (e: Exception) {
@@ -862,10 +964,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startLanServer() {
-        val modelPath = modelPathInput.text.toString().trim()
+        val modelPath = selectedModelPath.trim()
         val port = portInput.text.toString().toIntOrNull() ?: 8000
         val maxSeq = maxSeqInput.text.toString().toIntOrNull() ?: 4096
-        val useVulkan = shouldUseVulkan()
+        val useVulkan = if (LiteRtLmOpenAiServer.isLiteRtModelPath(modelPath)) {
+            backendMode != BackendMode.CPU
+        } else {
+            shouldUseVulkan()
+        }
 
         val intent = Intent(this, WarpGridLanService::class.java).apply {
             action = WarpGridLanService.ACTION_START

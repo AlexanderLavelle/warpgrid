@@ -12,6 +12,8 @@ import com.google.ai.edge.litertlm.EngineConfig
 import com.google.ai.edge.litertlm.Message
 import com.google.ai.edge.litertlm.MessageCallback
 import com.google.ai.edge.litertlm.SamplerConfig
+import com.google.ai.edge.litertlm.SpeculativeDecodingConfig
+import com.google.ai.edge.litertlm.SpeculativeDecodingMode
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -38,7 +40,8 @@ class LiteRtLmOpenAiServer(
     private val modelPath: String,
     private val port: Int,
     private val maxSeq: Int,
-    private val apiKey: String
+    private val apiKey: String,
+    private val preferCpu: Boolean = false
 ) {
     companion object {
         private const val TAG = "WarpGridLiteRt"
@@ -61,7 +64,8 @@ class LiteRtLmOpenAiServer(
     val totalRequests = AtomicInteger(0)
     val lastPrefillTps = AtomicReference(0.0)
     val lastDecodeTps = AtomicReference(0.0)
-    val activeBackendLabel = AtomicReference("Tensor TPU")
+    val activeBackendLabel = AtomicReference("LiteRT-LM")
+    private val activeBackendId = AtomicReference("litert_lm")
     val modelName = AtomicReference(File(modelPath).nameWithoutExtension)
     private val reqSeq = AtomicLong(0)
     private val startMs = System.currentTimeMillis()
@@ -75,40 +79,69 @@ class LiteRtLmOpenAiServer(
             val cacheDir = File(context.codeCacheDir, "litertlm_cache").apply { mkdirs() }.absolutePath
             val nativeLibDir = context.applicationInfo.nativeLibraryDir
 
-            // Try Google Tensor TPU (via NPU dispatch runtime) first, then GPU, then CPU.
-            val candidates: List<Pair<String, Backend>> = listOf(
-                "Tensor TPU (LiteRT-LM)" to Backend.NPU(nativeLibDir),
-                "GPU (LiteRT-LM)" to Backend.GPU(),
-                "CPU (LiteRT-LM)" to Backend.CPU()
-            )
+            val fileNameLow = File(modelPath).name.lowercase()
+            val isAotNpuBundle = fileNameLow.contains("tensor") || fileNameLow.contains("npu") ||
+                fileNameLow.contains("qualcomm") || fileNameLow.contains("coreai")
+
+            data class Candidate(val id: String, val label: String, val backend: Backend, val useMtp: Boolean)
+
+            val candidates: List<Candidate> = when {
+                isAotNpuBundle -> listOf(
+                    Candidate("google_tensor_tpu", "Tensor TPU (LiteRT-LM)", Backend.NPU(nativeLibDir), false),
+                    Candidate("litert_gpu", "GPU + MTP (LiteRT-LM)", Backend.GPU(), true),
+                    Candidate("litert_cpu", "CPU + MTP (LiteRT-LM)", Backend.CPU(), true)
+                )
+                preferCpu -> listOf(
+                    Candidate("litert_cpu", "CPU + MTP (LiteRT-LM)", Backend.CPU(), true),
+                    Candidate("litert_gpu", "GPU + MTP (LiteRT-LM)", Backend.GPU(), true)
+                )
+                else -> listOf(
+                    Candidate("litert_gpu", "GPU + MTP (LiteRT-LM)", Backend.GPU(), true),
+                    Candidate("litert_cpu", "CPU + MTP (LiteRT-LM)", Backend.CPU(), true)
+                )
+            }
+
             var loaded: Engine? = null
-            var chosenLabel = "Tensor TPU"
+            var chosenLabel = "LiteRT-LM"
+            var chosenId = "litert_lm"
             var lastErr: Throwable? = null
-            for ((label, bk) in candidates) {
-                try {
-                    Log.i(TAG, "Initializing LiteRT-LM with $label (maxSeq=$maxSeq)...")
-                    val cfg = EngineConfig(
-                        modelPath = modelPath,
-                        backend = bk,
-                        maxNumTokens = maxSeq.coerceAtLeast(1024),
-                        cacheDir = cacheDir
-                    )
-                    val eng = Engine(cfg)
-                    eng.initialize()
-                    loaded = eng
-                    chosenLabel = label
-                    Log.i(TAG, "LiteRT-LM initialized on $label")
-                    break
-                } catch (e: Throwable) {
-                    Log.w(TAG, "LiteRT-LM backend $label failed: ${e.message}")
-                    lastErr = e
+            for (cand in candidates) {
+                val mtpAttempts = if (cand.useMtp) listOf(true, false) else listOf(false)
+                for (enableMtp in mtpAttempts) {
+                    try {
+                        val effLabel = if (enableMtp) cand.label else cand.label.replace(" + MTP", "")
+                        Log.i(TAG, "Initializing LiteRT-LM with $effLabel (maxSeq=$maxSeq, mtp=$enableMtp)...")
+                        val cfg = EngineConfig(
+                            modelPath = modelPath,
+                            backend = cand.backend,
+                            maxNumTokens = maxSeq.coerceAtLeast(1024),
+                            cacheDir = cacheDir,
+                            speculativeDecodingConfig = if (enableMtp) {
+                                SpeculativeDecodingConfig(SpeculativeDecodingMode.ADAPTIVE)
+                            } else {
+                                null
+                            }
+                        )
+                        val eng = Engine(cfg)
+                        eng.initialize()
+                        loaded = eng
+                        chosenLabel = effLabel
+                        chosenId = cand.id
+                        Log.i(TAG, "LiteRT-LM initialized on $effLabel (maxSeq=$maxSeq)")
+                        break
+                    } catch (e: Throwable) {
+                        Log.w(TAG, "LiteRT-LM backend ${cand.label} (mtp=$enableMtp) failed: ${e.message}")
+                        lastErr = e
+                    }
                 }
+                if (loaded != null) break
             }
             if (loaded == null) {
                 return Result.failure(lastErr ?: IllegalStateException("All LiteRT-LM backends failed"))
             }
             engine = loaded
             activeBackendLabel.set(chosenLabel)
+            activeBackendId.set(chosenId)
             loadSec = (System.nanoTime() - t0) / 1e9
 
             val ss = ServerSocket(port, 32, InetAddress.getByName("0.0.0.0"))
@@ -151,7 +184,7 @@ class LiteRtLmOpenAiServer(
         val obj = JSONObject()
         obj.put("running", running.get())
         obj.put("port", boundPort.get())
-        obj.put("backend", "google_tensor_tpu")
+        obj.put("backend", activeBackendId.get())
         obj.put("model", modelName.get())
         obj.put("max_seq_len", maxSeq)
         obj.put("max_slots", 1)

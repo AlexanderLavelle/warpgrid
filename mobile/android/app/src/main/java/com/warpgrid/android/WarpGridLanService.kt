@@ -181,8 +181,8 @@ class WarpGridLanService : Service() {
 
         acquireLocks()
         if (LiteRtLmOpenAiServer.isLiteRtModelPath(modelPath)) {
-            lastStatusMessage.set("Loading LiteRT-LM on Tensor TPU...")
-            val srv = LiteRtLmOpenAiServer(applicationContext, modelPath, port, maxSeq, apiKey)
+            lastStatusMessage.set("Loading LiteRT-LM (${java.io.File(modelPath).nameWithoutExtension})...")
+            val srv = LiteRtLmOpenAiServer(applicationContext, modelPath, port, maxSeq, apiKey, preferCpu = !useVulkan)
             val res = srv.start()
             if (res.isFailure) {
                 val err = res.exceptionOrNull()?.message ?: "unknown LiteRT-LM error"
