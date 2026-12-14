@@ -338,6 +338,11 @@ inline MemStats read_mem_stats() {
             }
         }
     }
+#elif defined(__APPLE__)
+    const auto probe = ink::probe_mobile_memory_budget();
+    st.ram_total_mb = (double)probe.total_ram_bytes / (1024.0 * 1024.0);
+    st.ram_available_mb = (double)probe.available_bytes / (1024.0 * 1024.0);
+    st.process_rss_mb = (double)probe.process_rss_bytes / (1024.0 * 1024.0);
 #endif
     return st;
 }

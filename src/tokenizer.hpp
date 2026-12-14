@@ -1373,6 +1373,7 @@ public:
         special_tokens_.clear();
         non_special_added_tokens_.clear();
         special_id_to_str_.clear();
+        added_id_to_str_.clear();
         is_sentencepiece_ = sentencepiece;
         spm_scores_.clear();
         if (scores && !scores->empty()) {
@@ -1383,16 +1384,26 @@ public:
         for (size_t i = 0; i < tokens.size(); ++i) {
             const std::string& t = tokens[i];
             int tt = (token_types && i < token_types->size()) ? (int)(*token_types)[i] : 1;
-            bool special = (tt == 3 || tt == 4);
+            bool special = (tt == 3);
+            bool user_defined = (tt == 4);
             // Without types, treat "<|...|>" style tokens as specials (best effort).
             if (!token_types && t.size() > 4 && t.compare(0, 2, "<|") == 0 && t.compare(t.size() - 2, 2, "|>") == 0) special = true;
             if (special && !t.empty()) {
                 special_tokens_.push_back({t, (int32_t)i});
                 special_id_to_str_[(int32_t)i] = t;
+            } else if (user_defined && !t.empty()) {
+                // GGUF token_type 4 (USER_DEFINED) carries non-special literal tokens
+                // such as Gemma 3's "\n", "\n\n", "\t", and multi-space indentation.
+                // Keeping them in non_special_added_tokens_ / added_id_to_str_ ensures
+                // encode matches them literally and decode(skip_special=true) preserves them.
+                non_special_added_tokens_.push_back({t, (int32_t)i});
+                added_id_to_str_[(int32_t)i] = t;
             }
             vocab_.emplace(t, (int32_t)i);
         }
         std::sort(special_tokens_.begin(), special_tokens_.end(),
+                  [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+        std::sort(non_special_added_tokens_.begin(), non_special_added_tokens_.end(),
                   [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
         id_to_token_ = tokens;
         merges_.reserve(merges.size() * 2);
@@ -1416,6 +1427,7 @@ public:
         special_tokens_.clear();
         non_special_added_tokens_.clear();
         special_id_to_str_.clear();
+        added_id_to_str_.clear();
         added_id_to_str_.clear();
         id_to_token_.assign(tokens.size(), "");
 

@@ -195,14 +195,34 @@ inline MobileMemoryProbe probe_mobile_memory_budget() {
     MobileMemoryProbe out;
 #if defined(__APPLE__) && TARGET_OS_IPHONE
     out.platform = MobilePlatform::IOS;
-    out.jetsam_enforced = true;
     out.safe_headroom_fraction = 0.70;
     uint64_t memsize = 0;
     size_t sz = sizeof(memsize);
     if (sysctlbyname("hw.memsize", &memsize, &sz, nullptr, 0) == 0) {
         out.total_ram_bytes = memsize;
     }
+#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
+    // Apple's iOS Simulator has no Jetsam daemon, so os_proc_available_memory()
+    // always returns 0. Fall back to host VM statistics so Simulator dogfooding works.
+    out.jetsam_enforced = false;
     out.available_bytes = static_cast<uint64_t>(os_proc_available_memory());
+    if (out.available_bytes == 0) {
+        vm_size_t page_size = 0;
+        vm_statistics64_data_t vmstat{};
+        mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+        if (host_page_size(mach_host_self(), &page_size) == KERN_SUCCESS &&
+            host_statistics64(mach_host_self(), HOST_VM_INFO64,
+                              reinterpret_cast<host_info64_t>(&vmstat), &count) == KERN_SUCCESS) {
+            const uint64_t reclaimable_pages =
+                static_cast<uint64_t>(vmstat.free_count) +
+                static_cast<uint64_t>(vmstat.inactive_count);
+            out.available_bytes = reclaimable_pages * static_cast<uint64_t>(page_size);
+        }
+    }
+#else
+    out.jetsam_enforced = true;
+    out.available_bytes = static_cast<uint64_t>(os_proc_available_memory());
+#endif
     if (out.total_ram_bytes > 0 && out.available_bytes > out.total_ram_bytes) {
         out.available_bytes = out.total_ram_bytes;
     }
