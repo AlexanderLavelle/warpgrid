@@ -998,6 +998,19 @@ public:
         for (const auto& b : pool_sinks_) if (b) n += sink_bytes();
         return n;
     }
+    bool try_kv_bytes_allocated(size_t& out) const {
+        std::unique_lock<std::mutex> lk(mu_, std::try_to_lock);
+        if (!lk.owns_lock()) return false;
+        size_t n = 0;
+        for (const auto& s : slots_) {
+            for (const auto& p : s.pages) if (p) n += page_bytes();
+            if (s.sink) n += sink_bytes();
+        }
+        for (const auto& b : pool_blocks_) if (b) n += block_bytes();
+        for (const auto& b : pool_sinks_) if (b) n += sink_bytes();
+        out = n;
+        return true;
+    }
     int kv_sink_tokens() const { return sink_tokens_; }
     bool slot_uses_block_table(int slot_id) const {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1012,6 +1025,71 @@ public:
     void reset_cache(int slot_id = 0) {
         std::lock_guard<std::mutex> lk(mu_);
         reset_cache_unlocked(slot_id);
+    }
+
+    void clear_slot_block_table(int slot_id = 0) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (slot_id < 0 || slot_id >= (int)slots_.size()) return;
+        SlotKv& s = slots_[(size_t)slot_id];
+        s.external = false;
+        s.table.clear();
+        reset_cache_unlocked(slot_id);
+        bool any_external = false;
+        for (const auto& sl : slots_) {
+            if (sl.external) {
+                any_external = true;
+                break;
+            }
+        }
+        if (!any_external) {
+            for (auto& pb : pool_blocks_) pb.reset();
+            for (auto& ps : pool_sinks_) ps.reset();
+        }
+        if (draft_model_) draft_model_->clear_slot_block_table(slot_id);
+    }
+
+    void resize_slots(int n_slots) {
+        std::lock_guard<std::mutex> lk(mu_);
+        const int target = std::clamp(n_slots, 1, 16);
+        if (target == max_slots) return;
+        uint64_t eff_budget = kv_private_budget_bytes_;
+        if (draft_model_) {
+            const uint64_t old_draft = (uint64_t)draft_model_->num_kv_blocks *
+                (draft_model_->block_bytes() + (draft_model_->sink_tokens_ > 0 ? draft_model_->sink_bytes() : 0));
+            const uint64_t combined = kv_private_budget_bytes_ + old_draft;
+            draft_model_->resize_slots(target);
+            const uint64_t new_draft = (uint64_t)draft_model_->num_kv_blocks *
+                (draft_model_->block_bytes() + (draft_model_->sink_tokens_ > 0 ? draft_model_->sink_bytes() : 0));
+            eff_budget = (combined > new_draft) ? (combined - new_draft) : 1;
+        }
+        const int blocks_per_slot = (max_seq_len + kKvBlockSize - 1) / kKvBlockSize;
+        const int64_t full_blocks = (int64_t)target * blocks_per_slot;
+        const size_t blk_sz = std::max<size_t>(1, block_bytes() + (sink_tokens_ > 0 ? sink_bytes() : 0));
+        const int64_t cap_blocks = (kv_private_budget_bytes_ > 0)
+            ? std::max<int64_t>(1, (int64_t)std::min<uint64_t>(eff_budget / blk_sz, (uint64_t)INT32_MAX))
+            : full_blocks;
+        const int new_num_blocks = (int)std::min(full_blocks, cap_blocks);
+
+        std::vector<SlotKv> new_slots((size_t)target);
+        std::vector<std::vector<int32_t>> new_history((size_t)target);
+        std::vector<int> new_draft_pos((size_t)target, 0);
+        std::vector<NgramGateState> new_ngram((size_t)target, NgramGateState{});
+        std::vector<std::unique_ptr<uint8_t[]>> new_pool_blocks((size_t)new_num_blocks);
+        std::vector<std::unique_ptr<uint8_t[]>> new_pool_sinks(sink_tokens_ > 0 ? (size_t)new_num_blocks : 0);
+
+        max_slots = target;
+        num_kv_blocks = new_num_blocks;
+        num_snapshots = new_num_blocks;
+        kv_private_budget_bytes_ = eff_budget;
+        slots_.swap(new_slots);
+        slot_history_.swap(new_history);
+        draft_pos_.swap(new_draft_pos);
+        ngram_gate_.swap(new_ngram);
+        pool_blocks_.swap(new_pool_blocks);
+        pool_sinks_.swap(new_pool_sinks);
+        vk_gpu_kv_len_ = 0;
+        vk_gpu_kv_synced_len_ = 0;
+        vk_gpu_kv_blocks_.clear();
     }
 
     // OpenAIServer: map slot `slot_id`'s logical blocks [0, n) onto physical pool blocks. Blocks shared with

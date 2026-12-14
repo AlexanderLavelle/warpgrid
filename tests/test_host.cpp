@@ -13396,6 +13396,150 @@ static void test_android_mobile_c_api_hw_metrics_and_tiny_gguf_smoke() {
     printf("  [android-mobile-api] hw_json + load(kv=q8) + stream(%d tok) + reentry/deferred-unload + strict-utf8 PASS\n", n_gen);
 }
 
+static void test_android_mobile_lan_openai_server() {
+    wg_mobile_server_stop();
+    wg_mobile_unload();
+    EXPECT_EQ(wg_mobile_init(), WG_MOBILE_OK);
+    EXPECT_EQ(wg_mobile_server_is_running(), 0);
+
+    {
+        auto st = json::parse(wg_mobile_server_status_json());
+        EXPECT_TRUE(st.is_object());
+        EXPECT_TRUE(!st["running"].as_bool(true));
+        EXPECT_EQ(st["bind_host"].as_str(), std::string(""));
+        EXPECT_EQ(st["port"].as_int(-1), 0);
+        EXPECT_TRUE(!st["auth_required"].as_bool(true));
+        EXPECT_EQ(st["active_requests"].as_int(-1), 0);
+        EXPECT_EQ(st["total_requests"].as_int(-1), 0);
+        EXPECT_EQ(st["model_id"].as_str(), std::string(""));
+    }
+
+    EXPECT_EQ(wg_mobile_server_start("0.0.0.0", 0, nullptr, 1), WG_MOBILE_ERR_INVALID);
+    EXPECT_TRUE(std::strlen(wg_mobile_last_error()) > 0);
+    EXPECT_EQ(wg_mobile_server_start("0.0.0.0", 0, "", 1), WG_MOBILE_ERR_INVALID);
+    EXPECT_EQ(wg_mobile_server_start("0.0.0.0", 0, "   \t\n  ", 1), WG_MOBILE_ERR_INVALID);
+    EXPECT_EQ(wg_mobile_server_start("::", 0, nullptr, 1), WG_MOBILE_ERR_INVALID);
+    EXPECT_EQ(wg_mobile_server_start("192.168.1.50", 0, "", 1), WG_MOBILE_ERR_INVALID);
+    EXPECT_EQ(wg_mobile_server_start("127.0.0.1", -1, nullptr, 1), WG_MOBILE_ERR_INVALID);
+    EXPECT_EQ(wg_mobile_server_start("127.0.0.1", 70000, nullptr, 1), WG_MOBILE_ERR_INVALID);
+    EXPECT_EQ(wg_mobile_server_start("127.0.0.1", 0, nullptr, -1), WG_MOBILE_ERR_INVALID);
+    EXPECT_EQ(wg_mobile_server_start("not a host", 0, "valid-lan-key-0123456789", 1), WG_MOBILE_ERR_INVALID);
+    EXPECT_EQ(wg_mobile_server_start("0.0.0.0", 0, "bad-key\r\nX-Inject: 1", 1), WG_MOBILE_ERR_INVALID);
+    EXPECT_EQ(wg_mobile_server_start("0.0.0.0", 0, "wg-mobile-lan-secret-key-0123456789", 1), WG_MOBILE_ERR_INVALID);
+    EXPECT_EQ(wg_mobile_server_is_running(), 0);
+
+    e7::TinySpec sp;
+    sp.arch = "llama";
+    sp.bias = false;
+    sp.template_kind = "llama3";
+    sp.seed = 99;
+    const std::string path = e7::tmp_path("mobile_lan_server.gguf");
+    (void)e7::build_tiny_gguf(sp, path);
+
+    EXPECT_EQ(wg_mobile_load_model(path.c_str(), 512, 2, 0, 1), WG_MOBILE_OK);
+    EXPECT_EQ(wg_mobile_is_loaded(), 1);
+
+    EXPECT_EQ(wg_mobile_server_start("0.0.0.0", 0, nullptr, 1), WG_MOBILE_ERR_INVALID);
+    EXPECT_EQ(wg_mobile_server_start("0.0.0.0", 0, "   ", 1), WG_MOBILE_ERR_INVALID);
+    EXPECT_EQ(wg_mobile_server_is_running(), 0);
+
+    const std::string api_key = "wg-mobile-lan-secret-key-0123456789";
+    EXPECT_EQ(wg_mobile_server_start("0.0.0.0", 0, api_key.c_str(), 2), WG_MOBILE_OK);
+    EXPECT_EQ(wg_mobile_server_is_running(), 1);
+    EXPECT_EQ(std::string(wg_mobile_last_error()), std::string(""));
+
+    auto st_run = json::parse(wg_mobile_server_status_json());
+    EXPECT_TRUE(st_run["running"].as_bool(false));
+    EXPECT_EQ(st_run["bind_host"].as_str(), std::string("0.0.0.0"));
+    const int bound_port = st_run["port"].as_int(0);
+    EXPECT_TRUE(bound_port > 0 && bound_port <= 65535);
+    EXPECT_TRUE(st_run["auth_required"].as_bool(false));
+    EXPECT_EQ(st_run["active_requests"].as_int(-1), 0);
+    const std::string model_id = st_run["model_id"].as_str();
+    EXPECT_TRUE(!model_id.empty());
+
+    EXPECT_EQ(wg_mobile_server_start("0.0.0.0", 0, api_key.c_str(), 1), WG_MOBILE_ERR_BUSY);
+    EXPECT_EQ(wg_mobile_generate("hello", 4, 0.0f, nullptr, nullptr), WG_MOBILE_ERR_BUSY);
+    EXPECT_EQ(wg_mobile_load_model(path.c_str(), 512, 2, 0, 1), WG_MOBILE_ERR_BUSY);
+
+    const std::string auth_hdr = "Authorization: Bearer " + api_key + "\r\n";
+
+    auto r_health = cov::http_req(bound_port, "GET", "/health");
+    EXPECT_EQ(r_health.status, 200);
+    EXPECT_EQ(json::parse(r_health.body)["status"].as_str(), std::string("ok"));
+
+    auto r_models_unauth = cov::http_req(bound_port, "GET", "/v1/models");
+    EXPECT_EQ(r_models_unauth.status, 401);
+
+    const std::string chat_non_stream =
+        "{\"model\":" + json::escape_str(model_id) +
+        ",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":4,\"temperature\":0.0,\"stream\":false}";
+    auto r_chat_unauth = cov::http_req(bound_port, "POST", "/v1/chat/completions", chat_non_stream);
+    EXPECT_EQ(r_chat_unauth.status, 401);
+
+    auto r_chat_wrong = cov::http_req(bound_port, "POST", "/v1/chat/completions", chat_non_stream,
+                                      "Authorization: Bearer wrong-key\r\n");
+    EXPECT_EQ(r_chat_wrong.status, 401);
+
+    auto r_models = cov::http_req(bound_port, "GET", "/v1/models", "", auth_hdr);
+    EXPECT_EQ(r_models.status, 200);
+    auto models_json = json::parse(r_models.body);
+    EXPECT_EQ(models_json["object"].as_str(), std::string("list"));
+    EXPECT_TRUE(models_json["data"].is_array() && models_json["data"].arr.size() == 1);
+    EXPECT_EQ(models_json["data"].arr[0]["id"].as_str(), model_id);
+
+    auto r_chat = cov::http_req(bound_port, "POST", "/v1/chat/completions", chat_non_stream, auth_hdr);
+    EXPECT_EQ(r_chat.status, 200);
+    auto chat_json = json::parse(r_chat.body);
+    EXPECT_EQ(chat_json["object"].as_str(), std::string("chat.completion"));
+    EXPECT_TRUE(chat_json["choices"].is_array() && !chat_json["choices"].arr.empty());
+    EXPECT_EQ(chat_json["choices"].arr[0]["message"]["role"].as_str(), std::string("assistant"));
+    EXPECT_TRUE(chat_json["usage"]["completion_tokens"].as_int(0) >= 1);
+
+    const std::string chat_stream =
+        "{\"model\":" + json::escape_str(model_id) +
+        ",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":4,\"temperature\":0.0,\"stream\":true}";
+    auto r_sse = cov::http_req(bound_port, "POST", "/v1/chat/completions", chat_stream, auth_hdr);
+    EXPECT_EQ(r_sse.status, 200);
+    EXPECT_TRUE(r_sse.headers.find("text/event-stream") != std::string::npos);
+    bool saw_done = false;
+    auto frames = cov::sse_frames(r_sse.body, &saw_done);
+    EXPECT_TRUE(saw_done);
+    EXPECT_TRUE(!frames.empty());
+
+    auto st_after = json::parse(wg_mobile_server_status_json());
+    EXPECT_TRUE(st_after["total_requests"].as_int(0) >= 2);
+    EXPECT_EQ(st_after["active_requests"].as_int(-1), 0);
+
+    wg_mobile_server_stop();
+    EXPECT_EQ(wg_mobile_server_is_running(), 0);
+    wg_mobile_server_stop();
+    auto st_stopped = json::parse(wg_mobile_server_status_json());
+    EXPECT_TRUE(!st_stopped["running"].as_bool(true));
+    EXPECT_EQ(st_stopped["port"].as_int(-1), 0);
+
+    const std::string long_prompt(300, 'a');
+    const int n_gen = wg_mobile_generate(long_prompt.c_str(), 4, 0.0f, nullptr, nullptr);
+    EXPECT_TRUE(n_gen >= 1 && n_gen <= 4);
+
+    EXPECT_EQ(wg_mobile_server_start("127.0.0.1", 0, nullptr, 1), WG_MOBILE_OK);
+    EXPECT_EQ(wg_mobile_server_is_running(), 1);
+    auto st_lo = json::parse(wg_mobile_server_status_json());
+    EXPECT_TRUE(!st_lo["auth_required"].as_bool(true));
+    const int lo_port = st_lo["port"].as_int(0);
+    EXPECT_TRUE(lo_port > 0);
+    auto r_lo_models = cov::http_req(lo_port, "GET", "/v1/models");
+    EXPECT_EQ(r_lo_models.status, 200);
+
+    wg_mobile_unload();
+    EXPECT_EQ(wg_mobile_is_loaded(), 0);
+    wg_mobile_server_stop();
+    EXPECT_EQ(wg_mobile_server_is_running(), 0);
+
+    std::remove(path.c_str());
+    printf("  [android-mobile-lan-server] fail-closed auth + 0.0.0.0:%d SSE/non-stream + stop/unload PASS\n", bound_port);
+}
+
 static void test_dell_r2_decode_pool_ngram_gate_prewarm_and_c99_plugin() {
     const std::string gguf_path = e7::tmp_path("tiny_dell_r2.gguf");
     e7::TinySpec spec;
@@ -14286,6 +14430,7 @@ int main() {
     run_test("test_storage_preflight_nvme_hmb_and_slave_chains", test_storage_preflight_nvme_hmb_and_slave_chains);
     run_test("test_portable_snapdragon_arm_riscv_rvv_and_topology", test_portable_snapdragon_arm_riscv_rvv_and_topology);
     run_test("test_android_mobile_c_api_hw_metrics_and_tiny_gguf_smoke", test_android_mobile_c_api_hw_metrics_and_tiny_gguf_smoke);
+    run_test("test_android_mobile_lan_openai_server", test_android_mobile_lan_openai_server);
     run_test("test_dell_r2_decode_pool_ngram_gate_prewarm_and_c99_plugin", test_dell_r2_decode_pool_ngram_gate_prewarm_and_c99_plugin);
     run_test("test_rocm_wave32_wave64_kv_sconv_prep_fused_parity", test_rocm_wave32_wave64_kv_sconv_prep_fused_parity);
     run_test("test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip", test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip);

@@ -1901,13 +1901,20 @@ class OpenAIServer : public HttpServerBase {
     }
 
     void on_request_stop() override {
-        stop_worker_.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(sched_mu_);
+            stop_worker_.store(true, std::memory_order_release);
+        }
         sched_cv_.notify_all();
     }
 
+    void on_after_stop() override {
+        if (worker_.joinable()) worker_.join();
+    }
+
     void log_listening() const override {
-        fprintf(stderr, "[warpgrid] Listening on 0.0.0.0:%d (version: %s, model: %s, max_slots=%d, continuous batching ON, auth=%s, dashboard=%s, default_temp=%.2f, default_top_p=%.2f, default_top_k=%d, default_min_p=%.2f, dry=%.2f/%.2f/%d/%d, verbose=%s, loop_stop=%s(%s,nudge=%s,thresh=%d), thinking_budget=%d, reserve_answer=%d)\n",
-                port_, warpgrid_version(), served_name_.c_str(), model_.max_slots, api_key_.empty() ? "OFF" : "ON",
+        fprintf(stderr, "[warpgrid] Listening on %s:%d (version: %s, model: %s, max_slots=%d, continuous batching ON, auth=%s, dashboard=%s, default_temp=%.2f, default_top_p=%.2f, default_top_k=%d, default_min_p=%.2f, dry=%.2f/%.2f/%d/%d, verbose=%s, loop_stop=%s(%s,nudge=%s,thresh=%d), thinking_budget=%d, reserve_answer=%d)\n",
+                bind_host_.c_str(), port_, warpgrid_version(), served_name_.c_str(), model_.max_slots, api_key_.empty() ? "OFF" : "ON",
                 dashboard_enabled_ ? "ON (/dashboard)" : "OFF",
                 default_temp_, default_top_p_, default_top_k_, default_min_p_,
                 default_dry_multiplier_, default_dry_base_, default_dry_allowed_length_, default_dry_penalty_last_n_,

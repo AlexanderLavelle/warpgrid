@@ -663,6 +663,16 @@ public:
         ++requests_error_;
     }
 
+    int64_t active_requests() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return requests_active_ + requests_pending_;
+    }
+
+    uint64_t total_requests() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return requests_total_;
+    }
+
     void update_slot(const SlotTelemetry& st) {
         std::lock_guard<std::mutex> lk(mu_);
         if (st.slot_id >= 0 && st.slot_id < max_slots_) {

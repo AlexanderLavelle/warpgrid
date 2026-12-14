@@ -215,4 +215,49 @@ Java_com_warpgrid_android_WarpGridNative_nativeLastError(JNIEnv* env, jobject /*
     return utf8_to_jstring(env, wg_mobile_last_error());
 }
 
+JNIEXPORT jint JNICALL
+Java_com_warpgrid_android_WarpGridNative_nativeServerStart(JNIEnv* env,
+                                                           jobject,
+                                                           jstring bind_host,
+                                                           jint port,
+                                                           jstring api_key,
+                                                           jint max_slots) {
+    std::string host_utf8;
+    if (bind_host != nullptr && !jstring_to_utf8(env, bind_host, host_utf8)) {
+        return static_cast<jint>(WG_MOBILE_ERR_INVALID);
+    }
+    if (host_utf8.find('\0') != std::string::npos) {
+        warpgrid::mobile::detail::engine().set_error("bind_host contains embedded NUL character");
+        return static_cast<jint>(WG_MOBILE_ERR_INVALID);
+    }
+    std::string key_utf8;
+    if (api_key != nullptr && !jstring_to_utf8(env, api_key, key_utf8)) {
+        return static_cast<jint>(WG_MOBILE_ERR_INVALID);
+    }
+    if (key_utf8.find('\0') != std::string::npos) {
+        warpgrid::mobile::detail::engine().set_error("api_key contains embedded NUL character");
+        return static_cast<jint>(WG_MOBILE_ERR_INVALID);
+    }
+    return static_cast<jint>(wg_mobile_server_start(
+        bind_host != nullptr ? host_utf8.c_str() : nullptr,
+        static_cast<int>(port),
+        api_key != nullptr ? key_utf8.c_str() : nullptr,
+        static_cast<int>(max_slots)));
+}
+
+JNIEXPORT void JNICALL
+Java_com_warpgrid_android_WarpGridNative_nativeServerStop(JNIEnv*, jobject) {
+    wg_mobile_server_stop();
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_warpgrid_android_WarpGridNative_nativeServerIsRunning(JNIEnv*, jobject) {
+    return wg_mobile_server_is_running() != 0 ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_warpgrid_android_WarpGridNative_nativeServerStatusJson(JNIEnv* env, jobject) {
+    return utf8_to_jstring(env, wg_mobile_server_status_json());
+}
+
 }  // extern "C"
