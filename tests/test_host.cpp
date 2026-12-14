@@ -19388,6 +19388,23 @@ int main() {
         EXPECT_EQ(s_content, std::string("Sure."));
         EXPECT_EQ(s_tool_chunks, 1);
         EXPECT_EQ(s_finish, std::string("tool_calls"));
+
+        // Fenced ```tool_call ... ``` variant (emitted by Gemma 3 4B in the wild).
+        std::vector<int32_t> fence_script;
+        for (unsigned char c : std::string("```tool_call\n{\"name\":\"read\",\"arguments\":{\"path\":\"/tmp/b\"}}\n```")) {
+            fence_script.push_back(5 + (int32_t)c);
+        }
+        fence_script.push_back(4); // <end_of_turn>
+        model.set_script(fence_script);
+        auto rf = cov::http_req(port, "POST", "/v1/chat/completions", body_sync);
+        EXPECT_EQ(rf.status, 200);
+        auto jf = json::parse(rf.body);
+        const auto& cf = jf["choices"].arr.at(0);
+        EXPECT_EQ(cf["finish_reason"].as_str(), std::string("tool_calls"));
+        EXPECT_EQ(cf["message"]["tool_calls"].arr.size(), (size_t)1);
+        EXPECT_EQ(cf["message"]["tool_calls"].arr[0]["function"]["name"].as_str(), std::string("read"));
+        EXPECT_EQ(json::parse(cf["message"]["tool_calls"].arr[0]["function"]["arguments"].as_str())["path"].as_str(),
+                  std::string("/tmp/b"));
     });
 
     run_test("mobile_lan_server_kv_trim_thermal_and_litert_probe", [] {

@@ -2136,7 +2136,7 @@ public:
             }
             tools_block +=
                 "\n</tools>\n\nFor each function call, return a json object with function name and arguments "
-                "within <tool_call></tool_call> XML tags (do not wrap in markdown code fences):\n<tool_call>\n{\"name\": <function-name>, "
+                "within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, "
                 "\"arguments\": <args-json-object>}\n</tool_call>";
         }
 

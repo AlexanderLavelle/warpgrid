@@ -1579,6 +1579,9 @@ class OpenAIServer : public HttpServerBase {
         std::string text_tool_open_buf;
         static constexpr std::string_view kOpenToolTag = "<tool_call>";
         static constexpr std::string_view kCloseToolTag = "</tool_call>";
+        static constexpr std::string_view kOpenFenceTag = "```tool_call";
+        static constexpr std::string_view kCloseFenceTag = "```";
+        std::string_view active_close_tag = kCloseToolTag;
 
         auto parse_mode_name = [](ParseMode m) -> const char* {
             switch (m) {
@@ -1781,41 +1784,52 @@ class OpenAIServer : public HttpServerBase {
                         text_tool_open_buf += piece;
                         while (!text_tool_open_buf.empty() && !stop_triggered && client_ok) {
                             if (mode == ParseMode::ToolJson) {
-                                size_t close_pos = text_tool_open_buf.find(kCloseToolTag);
+                                size_t close_pos = text_tool_open_buf.find(active_close_tag);
                                 if (close_pos != std::string::npos) {
                                     tool_buf.append(text_tool_open_buf, 0, close_pos);
-                                    text_tool_open_buf.erase(0, close_pos + kCloseToolTag.size());
+                                    text_tool_open_buf.erase(0, close_pos + active_close_tag.size());
                                     finish_tool_buf();
                                     set_mode(ParseMode::Content);
                                     continue;
                                 }
-                                // Keep up to (kCloseToolTag.size()-1) trailing bytes in case </tool_call> splits across tokens.
-                                if (text_tool_open_buf.size() >= kCloseToolTag.size()) {
-                                    size_t keep = kCloseToolTag.size() - 1;
+                                if (text_tool_open_buf.size() >= active_close_tag.size()) {
+                                    size_t keep = active_close_tag.size() - 1;
                                     tool_buf.append(text_tool_open_buf, 0, text_tool_open_buf.size() - keep);
                                     text_tool_open_buf.erase(0, text_tool_open_buf.size() - keep);
                                 }
                                 break;
                             }
-                            size_t open_pos = text_tool_open_buf.find(kOpenToolTag);
+                            const size_t xml_pos = text_tool_open_buf.find(kOpenToolTag);
+                            const size_t fence_pos = text_tool_open_buf.find(kOpenFenceTag);
+                            size_t open_pos = std::string::npos;
+                            size_t open_len = 0;
+                            std::string_view close_tag = kCloseToolTag;
+                            if (xml_pos != std::string::npos && (fence_pos == std::string::npos || xml_pos <= fence_pos)) {
+                                open_pos = xml_pos; open_len = kOpenToolTag.size(); close_tag = kCloseToolTag;
+                            } else if (fence_pos != std::string::npos) {
+                                open_pos = fence_pos; open_len = kOpenFenceTag.size(); close_tag = kCloseFenceTag;
+                            }
                             if (open_pos != std::string::npos) {
                                 if (open_pos > 0) {
                                     client_ok = emit_content_chunk(text_tool_open_buf.substr(0, open_pos));
                                 }
-                                text_tool_open_buf.erase(0, open_pos + kOpenToolTag.size());
+                                text_tool_open_buf.erase(0, open_pos + open_len);
                                 if (stop_triggered || !client_ok) break;
                                 tool_buf.clear();
+                                active_close_tag = close_tag;
                                 set_mode(ParseMode::ToolJson);
                                 continue;
                             }
-                            // Find longest suffix of text_tool_open_buf that is a prefix of kOpenToolTag.
+                            // Find longest suffix of text_tool_open_buf that is a prefix of either open tag.
                             size_t hold = 0;
-                            const size_t max_hold = std::min(text_tool_open_buf.size(), kOpenToolTag.size() - 1);
-                            for (size_t k = max_hold; k > 0; --k) {
-                                if (text_tool_open_buf.compare(text_tool_open_buf.size() - k, k,
-                                                               kOpenToolTag.data(), k) == 0) {
-                                    hold = k;
-                                    break;
+                            for (std::string_view tag : {kOpenToolTag, kOpenFenceTag}) {
+                                const size_t max_hold = std::min(text_tool_open_buf.size(), tag.size() - 1);
+                                for (size_t k = max_hold; k > hold; --k) {
+                                    if (text_tool_open_buf.compare(text_tool_open_buf.size() - k, k,
+                                                                   tag.data(), k) == 0) {
+                                        hold = k;
+                                        break;
+                                    }
                                 }
                             }
                             if (text_tool_open_buf.size() > hold) {
@@ -1833,14 +1847,14 @@ class OpenAIServer : public HttpServerBase {
                 } else if (mode == ParseMode::ToolJson) {
                     if (text_tool_tags) {
                         text_tool_open_buf += piece;
-                        size_t close_pos = text_tool_open_buf.find(kCloseToolTag);
+                        size_t close_pos = text_tool_open_buf.find(active_close_tag);
                         if (close_pos != std::string::npos) {
                             tool_buf.append(text_tool_open_buf, 0, close_pos);
-                            text_tool_open_buf.erase(0, close_pos + kCloseToolTag.size());
+                            text_tool_open_buf.erase(0, close_pos + active_close_tag.size());
                             finish_tool_buf();
                             set_mode(ParseMode::Content);
-                        } else if (text_tool_open_buf.size() >= kCloseToolTag.size()) {
-                            size_t keep = kCloseToolTag.size() - 1;
+                        } else if (text_tool_open_buf.size() >= active_close_tag.size()) {
+                            size_t keep = active_close_tag.size() - 1;
                             tool_buf.append(text_tool_open_buf, 0, text_tool_open_buf.size() - keep);
                             text_tool_open_buf.erase(0, text_tool_open_buf.size() - keep);
                         }
