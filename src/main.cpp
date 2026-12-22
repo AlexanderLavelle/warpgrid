@@ -1,14 +1,3 @@
-static inline bool is_expert_bank_layers_auto(const std::string& spec) {
-    if (spec.size() != 4) return false;
-    std::string low;
-    low.reserve(4);
-    for (char c : spec) {
-        if (c >= 'A' && c <= 'Z') low.push_back(static_cast<char>(c - 'A' + 'a'));
-        else low.push_back(c);
-    }
-    return low == "auto";
-}
-
 #if !defined(WARPGRID_NO_CUDA)
 #include "models/inkling/cuda/model.hpp"
 #if defined(WARPGRID_METAL)
@@ -1263,7 +1252,9 @@ ExpertPoolGuard<ModelT> connect_and_plan_expert_peers(
             uint64_t tot = gm.vram_total_bytes + gm.gtt_total_bytes;
             uint64_t used = gm.vram_used_bytes + gm.gtt_used_bytes;
             uint64_t raw_free = (tot > used) ? (tot - used) : 0ULL;
-            uint64_t reserve = std::min(raw_free / 2ULL, std::max(tot / 4ULL, 16ULL * 1024ULL * 1024ULL * 1024ULL));
+            uint64_t reserve = std::min<uint64_t>(
+                raw_free / uint64_t{2},
+                std::max<uint64_t>(tot / uint64_t{4}, uint64_t{16} * 1024u * 1024u * 1024u));
             uint64_t per_rank_moe_free = (raw_free > reserve) ? (raw_free - reserve) : 0ULL;
             primary_free = per_rank_moe_free * static_cast<uint64_t>(std::max(1, tp_size_primary));
         }
@@ -2032,17 +2023,6 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
-static inline bool is_expert_bank_layers_auto(const std::string& spec) {
-    if (spec.size() != 4) return false;
-    std::string low;
-    low.reserve(4);
-    for (char c : spec) {
-        if (c >= 'A' && c <= 'Z') low.push_back(static_cast<char>(c - 'A' + 'a'));
-        else low.push_back(c);
-    }
-    return low == "auto";
-}
-
 #if !defined(WARPGRID_NO_CUDA) && !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
     if (!ds_tp_worker_no_model && model_dir.empty()) {
 #else
@@ -2123,17 +2103,6 @@ static inline bool is_expert_bank_layers_auto(const std::string& spec) {
     }
 
     try {
-static inline bool is_expert_bank_layers_auto(const std::string& spec) {
-    if (spec.size() != 4) return false;
-    std::string low;
-    low.reserve(4);
-    for (char c : spec) {
-        if (c >= 'A' && c <= 'Z') low.push_back(static_cast<char>(c - 'A' + 'a'));
-        else low.push_back(c);
-    }
-    return low == "auto";
-}
-
 #if !defined(WARPGRID_NO_CUDA)
 #if 1
         // Detect DeepSeek-V4.1 (EXL3 directory or GGUF with deepseek41 architecture, or TP worker without --model)
@@ -3983,17 +3952,6 @@ static inline bool is_expert_bank_layers_auto(const std::string& spec) {
                 "checkpoints need the CUDA build (make), Metal (macOS) or ROCm (make ROCM=1); or pass a .gguf file.");
 #endif
         }
-static inline bool is_expert_bank_layers_auto(const std::string& spec) {
-    if (spec.size() != 4) return false;
-    std::string low;
-    low.reserve(4);
-    for (char c : spec) {
-        if (c >= 'A' && c <= 'Z') low.push_back(static_cast<char>(c - 'A' + 'a'));
-        else low.push_back(c);
-    }
-    return low == "auto";
-}
-
 #if !defined(WARPGRID_NO_CUDA)
         ink::Tokenizer tok;
         tok.load(model_dir + "/tokenizer.json");

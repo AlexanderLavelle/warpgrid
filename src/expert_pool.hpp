@@ -1473,7 +1473,7 @@ public:
                     ? (p->gpu_mem_total_bytes - p->gpu_mem_used_bytes)
                     : 0ULL;
                 if (p->standby && standby_fixed_reserve_bytes > 0ULL) {
-                    uint64_t res = std::min(standby_fixed_reserve_bytes, raw_free / 2ULL);
+                    uint64_t res = std::min<uint64_t>(standby_fixed_reserve_bytes, raw_free / uint64_t{2});
                     raw_free = (raw_free > res) ? (raw_free - res) : 0ULL;
                 }
                 in.free_mem_bytes = raw_free;
