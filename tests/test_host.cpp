@@ -32780,6 +32780,40 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(tight.total_rows <= 24);
         EXPECT_TRUE(tight.any_speculating);
     });
+    run_test("elastic_decode_tap_ring_position_continuity_and_clean_reset", []() {
+        ink::MtpTapRingState ring;
+        ring.reset();
+        EXPECT_EQ(ring.expected_next_pos(), 0);
+        EXPECT_TRUE(ring.is_continuous_at(0));
+        EXPECT_TRUE(!ring.is_continuous_at(-1));
+
+        ring.last_committed_pos = 5;
+        EXPECT_EQ(ring.expected_next_pos(), 6);
+        EXPECT_TRUE(ring.is_continuous_at(6));
+        EXPECT_TRUE(!ring.is_continuous_at(5));
+        EXPECT_TRUE(!ring.is_continuous_at(7));
+
+        EXPECT_EQ(ring.push_slot(106, 6), 0);
+        EXPECT_EQ(ring.expected_next_pos(), 7);
+        EXPECT_TRUE(ring.is_continuous_at(7));
+        EXPECT_TRUE(!ring.is_continuous_at(8));
+
+        EXPECT_EQ(ring.push_slot(107, 7), 1);
+        EXPECT_EQ(ring.expected_next_pos(), 8);
+        EXPECT_TRUE(ring.is_continuous_at(8));
+
+        ring.mark_flushed();
+        EXPECT_TRUE(ring.empty());
+        EXPECT_EQ(ring.last_committed_pos, 7);
+        EXPECT_EQ(ring.expected_next_pos(), 8);
+        EXPECT_TRUE(ring.is_continuous_at(8));
+        EXPECT_TRUE(!ring.is_continuous_at(12));
+
+        ring.reset();
+        EXPECT_TRUE(ring.empty());
+        EXPECT_EQ(ring.last_committed_pos, -1);
+        EXPECT_EQ(ring.expected_next_pos(), 0);
+    });
     run_test("expert_pool_parse_layer_range_and_digest", []() {
         int s = -1, e = -1;
         EXPECT_TRUE(ink::parse_expert_pool_layer_range("0-15", s, e));
@@ -34498,7 +34532,7 @@ int main(int argc, char** argv) {
                 ink::PpMsgType mt{};
                 ink::PpActivationHeader ah{};
                 std::vector<uint16_t> act;
-                if (!tail.recv_next_upstream_message(mt, &ah, &act, nullptr, nullptr, nullptr, 2000)) break;
+                if (!tail.recv_next_upstream_message(mt, &ah, &act, nullptr, nullptr, nullptr, nullptr, 2000)) break;
                 if (mt != ink::PpMsgType::PP_MSG_ACTIVATIONS) break;
                 if (ah.flags & ink::kPpActFlagWantLogits) {
                     std::vector<float> logits(1024u, 0.25f);
@@ -34616,7 +34650,7 @@ int main(int argc, char** argv) {
             ink::PpMsgType mt{};
             ink::PpActivationHeader ah{};
             std::vector<uint16_t> act;
-            (void)worker.recv_next_upstream_message(mt, &ah, &act, nullptr, nullptr, nullptr, 2000);
+            (void)worker.recv_next_upstream_message(mt, &ah, &act, nullptr, nullptr, nullptr, nullptr, 2000);
             worker.close_all();
         });
 
@@ -34700,7 +34734,7 @@ int main(int argc, char** argv) {
             ink::PpMsgType mt{};
             ink::PpActivationHeader ah{};
             std::vector<uint16_t> act;
-            if (tail.recv_next_upstream_message(mt, &ah, &act, nullptr, nullptr, nullptr, 2000) &&
+            if (tail.recv_next_upstream_message(mt, &ah, &act, nullptr, nullptr, nullptr, nullptr, 2000) &&
                 mt == ink::PpMsgType::PP_MSG_ACTIVATIONS) {
                 (void)tail.send_token_return(ah.req_seq, ah.slot_id, 7, 1);
             }
