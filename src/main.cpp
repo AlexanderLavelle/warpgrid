@@ -1830,11 +1830,34 @@ int main(int argc, char** argv) {
             ++i;
         }
         else if (a == "--pp-next") {
-            if (i + 1 >= argc || !ink::parse_pp_host_port(argv[i + 1], pp_cfg.next_host, pp_cfg.next_port)) {
-                fprintf(stderr, "Error: --pp-next requires <host:port>\n");
+            if (i + 1 >= argc || !ink::parse_pp_next_with_hedges(argv[i + 1], pp_cfg.next_host, pp_cfg.next_port, pp_cfg.hedge_peers)) {
+                fprintf(stderr, "Error: --pp-next requires <host:port>[|backup:port,...]\n");
                 return 1;
             }
             ++i;
+        }
+        else if (a == "--pp-hedge-peers") {
+            std::vector<ink::PpEndpoint> extra;
+            if (i + 1 >= argc || !ink::parse_pp_hedge_peers(argv[i + 1], extra)) {
+                fprintf(stderr, "Error: --pp-hedge-peers requires <host:port,host:port,...>\n");
+                return 1;
+            }
+            ++i;
+            pp_cfg.hedge_peers.insert(pp_cfg.hedge_peers.end(), extra.begin(), extra.end());
+        }
+        else if (a == "--pp-udp-fec") {
+            pp_cfg.udp_fec_enabled = true;
+        }
+        else if (a == "--pp-udp-port-offset") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --pp-udp-port-offset requires an integer\n");
+                return 1;
+            }
+            try { pp_cfg.udp_port_offset = std::stoi(argv[++i]); } catch (...) { pp_cfg.udp_port_offset = -1; }
+            if (pp_cfg.udp_port_offset < 0 || pp_cfg.udp_port_offset > 65000) {
+                fprintf(stderr, "Error: --pp-udp-port-offset must be in 0..65000\n");
+                return 1;
+            }
         }
         else if (a == "--pp-listen") {
             std::string lh;
@@ -1883,6 +1906,13 @@ int main(int argc, char** argv) {
                 return 1;
             }
             pp_wan_cfg.microbatches_explicit = true;
+        }
+        else if (a == "--pp-wire-quant") {
+            if (i + 1 >= argc || !ink::parse_pp_wire_quant_mode(argv[i + 1], pp_cfg.wire_quant_mode)) {
+                fprintf(stderr, "Error: --pp-wire-quant requires one of: none | int8 | fp8\n");
+                return 1;
+            }
+            ++i;
         }
         else if (a == "--proxy") {
             proxy_mode = true;
@@ -2083,6 +2113,10 @@ int main(int argc, char** argv) {
                     "  --pp-spec-batch        Pack K+1 speculative draft tokens into 1 PP RTT (auto-enabled on PP head with drafter)\n"
                     "  --no-pp-spec-batch     Disable speculative batching across the PP cut\n"
                     "  --pp-microbatches <N>  PP microbatches at c > 1: 1 (default) or 2 (overlap Stage 0 with WAN RTT)\n"
+                    "  --pp-wire-quant <M>    PP activation wire quantization: none | int8 | fp8 (default: none)\n"
+                    "  --pp-hedge-peers <L>   Comma-separated backup PP endpoints for multi-path hedged sends\n"
+                    "  --pp-udp-fec           Enable UDP + 1 XOR FEC parity fast path for small PP activations\n"
+                    "  --pp-udp-port-offset N UDP port offset relative to TCP port for --pp-udp-fec (default: 100)\n"
                     "  --proxy                Run CPU-only stateless OpenAI-compatible HA failover & SSE stream-splicing proxy\n"
                     "  --proxy-backends <list> Comma-separated cluster Head candidates (<host:port,host:port,...>)\n"
                     "  --proxy-failover-timeout-ms <N> Max time to wait for backup Head mid-stream (default: 15000, 500..120000)\n"

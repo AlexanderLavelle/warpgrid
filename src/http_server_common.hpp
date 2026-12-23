@@ -1154,6 +1154,18 @@ inline std::function<bool(PipelineParallelStatusSnapshot&)> make_pipeline_parall
             out.pp_microbatch_steps = ws.pp_microbatch_steps;
             out.pp_microbatch_overlap_ms = ws.pp_microbatch_overlap_ms;
         }
+        out.wire_quant_mode = snap.totals.wire_quant_mode;
+        out.wire_bytes_raw = snap.totals.wire_bytes_raw;
+        out.wire_bytes_sent = snap.totals.wire_bytes_sent;
+        out.hedge_sends = snap.totals.hedge_sends;
+        out.hedge_wins = snap.totals.hedge_wins;
+        out.hedge_dedup_drops = snap.totals.hedge_dedup_drops;
+        out.primary_rtt_ema_ms = snap.totals.primary_rtt_ema_ms;
+        out.hedge_rtt_ema_ms = snap.totals.hedge_rtt_ema_ms;
+        out.udp_fec_frames_sent = snap.totals.udp_fec_frames_sent;
+        out.udp_fec_frames_recv = snap.totals.udp_fec_frames_recv;
+        out.udp_fec_recoveries = snap.totals.udp_fec_recoveries;
+        out.udp_fec_tcp_fallbacks = snap.totals.udp_fec_tcp_fallbacks;
         out.nodes.reserve(snap.nodes.size());
         for (const auto& s : snap.nodes) {
             PipelineParallelStatusNode n;

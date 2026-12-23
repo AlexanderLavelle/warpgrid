@@ -381,6 +381,18 @@ struct PipelineParallelStatusSnapshot {
     double pp_spec_rtt_amortization = 0.0;
     uint64_t pp_microbatch_steps = 0;
     double pp_microbatch_overlap_ms = 0.0;
+    std::string wire_quant_mode = "none";
+    uint64_t wire_bytes_raw = 0;
+    uint64_t wire_bytes_sent = 0;
+    uint64_t hedge_sends = 0;
+    uint64_t hedge_wins = 0;
+    uint64_t hedge_dedup_drops = 0;
+    double primary_rtt_ema_ms = 0.0;
+    double hedge_rtt_ema_ms = 0.0;
+    uint64_t udp_fec_frames_sent = 0;
+    uint64_t udp_fec_frames_recv = 0;
+    uint64_t udp_fec_recoveries = 0;
+    uint64_t udp_fec_tcp_fallbacks = 0;
     std::vector<PipelineParallelStatusNode> nodes;
 };
 
@@ -1355,6 +1367,21 @@ public:
             jt["pp_microbatch_steps"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.pp_microbatch_steps)};
             jt["pp_microbatch_overlap_ms"] = json::Value{json::Value::Number, false,
                 std::isfinite(pp_snap.pp_microbatch_overlap_ms) ? pp_snap.pp_microbatch_overlap_ms : 0.0};
+            jt["wire_quant_mode"] = json::Value{json::Value::String, false, 0,
+                pp_snap.wire_quant_mode.empty() ? std::string("none") : pp_snap.wire_quant_mode};
+            jt["wire_bytes_raw"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.wire_bytes_raw)};
+            jt["wire_bytes_sent"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.wire_bytes_sent)};
+            jt["hedge_sends"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.hedge_sends)};
+            jt["hedge_wins"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.hedge_wins)};
+            jt["hedge_dedup_drops"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.hedge_dedup_drops)};
+            jt["primary_rtt_ema_ms"] = json::Value{json::Value::Number, false,
+                std::isfinite(pp_snap.primary_rtt_ema_ms) ? pp_snap.primary_rtt_ema_ms : 0.0};
+            jt["hedge_rtt_ema_ms"] = json::Value{json::Value::Number, false,
+                std::isfinite(pp_snap.hedge_rtt_ema_ms) ? pp_snap.hedge_rtt_ema_ms : 0.0};
+            jt["udp_fec_frames_sent"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.udp_fec_frames_sent)};
+            jt["udp_fec_frames_recv"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.udp_fec_frames_recv)};
+            jt["udp_fec_recoveries"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.udp_fec_recoveries)};
+            jt["udp_fec_tcp_fallbacks"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.udp_fec_tcp_fallbacks)};
 
             uint64_t cluster_gpu_used = 0u;
             uint64_t cluster_gpu_total = 0u;

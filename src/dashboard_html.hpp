@@ -1263,12 +1263,17 @@ tbody tr:hover{background:#f8fbfa}
     const totalBytes = num(t.cluster_gpu_mem_total_bytes);
     const vramPct = totalBytes > 0 ? Math.min(100, 100 * usedBytes / totalBytes) : 0;
 
+    const wireMode = String(t.wire_quant_mode || "none");
+    const wireRaw = num(t.wire_bytes_raw);
+    const wireSent = num(t.wire_bytes_sent);
+    const wireRatio = (wireSent > 0 && wireRaw > 0) ? (wireRaw / wireSent) : 1;
     renderStatList("pipeline-parallel-totals-stats", [
       ["Stages Ready", fmtNum(ready, 0) + " / " + fmtNum(total, 0) + (fbStages > 0 ? (" · " + fmtNum(fbStages, 0) + " failover") : ""), true],
       ["Total Layers", fmtNum(t.total_layers, 0)],
       ["Cluster GPU Memory", totalBytes > 0 ? (fmtBytes(usedBytes) + " / " + fmtBytes(totalBytes) + " (" + fmtNum(vramPct, 0) + "%)") : "—", true],
       ["Activation Handoffs", fmtNum(t.total_handoffs, 0)],
       ["Traffic (TX / RX)", fmtBytes(t.total_bytes_tx) + " / " + fmtBytes(t.total_bytes_rx), true],
+      ["Wire Quant", wireMode + (wireMode !== "none" && wireSent > 0 ? (" (" + fmtNum(wireRatio, 2) + "x)") : "")],
       ["Stage RTT EMA", fmtNum(t.stage_rtt_ema_ms, 2) + " ms"],
       ["Failovers", fmtNum(t.total_fallbacks, 0)]
     ]);

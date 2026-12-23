@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 #ifndef _WIN32
 #include <arpa/inet.h>
@@ -36,6 +37,579 @@ constexpr uint32_t kPpActFlagWantLogits = 1u << 0;
 constexpr uint32_t kPpActFlagAllLogits = 1u << 1;
 constexpr uint32_t kPpActFlagFp16 = 1u << 2;
 constexpr uint32_t kPpActFlagTailSample = 1u << 3;
+constexpr uint32_t kPpActFlagWireQuantInt8 = 1u << 4;
+constexpr uint32_t kPpActFlagWireQuantFp8 = 1u << 5;
+
+constexpr uint32_t kPpFrameCapWireQuantMask = 0x3u;
+constexpr uint32_t kPpFrameCapUdpFec = 1u << 2;
+constexpr uint32_t kPpFrameCapHedgePath = 1u << 3;
+constexpr uint32_t kPpFrameCapUdpPortShift = 16u;
+constexpr uint32_t kPpFrameCapUdpPortMask = 0xFFFFu;
+
+constexpr uint32_t kPpUdpFecMagic = 0x57474643u;
+constexpr uint16_t kPpUdpFecShardBytes = 1200u;
+constexpr uint16_t kPpUdpFecMaxDataShards = 32u;
+constexpr uint32_t kPpUdpFecDefaultMaxPayloadBytes = 32768u;
+
+struct PpEndpoint {
+    std::string host;
+    int port = 0;
+};
+
+struct PpUdpFecShardHeader {
+    uint32_t magic = kPpUdpFecMagic;
+    uint64_t frame_seq = 0;
+    uint32_t total_payload_bytes = 0;
+    uint16_t msg_type = 0;
+    uint16_t shard_index = 0;
+    uint16_t num_data_shards = 0;
+    uint16_t shard_payload_bytes = 0;
+    uint32_t payload_crc32 = 0;
+};
+static_assert(sizeof(PpUdpFecShardHeader) == 32, "PpUdpFecShardHeader must be 32 bytes");
+
+inline uint32_t pp_crc32(const uint8_t* data, size_t len) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= static_cast<uint32_t>(data[i]);
+        for (int b = 0; b < 8; ++b) {
+            const uint32_t mask = static_cast<uint32_t>(-static_cast<int32_t>(crc & 1u));
+            crc = (crc >> 1) ^ (0xEDB88320u & mask);
+        }
+    }
+    return ~crc;
+}
+
+inline bool pp_udp_fec_encode(
+    uint64_t frame_seq, uint16_t msg_type, const void* payload, size_t payload_bytes,
+    std::vector<std::vector<uint8_t>>& out_packets) {
+    out_packets.clear();
+    if (!payload || payload_bytes == 0u ||
+        payload_bytes > static_cast<size_t>(kPpUdpFecMaxDataShards) * static_cast<size_t>(kPpUdpFecShardBytes)) {
+        return false;
+    }
+    const auto* src = static_cast<const uint8_t*>(payload);
+    const uint16_t k = static_cast<uint16_t>((payload_bytes + kPpUdpFecShardBytes - 1u) / kPpUdpFecShardBytes);
+    const uint16_t shard_len = static_cast<uint16_t>((payload_bytes + k - 1u) / k);
+    const uint32_t crc = pp_crc32(src, payload_bytes);
+
+    out_packets.resize(static_cast<size_t>(k) + 1u);
+    std::vector<uint8_t> parity(shard_len, 0u);
+    for (uint16_t s = 0; s < k; ++s) {
+        auto& pkt = out_packets[s];
+        pkt.assign(sizeof(PpUdpFecShardHeader) + shard_len, 0u);
+        PpUdpFecShardHeader hdr{};
+        hdr.magic = kPpUdpFecMagic;
+        hdr.frame_seq = frame_seq;
+        hdr.total_payload_bytes = static_cast<uint32_t>(payload_bytes);
+        hdr.msg_type = msg_type;
+        hdr.shard_index = s;
+        hdr.num_data_shards = k;
+        hdr.shard_payload_bytes = shard_len;
+        hdr.payload_crc32 = crc;
+        std::memcpy(pkt.data(), &hdr, sizeof(hdr));
+        const size_t offset = static_cast<size_t>(s) * static_cast<size_t>(shard_len);
+        const size_t avail = (offset < payload_bytes) ? std::min<size_t>(shard_len, payload_bytes - offset) : 0u;
+        uint8_t* dst = pkt.data() + sizeof(hdr);
+        if (avail > 0u) {
+            std::memcpy(dst, src + offset, avail);
+        }
+        for (uint16_t j = 0; j < shard_len; ++j) {
+            parity[j] ^= dst[j];
+        }
+    }
+    auto& ppkt = out_packets[k];
+    ppkt.resize(sizeof(PpUdpFecShardHeader) + shard_len);
+    PpUdpFecShardHeader phdr{};
+    phdr.magic = kPpUdpFecMagic;
+    phdr.frame_seq = frame_seq;
+    phdr.total_payload_bytes = static_cast<uint32_t>(payload_bytes);
+    phdr.msg_type = msg_type;
+    phdr.shard_index = k;
+    phdr.num_data_shards = k;
+    phdr.shard_payload_bytes = shard_len;
+    phdr.payload_crc32 = crc;
+    std::memcpy(ppkt.data(), &phdr, sizeof(phdr));
+    std::memcpy(ppkt.data() + sizeof(phdr), parity.data(), shard_len);
+    return true;
+}
+
+struct PpUdpFecFrame {
+    uint64_t frame_seq = 0;
+    uint16_t msg_type = 0;
+    std::vector<uint8_t> payload;
+};
+
+class PpUdpFecReassembler {
+public:
+    explicit PpUdpFecReassembler(size_t max_inflight = 16u)
+        : slots_(std::max<size_t>(1u, max_inflight)) {}
+
+    bool ingest_packet(const uint8_t* pkt, size_t pkt_len, PpUdpFecFrame& out_frame, bool& out_recovered_via_parity) {
+        out_recovered_via_parity = false;
+        if (!pkt || pkt_len < sizeof(PpUdpFecShardHeader)) return false;
+        PpUdpFecShardHeader hdr{};
+        std::memcpy(&hdr, pkt, sizeof(hdr));
+        if (hdr.magic != kPpUdpFecMagic || hdr.num_data_shards == 0u ||
+            hdr.num_data_shards > kPpUdpFecMaxDataShards ||
+            hdr.shard_index > hdr.num_data_shards ||
+            hdr.shard_payload_bytes == 0u ||
+            hdr.shard_payload_bytes > kPpUdpFecShardBytes ||
+            pkt_len != sizeof(PpUdpFecShardHeader) + hdr.shard_payload_bytes ||
+            hdr.total_payload_bytes == 0u ||
+            hdr.total_payload_bytes > static_cast<uint32_t>(hdr.num_data_shards) * static_cast<uint32_t>(hdr.shard_payload_bytes)) {
+            return false;
+        }
+
+        Slot* slot = find_or_alloc_slot(hdr);
+        if (!slot) return false;
+        if (slot->num_data_shards != hdr.num_data_shards ||
+            slot->shard_payload_bytes != hdr.shard_payload_bytes ||
+            slot->total_payload_bytes != hdr.total_payload_bytes ||
+            slot->payload_crc32 != hdr.payload_crc32 ||
+            slot->msg_type != hdr.msg_type) {
+            return false;
+        }
+        if (slot->present[hdr.shard_index]) return false;
+
+        slot->present[hdr.shard_index] = 1u;
+        std::memcpy(slot->shards[hdr.shard_index].data(), pkt + sizeof(hdr), hdr.shard_payload_bytes);
+        ++slot->received_count;
+        if (slot->received_count < slot->num_data_shards) {
+            return false;
+        }
+
+        uint16_t missing_data = slot->num_data_shards;
+        uint16_t missing_count = 0u;
+        for (uint16_t i = 0; i < slot->num_data_shards; ++i) {
+            if (!slot->present[i]) {
+                missing_data = i;
+                ++missing_count;
+            }
+        }
+        if (missing_count > 1u) return false;
+        if (missing_count == 1u) {
+            if (!slot->present[slot->num_data_shards]) return false;
+            auto& dst = slot->shards[missing_data];
+            const auto& parity = slot->shards[slot->num_data_shards];
+            std::memcpy(dst.data(), parity.data(), slot->shard_payload_bytes);
+            for (uint16_t i = 0; i < slot->num_data_shards; ++i) {
+                if (i == missing_data) continue;
+                const auto& sh = slot->shards[i];
+                for (uint16_t j = 0; j < slot->shard_payload_bytes; ++j) {
+                    dst[j] ^= sh[j];
+                }
+            }
+            out_recovered_via_parity = true;
+        }
+
+        std::vector<uint8_t> assembled;
+        assembled.reserve(static_cast<size_t>(slot->num_data_shards) * static_cast<size_t>(slot->shard_payload_bytes));
+        for (uint16_t i = 0; i < slot->num_data_shards; ++i) {
+            assembled.insert(assembled.end(), slot->shards[i].begin(), slot->shards[i].end());
+        }
+        assembled.resize(slot->total_payload_bytes);
+        if (pp_crc32(assembled.data(), assembled.size()) != slot->payload_crc32) {
+            slot->active = false;
+            out_recovered_via_parity = false;
+            return false;
+        }
+
+        out_frame.frame_seq = slot->frame_seq;
+        out_frame.msg_type = slot->msg_type;
+        out_frame.payload = std::move(assembled);
+        slot->active = false;
+        return true;
+    }
+
+    void clear() {
+        for (auto& s : slots_) s.active = false;
+    }
+
+private:
+    struct Slot {
+        bool active = false;
+        uint64_t age = 0;
+        uint64_t frame_seq = 0;
+        uint32_t total_payload_bytes = 0;
+        uint32_t payload_crc32 = 0;
+        uint16_t msg_type = 0;
+        uint16_t num_data_shards = 0;
+        uint16_t shard_payload_bytes = 0;
+        uint16_t received_count = 0;
+        std::vector<uint8_t> present;
+        std::vector<std::vector<uint8_t>> shards;
+    };
+
+    Slot* find_or_alloc_slot(const PpUdpFecShardHeader& hdr) {
+        Slot* victim = nullptr;
+        for (auto& s : slots_) {
+            if (s.active && s.frame_seq == hdr.frame_seq) {
+                s.age = ++clock_;
+                return &s;
+            }
+            if (!s.active) {
+                victim = &s;
+            } else if (!victim || (victim->active && s.age < victim->age)) {
+                victim = &s;
+            }
+        }
+        if (!victim) return nullptr;
+        victim->active = true;
+        victim->age = ++clock_;
+        victim->frame_seq = hdr.frame_seq;
+        victim->total_payload_bytes = hdr.total_payload_bytes;
+        victim->payload_crc32 = hdr.payload_crc32;
+        victim->msg_type = hdr.msg_type;
+        victim->num_data_shards = hdr.num_data_shards;
+        victim->shard_payload_bytes = hdr.shard_payload_bytes;
+        victim->received_count = 0u;
+        const size_t total_shards = static_cast<size_t>(hdr.num_data_shards) + 1u;
+        victim->present.assign(total_shards, 0u);
+        victim->shards.assign(total_shards, std::vector<uint8_t>(hdr.shard_payload_bytes, 0u));
+        return victim;
+    }
+
+    std::vector<Slot> slots_;
+    uint64_t clock_ = 0;
+};
+
+class PpSeqDedupRing {
+public:
+    explicit PpSeqDedupRing(size_t capacity = 1024u)
+        : cap_(std::max<size_t>(1u, capacity)), ring_(cap_, 0u) {}
+
+    bool try_accept(uint64_t seq_id) {
+        if (set_.find(seq_id) != set_.end()) return false;
+        if (count_ == cap_) {
+            set_.erase(ring_[head_]);
+        } else {
+            ++count_;
+        }
+        ring_[head_] = seq_id;
+        head_ = (head_ + 1u) % cap_;
+        set_.insert(seq_id);
+        return true;
+    }
+
+    bool contains(uint64_t seq_id) const {
+        return set_.find(seq_id) != set_.end();
+    }
+
+    void clear() {
+        set_.clear();
+        head_ = 0u;
+        count_ = 0u;
+    }
+
+private:
+    size_t cap_;
+    std::vector<uint64_t> ring_;
+    size_t head_ = 0u;
+    size_t count_ = 0u;
+    std::unordered_set<uint64_t> set_;
+};
+
+enum class PpWireQuantMode : uint8_t {
+    None = 0,
+    Int8 = 1,
+    Fp8E4M3 = 2,
+};
+
+inline bool parse_pp_wire_quant_mode(const std::string& s, PpWireQuantMode& out) {
+    if (s == "none") {
+        out = PpWireQuantMode::None;
+        return true;
+    }
+    if (s == "int8") {
+        out = PpWireQuantMode::Int8;
+        return true;
+    }
+    if (s == "fp8" || s == "fp8_e4m3") {
+        out = PpWireQuantMode::Fp8E4M3;
+        return true;
+    }
+    return false;
+}
+
+inline const char* pp_wire_quant_mode_name(PpWireQuantMode m) {
+    switch (m) {
+        case PpWireQuantMode::Int8: return "int8";
+        case PpWireQuantMode::Fp8E4M3: return "fp8";
+        default: return "none";
+    }
+}
+
+inline PpWireQuantMode pp_wire_quant_from_u32(uint32_t v) {
+    switch (v & kPpFrameCapWireQuantMask) {
+        case 1u: return PpWireQuantMode::Int8;
+        case 2u: return PpWireQuantMode::Fp8E4M3;
+        default: return PpWireQuantMode::None;
+    }
+}
+
+inline PpWireQuantMode pp_wire_quant_from_act_flags(uint32_t flags) {
+    if ((flags & kPpActFlagWireQuantFp8) != 0u) return PpWireQuantMode::Fp8E4M3;
+    if ((flags & kPpActFlagWireQuantInt8) != 0u) return PpWireQuantMode::Int8;
+    return PpWireQuantMode::None;
+}
+
+inline uint32_t pp_act_flags_for_wire_quant(PpWireQuantMode m) {
+    switch (m) {
+        case PpWireQuantMode::Int8: return kPpActFlagWireQuantInt8;
+        case PpWireQuantMode::Fp8E4M3: return kPpActFlagWireQuantFp8;
+        default: return 0u;
+    }
+}
+
+inline PpWireQuantMode pp_negotiate_wire_quant(PpWireQuantMode local, PpWireQuantMode peer) {
+    if (local == PpWireQuantMode::None || peer == PpWireQuantMode::None) {
+        return PpWireQuantMode::None;
+    }
+    if (local == peer) return local;
+    return PpWireQuantMode::Int8;
+}
+
+inline float pp_bf16_to_f32(uint16_t b) {
+    const uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(float));
+    return f;
+}
+
+inline uint16_t pp_f32_to_bf16(float f) {
+    uint32_t u = 0u;
+    std::memcpy(&u, &f, sizeof(float));
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+        return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    }
+    const uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    return static_cast<uint16_t>(u >> 16);
+}
+
+inline float pp_fp16_to_f32(uint16_t h) {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    const uint32_t exp = (h >> 10) & 0x1Fu;
+    const uint32_t mant = h & 0x03FFu;
+    uint32_t u = 0u;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            u = sign;
+        } else {
+            uint32_t m = mant;
+            int32_t e = -14;
+            while ((m & 0x0400u) == 0u) {
+                m <<= 1;
+                --e;
+            }
+            m &= 0x03FFu;
+            u = sign | (static_cast<uint32_t>(e + 127) << 23) | (m << 13);
+        }
+    } else if (exp == 31u) {
+        u = sign | 0x7F800000u | (mant << 13);
+    } else {
+        u = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(float));
+    return f;
+}
+
+inline uint16_t pp_f32_to_fp16(float f) {
+    uint32_t u = 0u;
+    std::memcpy(&u, &f, sizeof(float));
+    const uint16_t sign = static_cast<uint16_t>((u >> 16) & 0x8000u);
+    const int32_t exp = static_cast<int32_t>((u >> 23) & 0xFFu) - 127;
+    const uint32_t mant = u & 0x007FFFFFu;
+    if (exp == 128) {
+        return static_cast<uint16_t>(sign | 0x7C00u | (mant ? 0x0200u : 0u));
+    }
+    if (exp > 15) {
+        return static_cast<uint16_t>(sign | 0x7BFFu);
+    }
+    if (exp < -24) {
+        return sign;
+    }
+    if (exp < -14) {
+        const uint32_t m = (mant | 0x00800000u) >> static_cast<uint32_t>(-14 - exp + 13);
+        return static_cast<uint16_t>(sign | m);
+    }
+    uint32_t half_exp = static_cast<uint32_t>(exp + 15);
+    uint32_t half_mant = (mant + 0x00001000u) >> 13;
+    if (half_mant >= 0x0400u) {
+        half_mant = 0u;
+        ++half_exp;
+        if (half_exp >= 31u) {
+            return static_cast<uint16_t>(sign | 0x7BFFu);
+        }
+    }
+    return static_cast<uint16_t>(sign | (half_exp << 10) | half_mant);
+}
+
+inline float pp_fp8_e4m3_to_f32(uint8_t b) {
+    const uint8_t sign = (b >> 7) & 1u;
+    const uint8_t exp = (b >> 3) & 0xFu;
+    const uint8_t mant = b & 0x7u;
+    if (exp == 0xFu && mant == 0x7u) return 0.0f;
+    float val = 0.0f;
+    if (exp == 0u) {
+        val = std::ldexp(static_cast<float>(mant), -9);
+    } else {
+        val = std::ldexp(1.0f + static_cast<float>(mant) * 0.125f, static_cast<int>(exp) - 7);
+    }
+    return sign ? -val : val;
+}
+
+inline uint8_t pp_f32_to_fp8_e4m3(float x) {
+    if (!std::isfinite(x) || x == 0.0f) return 0u;
+    const uint8_t sign = (x < 0.0f) ? 0x80u : 0x00u;
+    float ax = std::fabs(x);
+    if (ax >= 448.0f) return static_cast<uint8_t>(sign | 0x7Eu);
+    if (ax < 0.015625f) {
+        int q = static_cast<int>(std::lrintf(ax * 512.0f));
+        if (q <= 0) return 0u;
+        if (q >= 8) return static_cast<uint8_t>(sign | 0x08u);
+        return static_cast<uint8_t>(sign | static_cast<uint8_t>(q));
+    }
+    int exp = 0;
+    float frac = std::frexp(ax, &exp);
+    int biased_exp = exp - 1 + 7;
+    float scaled_mant = (frac * 2.0f - 1.0f) * 8.0f;
+    int m = static_cast<int>(std::lrintf(scaled_mant));
+    if (m >= 8) {
+        m = 0;
+        ++biased_exp;
+    }
+    if (biased_exp > 15 || (biased_exp == 15 && m >= 7)) {
+        return static_cast<uint8_t>(sign | 0x7Eu);
+    }
+    if (biased_exp <= 0) {
+        return static_cast<uint8_t>(sign | 0x08u);
+    }
+    return static_cast<uint8_t>(sign | (static_cast<uint8_t>(biased_exp) << 3) | static_cast<uint8_t>(m & 0x7));
+}
+
+inline size_t pp_wire_quant_row_bytes(uint32_t hidden_dim, PpWireQuantMode mode) {
+    if (mode == PpWireQuantMode::None) {
+        return static_cast<size_t>(hidden_dim) * sizeof(uint16_t);
+    }
+    return sizeof(float) + static_cast<size_t>(hidden_dim);
+}
+
+inline void pp_quantize_rows_f32(
+    const float* src, size_t num_rows, uint32_t hidden_dim, PpWireQuantMode mode, std::vector<uint8_t>& out) {
+    if (mode == PpWireQuantMode::None) {
+        const size_t total = num_rows * static_cast<size_t>(hidden_dim) * sizeof(float);
+        out.resize(total);
+        if (total > 0u) std::memcpy(out.data(), src, total);
+        return;
+    }
+    const size_t row_bytes = sizeof(float) + static_cast<size_t>(hidden_dim);
+    out.resize(num_rows * row_bytes);
+    const float max_q = (mode == PpWireQuantMode::Int8) ? 127.0f : 448.0f;
+    for (size_t r = 0; r < num_rows; ++r) {
+        const float* row = src + r * static_cast<size_t>(hidden_dim);
+        uint8_t* dst = out.data() + r * row_bytes;
+        float max_abs = 0.0f;
+        for (uint32_t j = 0; j < hidden_dim; ++j) {
+            const float v = row[j];
+            if (std::isfinite(v)) {
+                const float av = std::fabs(v);
+                if (av > max_abs) max_abs = av;
+            }
+        }
+        const float scale = (max_abs > 0.0f) ? (max_abs / max_q) : 0.0f;
+        const float inv_scale = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+        std::memcpy(dst, &scale, sizeof(float));
+        uint8_t* qdst = dst + sizeof(float);
+        if (mode == PpWireQuantMode::Int8) {
+            for (uint32_t j = 0; j < hidden_dim; ++j) {
+                const float v = std::isfinite(row[j]) ? (row[j] * inv_scale) : 0.0f;
+                const int qi = std::clamp(static_cast<int>(std::lrintf(v)), -127, 127);
+                qdst[j] = static_cast<uint8_t>(static_cast<int8_t>(qi));
+            }
+        } else {
+            for (uint32_t j = 0; j < hidden_dim; ++j) {
+                const float v = std::isfinite(row[j]) ? (row[j] * inv_scale) : 0.0f;
+                qdst[j] = pp_f32_to_fp8_e4m3(v);
+            }
+        }
+    }
+}
+
+inline bool pp_dequantize_rows_f32(
+    const uint8_t* src, size_t src_bytes, size_t num_rows, uint32_t hidden_dim, PpWireQuantMode mode, float* dst) {
+    if (!src || !dst) return false;
+    if (mode == PpWireQuantMode::None) {
+        const size_t need = num_rows * static_cast<size_t>(hidden_dim) * sizeof(float);
+        if (src_bytes != need) return false;
+        if (need > 0u) std::memcpy(dst, src, need);
+        return true;
+    }
+    const size_t row_bytes = sizeof(float) + static_cast<size_t>(hidden_dim);
+    if (src_bytes != num_rows * row_bytes) return false;
+    for (size_t r = 0; r < num_rows; ++r) {
+        const uint8_t* rsrc = src + r * row_bytes;
+        float* rdst = dst + r * static_cast<size_t>(hidden_dim);
+        float scale = 0.0f;
+        std::memcpy(&scale, rsrc, sizeof(float));
+        if (!std::isfinite(scale) || scale < 0.0f) scale = 0.0f;
+        const uint8_t* qsrc = rsrc + sizeof(float);
+        if (mode == PpWireQuantMode::Int8) {
+            for (uint32_t j = 0; j < hidden_dim; ++j) {
+                rdst[j] = static_cast<float>(static_cast<int8_t>(qsrc[j])) * scale;
+            }
+        } else {
+            for (uint32_t j = 0; j < hidden_dim; ++j) {
+                rdst[j] = pp_fp8_e4m3_to_f32(qsrc[j]) * scale;
+            }
+        }
+    }
+    return true;
+}
+
+inline void pp_quantize_rows_u16(
+    const uint16_t* src, size_t num_rows, uint32_t hidden_dim, bool is_fp16,
+    PpWireQuantMode mode, std::vector<uint8_t>& out) {
+    if (mode == PpWireQuantMode::None) {
+        const size_t total = num_rows * static_cast<size_t>(hidden_dim) * sizeof(uint16_t);
+        out.resize(total);
+        if (total > 0u) std::memcpy(out.data(), src, total);
+        return;
+    }
+    std::vector<float> tmp(num_rows * static_cast<size_t>(hidden_dim));
+    const size_t n = tmp.size();
+    if (is_fp16) {
+        for (size_t i = 0; i < n; ++i) tmp[i] = pp_fp16_to_f32(src[i]);
+    } else {
+        for (size_t i = 0; i < n; ++i) tmp[i] = pp_bf16_to_f32(src[i]);
+    }
+    pp_quantize_rows_f32(tmp.data(), num_rows, hidden_dim, mode, out);
+}
+
+inline bool pp_dequantize_rows_u16(
+    const uint8_t* src, size_t src_bytes, size_t num_rows, uint32_t hidden_dim, bool is_fp16,
+    PpWireQuantMode mode, uint16_t* dst) {
+    if (!src || !dst) return false;
+    if (mode == PpWireQuantMode::None) {
+        const size_t need = num_rows * static_cast<size_t>(hidden_dim) * sizeof(uint16_t);
+        if (src_bytes != need) return false;
+        if (need > 0u) std::memcpy(dst, src, need);
+        return true;
+    }
+    std::vector<float> tmp(num_rows * static_cast<size_t>(hidden_dim));
+    if (!pp_dequantize_rows_f32(src, src_bytes, num_rows, hidden_dim, mode, tmp.data())) {
+        return false;
+    }
+    const size_t n = tmp.size();
+    if (is_fp16) {
+        for (size_t i = 0; i < n; ++i) dst[i] = pp_f32_to_fp16(tmp[i]);
+    } else {
+        for (size_t i = 0; i < n; ++i) dst[i] = pp_f32_to_bf16(tmp[i]);
+    }
+    return true;
+}
 
 constexpr uint32_t kPpAssignFlagRebalance = 1u << 0;
 constexpr uint32_t kPpAssignFlagPromoteToTail = 1u << 1;
@@ -326,6 +900,12 @@ struct PpConfig {
     uint64_t total_mem_bytes = 0;
     float bw_gbps = 0.0f;
     uint32_t tp_size = 1u;
+    PpWireQuantMode wire_quant_mode = PpWireQuantMode::None;
+    std::vector<PpEndpoint> hedge_peers;
+    int hedge_delay_ms = 0;
+    bool udp_fec_enabled = false;
+    int udp_port_offset = 100;
+    uint32_t udp_fec_max_payload_bytes = kPpUdpFecDefaultMaxPayloadBytes;
 
     bool enabled() const { return role != PpRole::Disabled; }
 };
@@ -341,6 +921,19 @@ struct PpTelemetry {
     std::atomic<uint64_t> handoff_ms_ema_bits{0};
     std::atomic<uint64_t> rtt_samples{0};
     std::atomic<uint64_t> rtt_ms_ema_bits{0};
+    std::atomic<uint64_t> wire_bytes_raw{0};
+    std::atomic<uint64_t> wire_bytes_sent{0};
+    std::atomic<uint64_t> hedge_sends{0};
+    std::atomic<uint64_t> hedge_wins{0};
+    std::atomic<uint64_t> hedge_dedup_drops{0};
+    std::atomic<uint64_t> primary_rtt_samples{0};
+    std::atomic<uint64_t> primary_rtt_ms_ema_bits{0};
+    std::atomic<uint64_t> hedge_rtt_samples{0};
+    std::atomic<uint64_t> hedge_rtt_ms_ema_bits{0};
+    std::atomic<uint64_t> udp_fec_frames_sent{0};
+    std::atomic<uint64_t> udp_fec_frames_recv{0};
+    std::atomic<uint64_t> udp_fec_recoveries{0};
+    std::atomic<uint64_t> udp_fec_tcp_fallbacks{0};
 
     double handoff_ms_ema() const {
         uint64_t bits = handoff_ms_ema_bits.load(std::memory_order_relaxed);
@@ -354,6 +947,40 @@ struct PpTelemetry {
         double v = 0.0;
         std::memcpy(&v, &bits, sizeof(double));
         return v;
+    }
+
+    double primary_rtt_ms_ema() const {
+        uint64_t bits = primary_rtt_ms_ema_bits.load(std::memory_order_relaxed);
+        double v = 0.0;
+        std::memcpy(&v, &bits, sizeof(double));
+        return v;
+    }
+
+    double hedge_rtt_ms_ema() const {
+        uint64_t bits = hedge_rtt_ms_ema_bits.load(std::memory_order_relaxed);
+        double v = 0.0;
+        std::memcpy(&v, &bits, sizeof(double));
+        return v;
+    }
+
+    void record_primary_rtt_ms(double ms) {
+        if (ms < 0.0) ms = 0.0;
+        uint64_t count = primary_rtt_samples.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        double cur = primary_rtt_ms_ema();
+        double next = (count == 1u) ? ms : (0.8 * cur + 0.2 * ms);
+        uint64_t bits = 0;
+        std::memcpy(&bits, &next, sizeof(double));
+        primary_rtt_ms_ema_bits.store(bits, std::memory_order_relaxed);
+    }
+
+    void record_hedge_rtt_ms(double ms) {
+        if (ms < 0.0) ms = 0.0;
+        uint64_t count = hedge_rtt_samples.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        double cur = hedge_rtt_ms_ema();
+        double next = (count == 1u) ? ms : (0.8 * cur + 0.2 * ms);
+        uint64_t bits = 0;
+        std::memcpy(&bits, &next, sizeof(double));
+        hedge_rtt_ms_ema_bits.store(bits, std::memory_order_relaxed);
     }
 
     void record_handoff_ms(double ms) {
@@ -476,6 +1103,18 @@ struct PpTelemetryTotals {
     uint64_t total_bytes_rx = 0;
     uint64_t total_fallbacks = 0;
     double stage_rtt_ema_ms = 0.0;
+    std::string wire_quant_mode = "none";
+    uint64_t wire_bytes_raw = 0;
+    uint64_t wire_bytes_sent = 0;
+    uint64_t hedge_sends = 0;
+    uint64_t hedge_wins = 0;
+    uint64_t hedge_dedup_drops = 0;
+    double primary_rtt_ema_ms = 0.0;
+    double hedge_rtt_ema_ms = 0.0;
+    uint64_t udp_fec_frames_sent = 0;
+    uint64_t udp_fec_frames_recv = 0;
+    uint64_t udp_fec_recoveries = 0;
+    uint64_t udp_fec_tcp_fallbacks = 0;
 };
 
 struct PpTelemetrySnapshot {
@@ -563,6 +1202,46 @@ inline bool parse_pp_host_port(const std::string& s, std::string& host_out, int&
     } catch (...) {
         return false;
     }
+}
+
+inline bool parse_pp_hedge_peers(const std::string& spec, std::vector<PpEndpoint>& out) {
+    out.clear();
+    if (spec.empty()) return false;
+    size_t pos = 0;
+    while (pos <= spec.size()) {
+        size_t comma = spec.find(',', pos);
+        std::string item = (comma == std::string::npos) ? spec.substr(pos) : spec.substr(pos, comma - pos);
+        PpEndpoint ep{};
+        if (!parse_pp_host_port(item, ep.host, ep.port)) {
+            out.clear();
+            return false;
+        }
+        out.push_back(std::move(ep));
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    return !out.empty();
+}
+
+inline bool parse_pp_next_with_hedges(
+    const std::string& spec, std::string& primary_host, int& primary_port, std::vector<PpEndpoint>& hedges) {
+    if (spec.empty()) return false;
+    const size_t pipe = spec.find('|');
+    if (pipe == std::string::npos) {
+        return parse_pp_host_port(spec, primary_host, primary_port);
+    }
+    if (!parse_pp_host_port(spec.substr(0, pipe), primary_host, primary_port)) return false;
+    size_t pos = pipe + 1;
+    while (pos <= spec.size()) {
+        size_t next_pipe = spec.find('|', pos);
+        std::string item = (next_pipe == std::string::npos) ? spec.substr(pos) : spec.substr(pos, next_pipe - pos);
+        PpEndpoint ep{};
+        if (!parse_pp_host_port(item, ep.host, ep.port)) return false;
+        hedges.push_back(std::move(ep));
+        if (next_pipe == std::string::npos) break;
+        pos = next_pipe + 1;
+    }
+    return true;
 }
 
 inline bool parse_pp_listen_spec(const std::string& s, std::string& host_out, int& port_out) {
@@ -902,6 +1581,12 @@ public:
     const PpConfig& config() const { return cfg_; }
     const PpTelemetry& telemetry() const { return telemetry_; }
     bool is_failed_over() const { return failed_over_.load(std::memory_order_acquire); }
+    PpWireQuantMode negotiated_wire_quant_mode() const {
+        if (cfg_.role == PpRole::Tail) {
+            return upstream_wire_quant_.load(std::memory_order_acquire);
+        }
+        return downstream_wire_quant_.load(std::memory_order_acquire);
+    }
     uint64_t peer_downstream_free_mem_bytes() const { return peer_downstream_free_mem_; }
     float peer_downstream_bw_gbps() const { return peer_downstream_bw_gbps_; }
     uint64_t peer_upstream_free_mem_bytes() const { return peer_upstream_free_mem_; }
@@ -1669,6 +2354,18 @@ public:
         snap.totals.total_bytes_rx = bytes_rx;
         snap.totals.total_fallbacks = fallbacks;
         snap.totals.stage_rtt_ema_ms = rtt_ema;
+        snap.totals.wire_quant_mode = pp_wire_quant_mode_name(negotiated_wire_quant_mode());
+        snap.totals.wire_bytes_raw = telemetry_.wire_bytes_raw.load(std::memory_order_relaxed);
+        snap.totals.wire_bytes_sent = telemetry_.wire_bytes_sent.load(std::memory_order_relaxed);
+        snap.totals.hedge_sends = telemetry_.hedge_sends.load(std::memory_order_relaxed);
+        snap.totals.hedge_wins = telemetry_.hedge_wins.load(std::memory_order_relaxed);
+        snap.totals.hedge_dedup_drops = telemetry_.hedge_dedup_drops.load(std::memory_order_relaxed);
+        snap.totals.primary_rtt_ema_ms = telemetry_.primary_rtt_ms_ema();
+        snap.totals.hedge_rtt_ema_ms = telemetry_.hedge_rtt_ms_ema();
+        snap.totals.udp_fec_frames_sent = telemetry_.udp_fec_frames_sent.load(std::memory_order_relaxed);
+        snap.totals.udp_fec_frames_recv = telemetry_.udp_fec_frames_recv.load(std::memory_order_relaxed);
+        snap.totals.udp_fec_recoveries = telemetry_.udp_fec_recoveries.load(std::memory_order_relaxed);
+        snap.totals.udp_fec_tcp_fallbacks = telemetry_.udp_fec_tcp_fallbacks.load(std::memory_order_relaxed);
         return snap;
     }
 
@@ -1688,6 +2385,20 @@ public:
         shutdown_and_close(downstream_fd_);
         shutdown_and_close(upstream_fd_);
         shutdown_and_close(listen_fd_);
+        for (auto& hfd : hedge_downstream_fds_) shutdown_and_close(hfd);
+        hedge_downstream_fds_.clear();
+        for (auto& hfd : hedge_upstream_fds_) shutdown_and_close(hfd);
+        hedge_upstream_fds_.clear();
+        if (udp_rx_fd_ != kInvalidSocket) {
+            ink::win32::close_socket(udp_rx_fd_);
+            udp_rx_fd_ = kInvalidSocket;
+        }
+        if (udp_tx_fd_ != kInvalidSocket) {
+            ink::win32::close_socket(udp_tx_fd_);
+            udp_tx_fd_ = kInvalidSocket;
+        }
+        udp_rx_port_ = 0;
+        udp_fec_peer_ready_ = false;
     }
 
     int bind_listener() {
@@ -1722,7 +2433,14 @@ public:
         if (::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
             throw std::runtime_error("PpComm: getsockname() failed");
         }
-        return (int)ntohs(addr.sin_port);
+        const int bound_tcp_port = (int)ntohs(addr.sin_port);
+        if (cfg_.udp_fec_enabled) {
+            const int desired_udp_port = (cfg_.listen_port > 0 && cfg_.udp_port_offset != 0)
+                ? (bound_tcp_port + cfg_.udp_port_offset)
+                : 0;
+            (void)bind_udp_receiver(desired_udp_port);
+        }
+        return bound_tcp_port;
     }
 
     void accept_upstream(const PpHandshakeInfo& local_hs) {
@@ -1790,7 +2508,9 @@ public:
         downstream_fd_ = fd;
         shutdown_sent_ = false;
 
-        if (!send_frame(downstream_fd_, PpMsgType::PP_MSG_HANDSHAKE, &local_info_, sizeof(local_info_), cfg_.timeout_ms)) {
+        uint32_t local_cap = static_cast<uint32_t>(cfg_.wire_quant_mode) & kPpFrameCapWireQuantMask;
+        if (cfg_.udp_fec_enabled) local_cap |= kPpFrameCapUdpFec;
+        if (!send_frame_with_reserved(downstream_fd_, PpMsgType::PP_MSG_HANDSHAKE, &local_info_, sizeof(local_info_), cfg_.timeout_ms, local_cap)) {
             telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
             close_downstream();
             throw std::runtime_error("PpComm: failed sending downstream handshake");
@@ -1836,6 +2556,17 @@ public:
         }
         peer_downstream_free_mem_ = ack.peer_free_mem_bytes;
         peer_downstream_bw_gbps_ = ack.peer_bw_gbps;
+        downstream_wire_quant_.store(
+            pp_negotiate_wire_quant(cfg_.wire_quant_mode, pp_wire_quant_from_u32(fh.reserved)),
+            std::memory_order_release);
+        if (cfg_.udp_fec_enabled && (fh.reserved & kPpFrameCapUdpFec) != 0u) {
+            const int peer_udp_port = static_cast<int>((fh.reserved >> kPpFrameCapUdpPortShift) & kPpFrameCapUdpPortMask);
+            if (peer_udp_port > 0) {
+                (void)init_udp_sender(cfg_.next_host, peer_udp_port);
+            }
+        }
+        last_downstream_cap_ = local_cap;
+        connect_hedge_peers_best_effort(local_cap, std::min(cfg_.timeout_ms, 250));
         {
             std::lock_guard<std::mutex> lk(peer_mu_);
             downstream_peer_.known = true;
@@ -2202,17 +2933,36 @@ public:
             if (!send_heartbeat_and_wait(0u, tmo)) return false;
         }
         if (cfg_.role == PpRole::Worker || cfg_.role == PpRole::Tail) {
-            PpFrameHeader fh{};
-            PpHeartbeatMsg hb{};
-            if (!recv_exact_timeout(upstream_fd_, &fh, sizeof(fh), tmo) ||
-                fh.magic != kPpMagic || fh.version != kPpProtocolVersion ||
-                fh.msg_type != (uint16_t)PpMsgType::PP_MSG_HEARTBEAT ||
-                fh.payload_bytes != sizeof(hb) ||
-                !recv_exact_timeout(upstream_fd_, &hb, sizeof(hb), tmo)) {
-                telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
-                return false;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(tmo);
+            while (true) {
+                const int rem = remaining_ms(deadline);
+                if (rem <= 0) {
+                    telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+                    return false;
+                }
+                socket_t ready_fd = kInvalidSocket;
+                bool from_hedge = false, from_udp = false, from_listen = false;
+                if (!poll_upstream_sources(rem, ready_fd, from_hedge, from_udp, from_listen)) {
+                    telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+                    return false;
+                }
+                if (from_listen) {
+                    accept_hedge_upstream_once();
+                    continue;
+                }
+                if (ready_fd != upstream_fd_) continue;
+                PpFrameHeader fh{};
+                PpHeartbeatMsg hb{};
+                if (!recv_exact_timeout(upstream_fd_, &fh, sizeof(fh), tmo) ||
+                    fh.magic != kPpMagic || fh.version != kPpProtocolVersion ||
+                    fh.msg_type != (uint16_t)PpMsgType::PP_MSG_HEARTBEAT ||
+                    fh.payload_bytes != sizeof(hb) ||
+                    !recv_exact_timeout(upstream_fd_, &hb, sizeof(hb), tmo)) {
+                    telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+                    return false;
+                }
+                return send_heartbeat_ack(hb.seq);
             }
-            return send_heartbeat_ack(hb.seq);
         }
         return true;
     }
@@ -2230,8 +2980,21 @@ public:
             return false;
         }
         const uint64_t sample_bytes = tail_sample ? sizeof(PpSamplingParams) : 0ull;
-        const uint64_t elems = (uint64_t)T * (uint64_t)local_info_.num_streams * (uint64_t)local_info_.hidden_dim;
-        const uint64_t data_bytes = elems * sizeof(uint16_t);
+        const uint64_t num_rows = (uint64_t)T * (uint64_t)local_info_.num_streams;
+        const uint64_t elems = num_rows * (uint64_t)local_info_.hidden_dim;
+        const uint64_t raw_data_bytes = elems * sizeof(uint16_t);
+        const PpWireQuantMode qmode = downstream_wire_quant_.load(std::memory_order_acquire);
+        std::vector<uint8_t> quant_buf;
+        const void* wire_ptr = data;
+        uint64_t data_bytes = raw_data_bytes;
+        uint32_t wire_flags = flags & ~(kPpActFlagWireQuantInt8 | kPpActFlagWireQuantFp8);
+        if (qmode != PpWireQuantMode::None) {
+            const bool is_fp16 = (flags & kPpActFlagFp16) != 0u;
+            pp_quantize_rows_u16(data, static_cast<size_t>(num_rows), local_info_.hidden_dim, is_fp16, qmode, quant_buf);
+            wire_ptr = quant_buf.data();
+            data_bytes = static_cast<uint64_t>(quant_buf.size());
+            wire_flags |= pp_act_flags_for_wire_quant(qmode);
+        }
         if (data_bytes > 0x7FFFFFFFull - sizeof(PpActivationHeader) - sample_bytes) {
             telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
             return false;
@@ -2241,7 +3004,7 @@ public:
         ah.slot_id = slot_id;
         ah.pos = pos;
         ah.T = T;
-        ah.flags = flags;
+        ah.flags = wire_flags;
         ah.num_streams = local_info_.num_streams;
         ah.hidden_dim = local_info_.hidden_dim;
 
@@ -2252,19 +3015,77 @@ public:
         fh.payload_bytes = (uint32_t)(sizeof(PpActivationHeader) + sample_bytes + data_bytes);
 
         auto t0 = std::chrono::steady_clock::now();
-        last_act_send_ns_.store(
-            static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t0.time_since_epoch()).count()),
-            std::memory_order_relaxed);
-        bool ok = send_exact_timeout(downstream_fd_, &fh, sizeof(fh), cfg_.timeout_ms) &&
-                  send_exact_timeout(downstream_fd_, &ah, sizeof(ah), cfg_.timeout_ms) &&
-                  (!tail_sample || send_exact_timeout(downstream_fd_, sample_params, sizeof(PpSamplingParams), cfg_.timeout_ms)) &&
-                  send_exact_timeout(downstream_fd_, data, (size_t)data_bytes, cfg_.timeout_ms);
-        if (!ok) {
+        const uint64_t t0_ns = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(t0.time_since_epoch()).count());
+        last_act_send_ns_.store(t0_ns, std::memory_order_relaxed);
+
+        const bool use_fast_paths = !pending_control_barrier_.exchange(false, std::memory_order_acq_rel);
+        if (use_fast_paths && !cfg_.hedge_peers.empty() && hedge_downstream_fds_.empty()) {
+            connect_hedge_peers_best_effort(last_downstream_cap_, std::min(cfg_.timeout_ms, 200));
+        }
+
+        if (use_fast_paths && cfg_.udp_fec_enabled && udp_fec_peer_ready_) {
+            if (fh.payload_bytes <= cfg_.udp_fec_max_payload_bytes) {
+                std::vector<uint8_t> udp_payload(fh.payload_bytes);
+                size_t off = 0u;
+                std::memcpy(udp_payload.data() + off, &ah, sizeof(ah));
+                off += sizeof(ah);
+                if (tail_sample) {
+                    std::memcpy(udp_payload.data() + off, sample_params, sizeof(PpSamplingParams));
+                    off += sizeof(PpSamplingParams);
+                }
+                if (data_bytes > 0u) {
+                    std::memcpy(udp_payload.data() + off, wire_ptr, static_cast<size_t>(data_bytes));
+                }
+                if (send_udp_fec_frame(req_seq, static_cast<uint16_t>(PpMsgType::PP_MSG_ACTIVATIONS),
+                                       udp_payload.data(), udp_payload.size())) {
+                    telemetry_.udp_fec_frames_sent.fetch_add(1u, std::memory_order_relaxed);
+                }
+            } else {
+                telemetry_.udp_fec_tcp_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+            }
+        }
+
+        bool primary_ok = send_exact_timeout(downstream_fd_, &fh, sizeof(fh), cfg_.timeout_ms) &&
+                          send_exact_timeout(downstream_fd_, &ah, sizeof(ah), cfg_.timeout_ms) &&
+                          (!tail_sample || send_exact_timeout(downstream_fd_, sample_params, sizeof(PpSamplingParams), cfg_.timeout_ms)) &&
+                          send_exact_timeout(downstream_fd_, wire_ptr, (size_t)data_bytes, cfg_.timeout_ms);
+        if (primary_ok) {
+            last_primary_send_ns_.store(t0_ns, std::memory_order_relaxed);
+        }
+
+        bool any_hedge_ok = false;
+        socket_t surviving_hedge = kInvalidSocket;
+        if (use_fast_paths && !hedge_downstream_fds_.empty()) {
+            if (cfg_.hedge_delay_ms > 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(cfg_.hedge_delay_ms));
+            }
+            const int hedge_tmo = primary_ok ? std::min(cfg_.timeout_ms, 200) : cfg_.timeout_ms;
+            for (socket_t hfd : hedge_downstream_fds_) {
+                if (hfd == kInvalidSocket) continue;
+                bool hok = send_exact_timeout(hfd, &fh, sizeof(fh), hedge_tmo) &&
+                           send_exact_timeout(hfd, &ah, sizeof(ah), hedge_tmo) &&
+                           (!tail_sample || send_exact_timeout(hfd, sample_params, sizeof(PpSamplingParams), hedge_tmo)) &&
+                           send_exact_timeout(hfd, wire_ptr, (size_t)data_bytes, hedge_tmo);
+                if (hok) {
+                    any_hedge_ok = true;
+                    if (surviving_hedge == kInvalidSocket) surviving_hedge = hfd;
+                    telemetry_.hedge_sends.fetch_add(1u, std::memory_order_relaxed);
+                    last_hedge_send_ns_.store(t0_ns, std::memory_order_relaxed);
+                }
+            }
+        }
+        if (!primary_ok && any_hedge_ok && surviving_hedge != kInvalidSocket) {
+            promote_hedge_downstream(surviving_hedge);
+        }
+        if (!primary_ok && !any_hedge_ok) {
             telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
             return false;
         }
         double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         telemetry_.activations_sent.fetch_add(1u, std::memory_order_relaxed);
+        telemetry_.wire_bytes_raw.fetch_add(raw_data_bytes, std::memory_order_relaxed);
+        telemetry_.wire_bytes_sent.fetch_add(data_bytes, std::memory_order_relaxed);
         telemetry_.record_handoff_ms(ms);
         return true;
     }
@@ -2426,12 +3247,28 @@ public:
             telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
             return false;
         }
-        const uint64_t data_bytes = b_streams * (uint64_t)local_info_.hidden_dim * sizeof(uint16_t);
+        const uint64_t raw_data_bytes = b_streams * (uint64_t)local_info_.hidden_dim * sizeof(uint16_t);
+        const PpWireQuantMode qmode = downstream_wire_quant_.load(std::memory_order_acquire);
+        std::vector<uint8_t> quant_buf;
+        const void* wire_ptr = data;
+        uint64_t data_bytes = raw_data_bytes;
+        uint32_t wire_flags = flags & ~(kPpActFlagWireQuantInt8 | kPpActFlagWireQuantFp8);
+        if (qmode != PpWireQuantMode::None) {
+            const bool is_fp16 = (flags & kPpActFlagFp16) != 0u;
+            pp_quantize_rows_u16(data, static_cast<size_t>(b_streams), local_info_.hidden_dim, is_fp16, qmode, quant_buf);
+            wire_ptr = quant_buf.data();
+            data_bytes = static_cast<uint64_t>(quant_buf.size());
+            wire_flags |= pp_act_flags_for_wire_quant(qmode);
+        }
+        if (data_bytes > max_act_bytes) {
+            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
 
         PpBatchActivationHeader bh{};
         bh.req_seq = req_seq;
         bh.batch_size = batch_size;
-        bh.flags = flags;
+        bh.flags = wire_flags;
         bh.num_streams = local_info_.num_streams;
         bh.hidden_dim = local_info_.hidden_dim;
 
@@ -2442,18 +3279,84 @@ public:
         fh.payload_bytes = (uint32_t)(sizeof(PpBatchActivationHeader) + meta_bytes + sample_bytes + data_bytes);
 
         auto t0 = std::chrono::steady_clock::now();
+        const uint64_t t0_ns = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(t0.time_since_epoch()).count());
         const size_t idx_bytes = (size_t)batch_size * sizeof(int32_t);
-        bool ok = send_exact_timeout(downstream_fd_, &fh, sizeof(fh), cfg_.timeout_ms) &&
-                  send_exact_timeout(downstream_fd_, &bh, sizeof(bh), cfg_.timeout_ms) &&
-                  send_exact_timeout(downstream_fd_, slot_ids, idx_bytes, cfg_.timeout_ms) &&
-                  send_exact_timeout(downstream_fd_, positions, idx_bytes, cfg_.timeout_ms) &&
-                  (!tail_sample || send_exact_timeout(downstream_fd_, sample_params, (size_t)sample_bytes, cfg_.timeout_ms)) &&
-                  send_exact_timeout(downstream_fd_, data, (size_t)data_bytes, cfg_.timeout_ms);
-        if (!ok) {
+
+        const bool use_fast_paths = !pending_control_barrier_.exchange(false, std::memory_order_acq_rel);
+        if (use_fast_paths && !cfg_.hedge_peers.empty() && hedge_downstream_fds_.empty()) {
+            connect_hedge_peers_best_effort(last_downstream_cap_, std::min(cfg_.timeout_ms, 200));
+        }
+
+        if (use_fast_paths && cfg_.udp_fec_enabled && udp_fec_peer_ready_) {
+            if (fh.payload_bytes <= cfg_.udp_fec_max_payload_bytes) {
+                std::vector<uint8_t> udp_payload(fh.payload_bytes);
+                size_t off = 0u;
+                std::memcpy(udp_payload.data() + off, &bh, sizeof(bh));
+                off += sizeof(bh);
+                std::memcpy(udp_payload.data() + off, slot_ids, idx_bytes);
+                off += idx_bytes;
+                std::memcpy(udp_payload.data() + off, positions, idx_bytes);
+                off += idx_bytes;
+                if (tail_sample) {
+                    std::memcpy(udp_payload.data() + off, sample_params, static_cast<size_t>(sample_bytes));
+                    off += static_cast<size_t>(sample_bytes);
+                }
+                if (data_bytes > 0u) {
+                    std::memcpy(udp_payload.data() + off, wire_ptr, static_cast<size_t>(data_bytes));
+                }
+                if (send_udp_fec_frame(req_seq, static_cast<uint16_t>(PpMsgType::PP_MSG_BATCH_ACTIVATIONS),
+                                       udp_payload.data(), udp_payload.size())) {
+                    telemetry_.udp_fec_frames_sent.fetch_add(1u, std::memory_order_relaxed);
+                }
+            } else {
+                telemetry_.udp_fec_tcp_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+            }
+        }
+
+        bool primary_ok = send_exact_timeout(downstream_fd_, &fh, sizeof(fh), cfg_.timeout_ms) &&
+                          send_exact_timeout(downstream_fd_, &bh, sizeof(bh), cfg_.timeout_ms) &&
+                          send_exact_timeout(downstream_fd_, slot_ids, idx_bytes, cfg_.timeout_ms) &&
+                          send_exact_timeout(downstream_fd_, positions, idx_bytes, cfg_.timeout_ms) &&
+                          (!tail_sample || send_exact_timeout(downstream_fd_, sample_params, (size_t)sample_bytes, cfg_.timeout_ms)) &&
+                          send_exact_timeout(downstream_fd_, wire_ptr, (size_t)data_bytes, cfg_.timeout_ms);
+        if (primary_ok) {
+            last_primary_send_ns_.store(t0_ns, std::memory_order_relaxed);
+        }
+
+        bool any_hedge_ok = false;
+        socket_t surviving_hedge = kInvalidSocket;
+        if (use_fast_paths && !hedge_downstream_fds_.empty()) {
+            if (cfg_.hedge_delay_ms > 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(cfg_.hedge_delay_ms));
+            }
+            const int hedge_tmo = primary_ok ? std::min(cfg_.timeout_ms, 200) : cfg_.timeout_ms;
+            for (socket_t hfd : hedge_downstream_fds_) {
+                if (hfd == kInvalidSocket) continue;
+                bool hok = send_exact_timeout(hfd, &fh, sizeof(fh), hedge_tmo) &&
+                           send_exact_timeout(hfd, &bh, sizeof(bh), hedge_tmo) &&
+                           send_exact_timeout(hfd, slot_ids, idx_bytes, hedge_tmo) &&
+                           send_exact_timeout(hfd, positions, idx_bytes, hedge_tmo) &&
+                           (!tail_sample || send_exact_timeout(hfd, sample_params, (size_t)sample_bytes, hedge_tmo)) &&
+                           send_exact_timeout(hfd, wire_ptr, (size_t)data_bytes, hedge_tmo);
+                if (hok) {
+                    any_hedge_ok = true;
+                    if (surviving_hedge == kInvalidSocket) surviving_hedge = hfd;
+                    telemetry_.hedge_sends.fetch_add(1u, std::memory_order_relaxed);
+                    last_hedge_send_ns_.store(t0_ns, std::memory_order_relaxed);
+                }
+            }
+        }
+        if (!primary_ok && any_hedge_ok && surviving_hedge != kInvalidSocket) {
+            promote_hedge_downstream(surviving_hedge);
+        }
+        if (!primary_ok && !any_hedge_ok) {
             telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
             return false;
         }
         double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        telemetry_.wire_bytes_raw.fetch_add(raw_data_bytes, std::memory_order_relaxed);
+        telemetry_.wire_bytes_sent.fetch_add(data_bytes, std::memory_order_relaxed);
         telemetry_.record_handoff_ms(ms);
         return true;
     }
@@ -2599,6 +3502,7 @@ public:
         m.req_seq = req_seq;
         m.slot_id = slot_id;
         bool ok = send_frame(downstream_fd_, PpMsgType::PP_MSG_RESET_SLOT, &m, sizeof(m), cfg_.timeout_ms);
+        if (ok) pending_control_barrier_.store(true, std::memory_order_release);
         if (!ok) telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
         return ok;
     }
@@ -2610,6 +3514,7 @@ public:
         m.slot_id = slot_id;
         m.new_pos = new_pos;
         bool ok = send_frame(downstream_fd_, PpMsgType::PP_MSG_ROLLBACK_SLOT, &m, sizeof(m), cfg_.timeout_ms);
+        if (ok) pending_control_barrier_.store(true, std::memory_order_release);
         if (!ok) telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
         return ok;
     }
@@ -2724,57 +3629,125 @@ public:
         PpSamplingParams* out_sample_params = nullptr,
         std::vector<PpAssignLayersHeader>* out_assign_chain = nullptr) {
         if (upstream_fd_ == kInvalidSocket) return false;
-        PpFrameHeader fh{};
-        const int first_tmo = (wait_timeout_ms > 0) ? wait_timeout_ms : 0;
-        if (first_tmo > 0 && !wait_fd(upstream_fd_, false, first_tmo)) {
-            return false;
-        }
-        if (!recv_exact_timeout(upstream_fd_, &fh, sizeof(fh), first_tmo)) {
-            std::lock_guard<std::mutex> lk(peer_mu_);
-            upstream_peer_.connected = false;
-            return false;
-        }
-        if (fh.magic != kPpMagic || fh.version != kPpProtocolVersion) {
-            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
-            return false;
-        }
-        out_type = static_cast<PpMsgType>(fh.msg_type);
-        switch (out_type) {
-            case PpMsgType::PP_MSG_ACTIVATIONS: {
-                if (fh.payload_bytes < sizeof(PpActivationHeader)) {
+        const bool has_deadline = (wait_timeout_ms > 0);
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(std::max(1, wait_timeout_ms));
+
+        while (true) {
+            const int poll_ms = has_deadline ? remaining_ms(deadline) : -1;
+            if (has_deadline && poll_ms <= 0) return false;
+
+            socket_t ready_fd = kInvalidSocket;
+            bool from_hedge = false;
+            bool from_udp = false;
+            bool from_listen = false;
+            if (!poll_upstream_sources(poll_ms, ready_fd, from_hedge, from_udp, from_listen)) {
+                if (has_deadline) return false;
+                std::lock_guard<std::mutex> lk(peer_mu_);
+                upstream_peer_.connected = false;
+                return false;
+            }
+
+            if (from_listen) {
+                accept_hedge_upstream_once();
+                continue;
+            }
+
+            if (from_udp) {
+                PpUdpFecFrame uframe{};
+                bool recovered = false;
+                if (!drain_udp_fec_once(uframe, recovered)) {
+                    continue;
+                }
+                telemetry_.udp_fec_frames_recv.fetch_add(1u, std::memory_order_relaxed);
+                if (recovered) {
+                    telemetry_.udp_fec_recoveries.fetch_add(1u, std::memory_order_relaxed);
+                }
+                if (uframe.msg_type == static_cast<uint16_t>(PpMsgType::PP_MSG_ACTIVATIONS)) {
+                    PpActivationHeader ah{};
+                    PpSamplingParams sp{};
+                    std::vector<uint16_t> buf;
+                    if (!decode_activation_payload(uframe.payload.data(), uframe.payload.size(), ah, sp, buf)) {
+                        telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+                        continue;
+                    }
+                    if (!act_dedup_.try_accept(ah.req_seq)) {
+                        telemetry_.hedge_dedup_drops.fetch_add(1u, std::memory_order_relaxed);
+                        continue;
+                    }
+                    out_type = PpMsgType::PP_MSG_ACTIVATIONS;
+                    if (out_act_hdr) *out_act_hdr = ah;
+                    if (out_act_data) *out_act_data = std::move(buf);
+                    if (out_sample_params) *out_sample_params = sp;
+                    telemetry_.activations_recv.fetch_add(1u, std::memory_order_relaxed);
+                    return true;
+                }
+                if (uframe.msg_type == static_cast<uint16_t>(PpMsgType::PP_MSG_BATCH_ACTIVATIONS)) {
+                    PpBatchActivationMsg bm{};
+                    if (!decode_batch_activation_payload(uframe.payload.data(), uframe.payload.size(), bm)) {
+                        telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+                        continue;
+                    }
+                    if (!act_dedup_.try_accept(bm.hdr.req_seq)) {
+                        telemetry_.hedge_dedup_drops.fetch_add(1u, std::memory_order_relaxed);
+                        continue;
+                    }
+                    out_type = PpMsgType::PP_MSG_BATCH_ACTIVATIONS;
+                    if (out_batch_act) *out_batch_act = std::move(bm);
+                    return true;
+                }
+                continue;
+            }
+
+            PpFrameHeader fh{};
+            if (!recv_exact_timeout(ready_fd, &fh, sizeof(fh), cfg_.timeout_ms)) {
+                if (from_hedge) {
+                    remove_hedge_upstream_fd(ready_fd);
+                    continue;
+                }
+                if (promote_hedge_upstream_on_primary_eof()) {
+                    continue;
+                }
+                std::lock_guard<std::mutex> lk(peer_mu_);
+                upstream_peer_.connected = false;
+                return false;
+            }
+            if (fh.magic != kPpMagic || fh.version != kPpProtocolVersion) {
+                telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+                if (from_hedge) {
+                    remove_hedge_upstream_fd(ready_fd);
+                    continue;
+                }
+                return false;
+            }
+            out_type = static_cast<PpMsgType>(fh.msg_type);
+            if (out_type == PpMsgType::PP_MSG_ACTIVATIONS) {
+                if (fh.payload_bytes > kPpMaxPayloadBytes) {
                     telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+                    return false;
+                }
+                std::vector<uint8_t> raw(fh.payload_bytes);
+                if (fh.payload_bytes > 0u && !recv_exact_timeout(ready_fd, raw.data(), fh.payload_bytes, cfg_.timeout_ms)) {
+                    telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+                    if (from_hedge) {
+                        remove_hedge_upstream_fd(ready_fd);
+                        continue;
+                    }
                     return false;
                 }
                 PpActivationHeader ah{};
-                if (!recv_exact_timeout(upstream_fd_, &ah, sizeof(ah), cfg_.timeout_ms)) {
-                    telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
-                    return false;
-                }
-                const bool tail_sample = (ah.flags & kPpActFlagTailSample) != 0u;
-                if (tail_sample && (ah.flags & kPpActFlagWantLogits) != 0u) {
-                    telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
-                    return false;
-                }
-                const uint64_t sample_bytes = tail_sample ? sizeof(PpSamplingParams) : 0ull;
-                if (fh.payload_bytes < sizeof(PpActivationHeader) + sample_bytes) {
-                    telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
-                    return false;
-                }
                 PpSamplingParams sp{};
-                if (tail_sample && !recv_exact_timeout(upstream_fd_, &sp, sizeof(sp), cfg_.timeout_ms)) {
+                std::vector<uint16_t> buf;
+                if (!decode_activation_payload(raw.data(), raw.size(), ah, sp, buf)) {
                     telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
                     return false;
                 }
-                const uint64_t expected = (uint64_t)std::max(0, ah.T) * (uint64_t)ah.num_streams *
-                                          (uint64_t)ah.hidden_dim * sizeof(uint16_t);
-                if (fh.payload_bytes - sizeof(PpActivationHeader) - sample_bytes != expected) {
-                    telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
-                    return false;
+                if (dedup_active() && !act_dedup_.try_accept(ah.req_seq)) {
+                    telemetry_.hedge_dedup_drops.fetch_add(1u, std::memory_order_relaxed);
+                    continue;
                 }
-                std::vector<uint16_t> buf((size_t)(expected / sizeof(uint16_t)));
-                if (expected > 0 && !recv_exact_timeout(upstream_fd_, buf.data(), (size_t)expected, cfg_.timeout_ms)) {
-                    telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
-                    return false;
+                if (from_hedge) {
+                    telemetry_.hedge_wins.fetch_add(1u, std::memory_order_relaxed);
                 }
                 if (out_act_hdr) *out_act_hdr = ah;
                 if (out_act_data) *out_act_data = std::move(buf);
@@ -2782,66 +3755,36 @@ public:
                 telemetry_.activations_recv.fetch_add(1u, std::memory_order_relaxed);
                 return true;
             }
-            case PpMsgType::PP_MSG_BATCH_ACTIVATIONS: {
-                if (fh.payload_bytes < sizeof(PpBatchActivationHeader)) {
+            if (out_type == PpMsgType::PP_MSG_BATCH_ACTIVATIONS) {
+                if (fh.payload_bytes > kPpMaxPayloadBytes) {
                     telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
                     return false;
                 }
-                PpBatchActivationHeader bh{};
-                if (!recv_exact_timeout(upstream_fd_, &bh, sizeof(bh), cfg_.timeout_ms)) {
+                std::vector<uint8_t> raw(fh.payload_bytes);
+                if (fh.payload_bytes > 0u && !recv_exact_timeout(ready_fd, raw.data(), fh.payload_bytes, cfg_.timeout_ms)) {
+                    telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+                    if (from_hedge) {
+                        remove_hedge_upstream_fd(ready_fd);
+                        continue;
+                    }
+                    return false;
+                }
+                PpBatchActivationMsg bm{};
+                if (!decode_batch_activation_payload(raw.data(), raw.size(), bm)) {
                     telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
                     return false;
                 }
-                if (bh.batch_size < 1 || bh.batch_size > kPpMaxBatchSize ||
-                    bh.num_streams == 0u || bh.hidden_dim == 0u) {
-                    telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
-                    return false;
+                if (dedup_active() && !act_dedup_.try_accept(bm.hdr.req_seq)) {
+                    telemetry_.hedge_dedup_drops.fetch_add(1u, std::memory_order_relaxed);
+                    continue;
                 }
-                const bool tail_sample = (bh.flags & kPpActFlagTailSample) != 0u;
-                if (tail_sample && (bh.flags & kPpActFlagWantLogits) != 0u) {
-                    telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
-                    return false;
+                if (from_hedge) {
+                    telemetry_.hedge_wins.fetch_add(1u, std::memory_order_relaxed);
                 }
-                const uint64_t meta_bytes = (uint64_t)bh.batch_size * 2ull * sizeof(int32_t);
-                const uint64_t sample_bytes = tail_sample ? ((uint64_t)bh.batch_size * sizeof(PpSamplingParams)) : 0ull;
-                if (fh.payload_bytes - sizeof(PpBatchActivationHeader) < meta_bytes + sample_bytes) {
-                    telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
-                    return false;
-                }
-                const uint64_t max_act_bytes = kPpMaxPayloadBytes - sizeof(PpBatchActivationHeader) - meta_bytes - sample_bytes;
-                const uint64_t max_act_elems = max_act_bytes / sizeof(uint16_t);
-                const uint64_t b_streams = (uint64_t)bh.batch_size * (uint64_t)bh.num_streams;
-                if ((uint64_t)bh.hidden_dim > max_act_elems / b_streams) {
-                    telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
-                    return false;
-                }
-                const uint64_t act_elems = b_streams * (uint64_t)bh.hidden_dim;
-                const uint64_t act_bytes = act_elems * sizeof(uint16_t);
-                if (fh.payload_bytes - sizeof(PpBatchActivationHeader) != meta_bytes + sample_bytes + act_bytes) {
-                    telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
-                    return false;
-                }
-                std::vector<int32_t> slot_ids((size_t)bh.batch_size);
-                std::vector<int32_t> positions((size_t)bh.batch_size);
-                std::vector<PpSamplingParams> sample_params(tail_sample ? (size_t)bh.batch_size : 0u);
-                std::vector<uint16_t> buf((size_t)act_elems);
-                const size_t idx_bytes = (size_t)bh.batch_size * sizeof(int32_t);
-                if (!recv_exact_timeout(upstream_fd_, slot_ids.data(), idx_bytes, cfg_.timeout_ms) ||
-                    !recv_exact_timeout(upstream_fd_, positions.data(), idx_bytes, cfg_.timeout_ms) ||
-                    (tail_sample && !recv_exact_timeout(upstream_fd_, sample_params.data(), (size_t)sample_bytes, cfg_.timeout_ms)) ||
-                    !recv_exact_timeout(upstream_fd_, buf.data(), (size_t)act_bytes, cfg_.timeout_ms)) {
-                    telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
-                    return false;
-                }
-                if (out_batch_act) {
-                    out_batch_act->hdr = bh;
-                    out_batch_act->slot_ids = std::move(slot_ids);
-                    out_batch_act->positions = std::move(positions);
-                    out_batch_act->sample_params = std::move(sample_params);
-                    out_batch_act->data = std::move(buf);
-                }
+                if (out_batch_act) *out_batch_act = std::move(bm);
                 return true;
             }
+            switch (out_type) {
             case PpMsgType::PP_MSG_RESET_SLOT: {
                 PpResetSlotMsg m{};
                 if (fh.payload_bytes != sizeof(m) ||
@@ -2937,6 +3880,7 @@ public:
                 telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
                 return false;
             }
+        }
         }
     }
 
@@ -3064,15 +4008,21 @@ private:
                 relay_caps.push_back(ci);
             }
         }
+        const PpWireQuantMode neg_q = pp_negotiate_wire_quant(cfg_.wire_quant_mode, pp_wire_quant_from_u32(fh.reserved));
+        uint32_t ack_cap = static_cast<uint32_t>(neg_q) & kPpFrameCapWireQuantMask;
+        if (cfg_.udp_fec_enabled && (fh.reserved & kPpFrameCapUdpFec) != 0u && udp_rx_port_ > 0) {
+            ack_cap |= kPpFrameCapUdpFec;
+            ack_cap |= (static_cast<uint32_t>(udp_rx_port_) & kPpFrameCapUdpPortMask) << kPpFrameCapUdpPortShift;
+        }
         if (relay_caps.empty()) {
-            (void)send_frame(upstream_fd_, PpMsgType::PP_MSG_HANDSHAKE_ACK, &ack, sizeof(ack), cfg_.timeout_ms);
+            (void)send_frame_with_reserved(upstream_fd_, PpMsgType::PP_MSG_HANDSHAKE_ACK, &ack, sizeof(ack), cfg_.timeout_ms, ack_cap);
         } else {
             const size_t extra_bytes = relay_caps.size() * sizeof(PpStageCapacityInfo);
             std::vector<uint8_t> pkt(sizeof(ack) + extra_bytes);
             std::memcpy(pkt.data(), &ack, sizeof(ack));
             std::memcpy(pkt.data() + sizeof(ack), relay_caps.data(), extra_bytes);
-            (void)send_frame(upstream_fd_, PpMsgType::PP_MSG_HANDSHAKE_ACK, pkt.data(),
-                             static_cast<uint32_t>(pkt.size()), cfg_.timeout_ms);
+            (void)send_frame_with_reserved(upstream_fd_, PpMsgType::PP_MSG_HANDSHAKE_ACK, pkt.data(),
+                             static_cast<uint32_t>(pkt.size()), cfg_.timeout_ms, ack_cap);
         }
 
         if (st != PpHandshakeStatus::Ok) {
@@ -3080,6 +4030,21 @@ private:
             close_upstream();
             err_out = std::string("PpComm: upstream handshake rejected: ") + pp_handshake_status_str(st);
             return false;
+        }
+        upstream_wire_quant_.store(neg_q, std::memory_order_release);
+        act_dedup_.clear();
+        udp_reassembler_.clear();
+        for (auto& hfd : hedge_upstream_fds_) {
+            if (hfd != kInvalidSocket) ink::win32::close_socket(hfd);
+        }
+        hedge_upstream_fds_.clear();
+        upstream_peer_ip_ = 0u;
+        {
+            sockaddr_in paddr{};
+            socklen_t plen = sizeof(paddr);
+            if (::getpeername(upstream_fd_, reinterpret_cast<sockaddr*>(&paddr), &plen) == 0) {
+                upstream_peer_ip_ = paddr.sin_addr.s_addr;
+            }
         }
         peer_upstream_free_mem_ = up_hs.free_mem_bytes;
         peer_upstream_bw_gbps_ = up_hs.bw_gbps;
@@ -3138,7 +4103,9 @@ private:
         downstream_fd_ = fd;
         shutdown_sent_ = false;
 
-        if (!send_frame(downstream_fd_, PpMsgType::PP_MSG_HANDSHAKE, &hs, sizeof(hs), cfg_.timeout_ms)) {
+        uint32_t bypass_cap = static_cast<uint32_t>(cfg_.wire_quant_mode) & kPpFrameCapWireQuantMask;
+        if (cfg_.udp_fec_enabled) bypass_cap |= kPpFrameCapUdpFec;
+        if (!send_frame_with_reserved(downstream_fd_, PpMsgType::PP_MSG_HANDSHAKE, &hs, sizeof(hs), cfg_.timeout_ms, bypass_cap)) {
             telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
             close_downstream();
             return false;
@@ -3176,6 +4143,19 @@ private:
         }
         peer_downstream_free_mem_ = ack.peer_free_mem_bytes;
         peer_downstream_bw_gbps_ = ack.peer_bw_gbps;
+        downstream_wire_quant_.store(
+            pp_negotiate_wire_quant(cfg_.wire_quant_mode, pp_wire_quant_from_u32(fh.reserved)),
+            std::memory_order_release);
+        if (cfg_.udp_fec_enabled && (fh.reserved & kPpFrameCapUdpFec) != 0u) {
+            const int peer_udp_port = static_cast<int>((fh.reserved >> kPpFrameCapUdpPortShift) & kPpFrameCapUdpPortMask);
+            if (peer_udp_port > 0) {
+                (void)init_udp_sender(host, peer_udp_port);
+            }
+        }
+        for (auto& hfd : hedge_downstream_fds_) {
+            if (hfd != kInvalidSocket) ink::win32::close_socket(hfd);
+        }
+        hedge_downstream_fds_.clear();
         return true;
     }
 
@@ -3243,8 +4223,15 @@ private:
     PpHandshakeInfo local_info_{};
     PpTelemetry telemetry_;
     std::atomic<bool> failed_over_{false};
+    std::atomic<PpWireQuantMode> downstream_wire_quant_{PpWireQuantMode::None};
+    std::atomic<PpWireQuantMode> upstream_wire_quant_{PpWireQuantMode::None};
+    std::atomic<bool> pending_control_barrier_{false};
     std::atomic<uint64_t> errors_baseline_{0};
     std::atomic<uint64_t> last_act_send_ns_{0};
+    std::atomic<uint64_t> last_primary_send_ns_{0};
+    std::atomic<uint64_t> last_hedge_send_ns_{0};
+    uint32_t last_downstream_cap_ = 0u;
+    uint32_t upstream_peer_ip_ = 0u;
     bool has_downstream_failed_ = false;
     bool shutdown_sent_ = false;
     PpDownstreamFailedHeader last_downstream_failed_{};
@@ -3258,6 +4245,389 @@ private:
     socket_t listen_fd_ = kInvalidSocket;
     socket_t upstream_fd_ = kInvalidSocket;
     socket_t downstream_fd_ = kInvalidSocket;
+    std::vector<socket_t> hedge_downstream_fds_;
+    std::vector<socket_t> hedge_upstream_fds_;
+    socket_t udp_rx_fd_ = kInvalidSocket;
+    socket_t udp_tx_fd_ = kInvalidSocket;
+    int udp_rx_port_ = 0;
+    bool udp_fec_peer_ready_ = false;
+    sockaddr_in udp_peer_addr_{};
+    PpUdpFecReassembler udp_reassembler_{16u};
+    PpSeqDedupRing act_dedup_{1024u};
+
+    bool dedup_active() const {
+        return !hedge_upstream_fds_.empty() || udp_rx_fd_ != kInvalidSocket;
+    }
+
+    static bool decode_activation_payload(
+        const uint8_t* raw, size_t raw_len,
+        PpActivationHeader& ah, PpSamplingParams& sp, std::vector<uint16_t>& buf) {
+        if (!raw || raw_len < sizeof(PpActivationHeader)) return false;
+        std::memcpy(&ah, raw, sizeof(ah));
+        const bool tail_sample = (ah.flags & kPpActFlagTailSample) != 0u;
+        if (tail_sample && (ah.flags & kPpActFlagWantLogits) != 0u) return false;
+        const uint64_t sample_bytes = tail_sample ? sizeof(PpSamplingParams) : 0ull;
+        if (raw_len < sizeof(PpActivationHeader) + sample_bytes) return false;
+        size_t off = sizeof(PpActivationHeader);
+        if (tail_sample) {
+            std::memcpy(&sp, raw + off, sizeof(sp));
+            off += sizeof(sp);
+        }
+        const uint64_t num_rows = (uint64_t)std::max(0, ah.T) * (uint64_t)ah.num_streams;
+        const PpWireQuantMode qmode = pp_wire_quant_from_act_flags(ah.flags);
+        const uint64_t expected = num_rows * static_cast<uint64_t>(pp_wire_quant_row_bytes(ah.hidden_dim, qmode));
+        if (raw_len - off != expected) return false;
+        buf.resize(static_cast<size_t>(num_rows * (uint64_t)ah.hidden_dim));
+        if (expected == 0u) return true;
+        if (qmode == PpWireQuantMode::None) {
+            std::memcpy(buf.data(), raw + off, static_cast<size_t>(expected));
+            return true;
+        }
+        const bool is_fp16 = (ah.flags & kPpActFlagFp16) != 0u;
+        return pp_dequantize_rows_u16(raw + off, static_cast<size_t>(expected),
+                                       static_cast<size_t>(num_rows), ah.hidden_dim, is_fp16, qmode, buf.data());
+    }
+
+    static bool decode_batch_activation_payload(
+        const uint8_t* raw, size_t raw_len, PpBatchActivationMsg& out_msg) {
+        if (!raw || raw_len < sizeof(PpBatchActivationHeader)) return false;
+        PpBatchActivationHeader bh{};
+        std::memcpy(&bh, raw, sizeof(bh));
+        if (bh.batch_size < 1 || bh.batch_size > kPpMaxBatchSize ||
+            bh.num_streams == 0u || bh.hidden_dim == 0u) {
+            return false;
+        }
+        const bool tail_sample = (bh.flags & kPpActFlagTailSample) != 0u;
+        if (tail_sample && (bh.flags & kPpActFlagWantLogits) != 0u) return false;
+        const uint64_t meta_bytes = (uint64_t)bh.batch_size * 2ull * sizeof(int32_t);
+        const uint64_t sample_bytes = tail_sample ? ((uint64_t)bh.batch_size * sizeof(PpSamplingParams)) : 0ull;
+        if (raw_len - sizeof(PpBatchActivationHeader) < meta_bytes + sample_bytes) return false;
+        const PpWireQuantMode qmode = pp_wire_quant_from_act_flags(bh.flags);
+        const uint64_t row_bytes = static_cast<uint64_t>(pp_wire_quant_row_bytes(bh.hidden_dim, qmode));
+        const uint64_t max_act_bytes = kPpMaxPayloadBytes - sizeof(PpBatchActivationHeader) - meta_bytes - sample_bytes;
+        const uint64_t b_streams = (uint64_t)bh.batch_size * (uint64_t)bh.num_streams;
+        if (row_bytes == 0u || b_streams > max_act_bytes / row_bytes) return false;
+        const uint64_t act_elems = b_streams * (uint64_t)bh.hidden_dim;
+        const uint64_t act_bytes = b_streams * row_bytes;
+        if (raw_len - sizeof(PpBatchActivationHeader) != meta_bytes + sample_bytes + act_bytes) return false;
+        size_t off = sizeof(PpBatchActivationHeader);
+        const size_t idx_bytes = (size_t)bh.batch_size * sizeof(int32_t);
+        out_msg.hdr = bh;
+        out_msg.slot_ids.resize((size_t)bh.batch_size);
+        out_msg.positions.resize((size_t)bh.batch_size);
+        std::memcpy(out_msg.slot_ids.data(), raw + off, idx_bytes);
+        off += idx_bytes;
+        std::memcpy(out_msg.positions.data(), raw + off, idx_bytes);
+        off += idx_bytes;
+        if (tail_sample) {
+            out_msg.sample_params.resize((size_t)bh.batch_size);
+            std::memcpy(out_msg.sample_params.data(), raw + off, static_cast<size_t>(sample_bytes));
+            off += static_cast<size_t>(sample_bytes);
+        } else {
+            out_msg.sample_params.clear();
+        }
+        out_msg.data.resize(static_cast<size_t>(act_elems));
+        if (qmode == PpWireQuantMode::None) {
+            std::memcpy(out_msg.data.data(), raw + off, static_cast<size_t>(act_bytes));
+            return true;
+        }
+        const bool is_fp16 = (bh.flags & kPpActFlagFp16) != 0u;
+        return pp_dequantize_rows_u16(raw + off, static_cast<size_t>(act_bytes),
+                                       static_cast<size_t>(b_streams), bh.hidden_dim, is_fp16, qmode, out_msg.data.data());
+    }
+
+    static void set_udp_nonblock(socket_t fd) {
+#ifdef _WIN32
+        u_long nb = 1;
+        ::ioctlsocket(fd, FIONBIO, &nb);
+#else
+        int fl = ::fcntl(fd, F_GETFL, 0);
+        if (fl >= 0) (void)::fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+#endif
+    }
+
+    bool bind_udp_receiver(int desired_port) {
+        if (udp_rx_fd_ != kInvalidSocket) {
+            ink::win32::close_socket(udp_rx_fd_);
+            udp_rx_fd_ = kInvalidSocket;
+            udp_rx_port_ = 0;
+        }
+        socket_t fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+        if (fd == kInvalidSocket) return false;
+        int one = 1;
+        ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof(one));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(static_cast<uint16_t>(std::max(0, desired_port)));
+        if (cfg_.listen_host.empty() || cfg_.listen_host == "0.0.0.0") {
+            addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        } else if (::inet_pton(AF_INET, cfg_.listen_host.c_str(), &addr.sin_addr) != 1) {
+            ink::win32::close_socket(fd);
+            return false;
+        }
+        if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+            ink::win32::close_socket(fd);
+            return false;
+        }
+        socklen_t len = sizeof(addr);
+        if (::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+            ink::win32::close_socket(fd);
+            return false;
+        }
+        set_udp_nonblock(fd);
+        udp_rx_fd_ = fd;
+        udp_rx_port_ = static_cast<int>(ntohs(addr.sin_port));
+        return true;
+    }
+
+    bool init_udp_sender(const std::string& host, int port) {
+        if (udp_tx_fd_ != kInvalidSocket) {
+            ink::win32::close_socket(udp_tx_fd_);
+            udp_tx_fd_ = kInvalidSocket;
+        }
+        udp_fec_peer_ready_ = false;
+        addrinfo hints{};
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_DGRAM;
+        addrinfo* res = nullptr;
+        const std::string port_s = std::to_string(port);
+        if (::getaddrinfo(host.c_str(), port_s.c_str(), &hints, &res) != 0 || !res) {
+            return false;
+        }
+        socket_t fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+        if (fd == kInvalidSocket) {
+            ::freeaddrinfo(res);
+            return false;
+        }
+        set_udp_nonblock(fd);
+        std::memcpy(&udp_peer_addr_, res->ai_addr, sizeof(sockaddr_in));
+        ::freeaddrinfo(res);
+        udp_tx_fd_ = fd;
+        udp_fec_peer_ready_ = true;
+        return true;
+    }
+
+    bool send_udp_fec_frame(uint64_t frame_seq, uint16_t msg_type, const void* payload, size_t payload_bytes) {
+        if (udp_tx_fd_ == kInvalidSocket || !udp_fec_peer_ready_) return false;
+        std::vector<std::vector<uint8_t>> pkts;
+        if (!pp_udp_fec_encode(frame_seq, msg_type, payload, payload_bytes, pkts)) return false;
+        for (const auto& pkt : pkts) {
+            (void)::sendto(udp_tx_fd_, reinterpret_cast<const char*>(pkt.data()),
+                           static_cast<int>(pkt.size()), 0,
+                           reinterpret_cast<const sockaddr*>(&udp_peer_addr_), sizeof(udp_peer_addr_));
+        }
+        return true;
+    }
+
+    bool drain_udp_fec_once(PpUdpFecFrame& out_frame, bool& out_recovered) {
+        if (udp_rx_fd_ == kInvalidSocket || upstream_fd_ == kInvalidSocket) return false;
+        uint8_t buf[sizeof(PpUdpFecShardHeader) + kPpUdpFecShardBytes + 64u];
+        while (true) {
+            sockaddr_in from{};
+            socklen_t from_len = sizeof(from);
+            const auto r = ::recvfrom(udp_rx_fd_, reinterpret_cast<char*>(buf), sizeof(buf), 0,
+                                      reinterpret_cast<sockaddr*>(&from), &from_len);
+            if (r <= 0) return false;
+            if (upstream_peer_ip_ != 0u && from.sin_addr.s_addr != upstream_peer_ip_) {
+                continue;
+            }
+            if (udp_reassembler_.ingest_packet(buf, static_cast<size_t>(r), out_frame, out_recovered)) {
+                return true;
+            }
+        }
+    }
+
+    void promote_hedge_downstream(socket_t hfd) {
+        if (downstream_fd_ != kInvalidSocket) {
+            ink::win32::close_socket(downstream_fd_);
+        }
+        downstream_fd_ = hfd;
+        for (auto it = hedge_downstream_fds_.begin(); it != hedge_downstream_fds_.end(); ++it) {
+            if (*it == hfd) {
+                hedge_downstream_fds_.erase(it);
+                break;
+            }
+        }
+    }
+
+    bool promote_hedge_upstream_on_primary_eof() {
+        if (hedge_upstream_fds_.empty()) return false;
+        if (upstream_fd_ != kInvalidSocket) {
+            ink::win32::close_socket(upstream_fd_);
+        }
+        upstream_fd_ = hedge_upstream_fds_.front();
+        hedge_upstream_fds_.erase(hedge_upstream_fds_.begin());
+        sockaddr_in paddr{};
+        socklen_t plen = sizeof(paddr);
+        if (::getpeername(upstream_fd_, reinterpret_cast<sockaddr*>(&paddr), &plen) == 0) {
+            upstream_peer_ip_ = paddr.sin_addr.s_addr;
+        }
+        return true;
+    }
+
+    void connect_hedge_peers_best_effort(uint32_t local_cap, int connect_tmo_ms) {
+        for (auto& hfd : hedge_downstream_fds_) {
+            if (hfd != kInvalidSocket) ink::win32::close_socket(hfd);
+        }
+        hedge_downstream_fds_.clear();
+        const int tmo = std::max(50, connect_tmo_ms);
+        for (const auto& ep : cfg_.hedge_peers) {
+            if (ep.host.empty() || ep.port <= 0) continue;
+            socket_t fd = try_connect_once(ep.host, ep.port);
+            if (fd == kInvalidSocket) continue;
+            set_socket_opts(fd);
+            const uint32_t hcap = local_cap | kPpFrameCapHedgePath;
+            PpFrameHeader fh{};
+            PpHandshakeAck ack{};
+            if (!send_frame_with_reserved(fd, PpMsgType::PP_MSG_HANDSHAKE, &local_info_, sizeof(local_info_), tmo, hcap) ||
+                !recv_exact_timeout(fd, &fh, sizeof(fh), tmo) ||
+                fh.magic != kPpMagic || fh.version != kPpProtocolVersion ||
+                fh.msg_type != static_cast<uint16_t>(PpMsgType::PP_MSG_HANDSHAKE_ACK) ||
+                fh.payload_bytes < sizeof(PpHandshakeAck) ||
+                !recv_exact_timeout(fd, &ack, sizeof(ack), tmo) ||
+                ack.status != static_cast<uint32_t>(PpHandshakeStatus::Ok)) {
+                ink::win32::close_socket(fd);
+                continue;
+            }
+            const size_t extra = fh.payload_bytes - sizeof(PpHandshakeAck);
+            if (extra > 0u) {
+                std::vector<uint8_t> drain(extra);
+                if (!recv_exact_timeout(fd, drain.data(), extra, tmo)) {
+                    ink::win32::close_socket(fd);
+                    continue;
+                }
+            }
+            hedge_downstream_fds_.push_back(fd);
+        }
+    }
+
+    void accept_hedge_upstream_once() {
+        if (listen_fd_ == kInvalidSocket) return;
+        socket_t fd = ::accept(listen_fd_, nullptr, nullptr);
+        if (fd == kInvalidSocket) return;
+        set_socket_opts(fd);
+        PpFrameHeader fh{};
+        PpHandshakeInfo up_hs{};
+        if (!recv_exact_timeout(fd, &fh, sizeof(fh), cfg_.timeout_ms) ||
+            fh.magic != kPpMagic || fh.version != kPpProtocolVersion ||
+            fh.msg_type != static_cast<uint16_t>(PpMsgType::PP_MSG_HANDSHAKE) ||
+            fh.payload_bytes != sizeof(PpHandshakeInfo) ||
+            (fh.reserved & kPpFrameCapHedgePath) == 0u ||
+            !recv_exact_timeout(fd, &up_hs, sizeof(up_hs), cfg_.timeout_ms)) {
+            ink::win32::close_socket(fd);
+            return;
+        }
+        PpHandshakeInfo local_copy{};
+        {
+            std::lock_guard<std::mutex> lk(peer_mu_);
+            local_copy = local_info_;
+        }
+        const PpHandshakeStatus st = validate_pp_adjacent_handshake(up_hs, local_copy);
+        PpHandshakeAck ack{};
+        ack.status = static_cast<uint32_t>(st);
+        ack.peer_layer_start = local_copy.layer_start;
+        ack.peer_layer_end = local_copy.layer_end;
+        ack.peer_stage_rank = local_copy.stage_rank;
+        ack.peer_free_mem_bytes = local_copy.free_mem_bytes;
+        ack.peer_bw_gbps = local_copy.bw_gbps;
+        ack.reserved = local_copy.flags;
+        const uint32_t ack_cap = static_cast<uint32_t>(upstream_wire_quant_.load(std::memory_order_acquire)) & kPpFrameCapWireQuantMask;
+        if (!send_frame_with_reserved(fd, PpMsgType::PP_MSG_HANDSHAKE_ACK, &ack, sizeof(ack), cfg_.timeout_ms, ack_cap) ||
+            st != PpHandshakeStatus::Ok) {
+            ink::win32::close_socket(fd);
+            return;
+        }
+        hedge_upstream_fds_.push_back(fd);
+    }
+
+    void remove_hedge_upstream_fd(socket_t fd) {
+        for (auto it = hedge_upstream_fds_.begin(); it != hedge_upstream_fds_.end(); ++it) {
+            if (*it == fd) {
+                ink::win32::close_socket(*it);
+                hedge_upstream_fds_.erase(it);
+                return;
+            }
+        }
+    }
+
+    static bool tcp_has_pending_control_frame(socket_t fd) {
+        if (fd == kInvalidSocket) return false;
+        PpFrameHeader peek_fh{};
+        const auto n = ::recv(fd, reinterpret_cast<char*>(&peek_fh), sizeof(peek_fh), MSG_PEEK);
+        if (n < static_cast<decltype(n)>(sizeof(peek_fh))) return false;
+        if (peek_fh.magic != kPpMagic || peek_fh.version != kPpProtocolVersion) return false;
+        return peek_fh.msg_type != static_cast<uint16_t>(PpMsgType::PP_MSG_ACTIVATIONS) &&
+               peek_fh.msg_type != static_cast<uint16_t>(PpMsgType::PP_MSG_BATCH_ACTIVATIONS);
+    }
+
+    bool poll_upstream_sources(int timeout_ms, socket_t& ready_fd, bool& from_hedge, bool& from_udp, bool& from_listen) {
+        ready_fd = kInvalidSocket;
+        from_hedge = false;
+        from_udp = false;
+        from_listen = false;
+        if (tcp_has_pending_control_frame(upstream_fd_)) {
+            ready_fd = upstream_fd_;
+            return true;
+        }
+        struct PollEntry {
+            socket_t fd;
+            int kind;
+        };
+        std::vector<PollEntry> entries;
+        entries.reserve(3u + hedge_upstream_fds_.size());
+        if (udp_rx_fd_ != kInvalidSocket) entries.push_back({udp_rx_fd_, 2});
+        for (socket_t hfd : hedge_upstream_fds_) {
+            if (hfd != kInvalidSocket) entries.push_back({hfd, 1});
+        }
+        if (upstream_fd_ != kInvalidSocket) entries.push_back({upstream_fd_, 0});
+        if (listen_fd_ != kInvalidSocket) entries.push_back({listen_fd_, 3});
+        if (entries.empty()) return false;
+
+#ifdef _WIN32
+        std::vector<WSAPOLLFD> pfds(entries.size());
+        for (size_t i = 0; i < entries.size(); ++i) {
+            pfds[i].fd = entries[i].fd;
+            pfds[i].events = POLLRDNORM;
+            pfds[i].revents = 0;
+        }
+        int r = ::WSAPoll(pfds.data(), static_cast<ULONG>(pfds.size()), timeout_ms);
+        if (r <= 0) return false;
+        for (size_t i = 0; i < entries.size(); ++i) {
+            if ((pfds[i].revents & (POLLRDNORM | POLLHUP | POLLERR)) != 0) {
+                ready_fd = entries[i].fd;
+                from_hedge = (entries[i].kind == 1);
+                from_udp = (entries[i].kind == 2);
+                from_listen = (entries[i].kind == 3);
+                return true;
+            }
+        }
+        return false;
+#else
+        std::vector<pollfd> pfds(entries.size());
+        for (size_t i = 0; i < entries.size(); ++i) {
+            pfds[i].fd = entries[i].fd;
+            pfds[i].events = POLLIN;
+            pfds[i].revents = 0;
+        }
+        int r = 0;
+        for (;;) {
+            r = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), timeout_ms);
+            if (r < 0 && errno == EINTR) continue;
+            break;
+        }
+        if (r <= 0) return false;
+        for (size_t i = 0; i < entries.size(); ++i) {
+            if ((pfds[i].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0) {
+                ready_fd = entries[i].fd;
+                from_hedge = (entries[i].kind == 1);
+                from_udp = (entries[i].kind == 2);
+                from_listen = (entries[i].kind == 3);
+                return true;
+            }
+        }
+        return false;
+#endif
+    }
 
     uint64_t peer_downstream_free_mem_ = 0;
     float peer_downstream_bw_gbps_ = 0.0f;
@@ -3280,14 +4650,21 @@ private:
     }
 
     void record_roundtrip_if_armed() {
-        const uint64_t start_ns = last_act_send_ns_.exchange(0u, std::memory_order_relaxed);
-        if (start_ns == 0u) return;
         const uint64_t now_ns = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now().time_since_epoch())
                 .count());
-        if (now_ns >= start_ns) {
+        const uint64_t start_ns = last_act_send_ns_.exchange(0u, std::memory_order_relaxed);
+        if (start_ns != 0u && now_ns >= start_ns) {
             telemetry_.record_rtt_ms(static_cast<double>(now_ns - start_ns) / 1e6);
+        }
+        const uint64_t p_ns = last_primary_send_ns_.exchange(0u, std::memory_order_relaxed);
+        if (p_ns != 0u && now_ns >= p_ns) {
+            telemetry_.record_primary_rtt_ms(static_cast<double>(now_ns - p_ns) / 1e6);
+        }
+        const uint64_t h_ns = last_hedge_send_ns_.exchange(0u, std::memory_order_relaxed);
+        if (h_ns != 0u && now_ns >= h_ns) {
+            telemetry_.record_hedge_rtt_ms(static_cast<double>(now_ns - h_ns) / 1e6);
         }
     }
 
@@ -3466,17 +4843,22 @@ private:
         return true;
     }
 
-    bool send_frame(socket_t fd, PpMsgType type, const void* payload, uint32_t payload_bytes, int timeout_ms) {
+    bool send_frame_with_reserved(socket_t fd, PpMsgType type, const void* payload, uint32_t payload_bytes, int timeout_ms, uint32_t reserved) {
         PpFrameHeader fh{};
         fh.magic = kPpMagic;
         fh.version = kPpProtocolVersion;
         fh.msg_type = (uint16_t)type;
         fh.payload_bytes = payload_bytes;
+        fh.reserved = reserved;
         if (!send_exact_timeout(fd, &fh, sizeof(fh), timeout_ms)) return false;
         if (payload_bytes > 0 && payload) {
             if (!send_exact_timeout(fd, payload, payload_bytes, timeout_ms)) return false;
         }
         return true;
+    }
+
+    bool send_frame(socket_t fd, PpMsgType type, const void* payload, uint32_t payload_bytes, int timeout_ms) {
+        return send_frame_with_reserved(fd, type, payload, payload_bytes, timeout_ms, 0u);
     }
 };
 

@@ -39673,6 +39673,566 @@ int main(int argc, char** argv) {
         tail_thr.join();
         EXPECT_TRUE(tail_err.empty());
     });
+    run_test("pp_wire_quant_int8_roundtrip_and_size", []() {
+        ink::PpWireQuantMode mode = ink::PpWireQuantMode::None;
+        EXPECT_TRUE(ink::parse_pp_wire_quant_mode("none", mode) && mode == ink::PpWireQuantMode::None);
+        EXPECT_TRUE(ink::parse_pp_wire_quant_mode("int8", mode) && mode == ink::PpWireQuantMode::Int8);
+        EXPECT_TRUE(ink::parse_pp_wire_quant_mode("fp8", mode) && mode == ink::PpWireQuantMode::Fp8E4M3);
+        EXPECT_TRUE(!ink::parse_pp_wire_quant_mode("int4", mode));
+        EXPECT_EQ(std::string(ink::pp_wire_quant_mode_name(ink::PpWireQuantMode::Int8)), std::string("int8"));
+
+        const uint32_t H = 256;
+        const size_t rows = 4;
+        std::vector<float> src_f32(rows * H, 0.0f);
+        for (uint32_t j = 0; j < H; ++j) {
+            src_f32[0 * H + j] = std::sin(static_cast<float>(j) * 0.17f) * 3.5f;
+            src_f32[1 * H + j] = 0.0f;
+            src_f32[2 * H + j] = (j % 2 == 0 ? 1e-4f : -1e-4f) * static_cast<float>((j % 7) + 1);
+            src_f32[3 * H + j] = (j == 0) ? 120.0f : (std::cos(static_cast<float>(j) * 0.31f) * 10.0f);
+        }
+
+        std::vector<uint8_t> packed;
+        ink::pp_quantize_rows_f32(src_f32.data(), rows, H, ink::PpWireQuantMode::Int8, packed);
+        EXPECT_EQ(packed.size(), rows * (sizeof(float) + H));
+        EXPECT_TRUE(packed.size() * 2u < rows * H * sizeof(float));
+
+        std::vector<float> dst_f32(rows * H, -999.0f);
+        EXPECT_TRUE(ink::pp_dequantize_rows_f32(packed.data(), packed.size(), rows, H, ink::PpWireQuantMode::Int8, dst_f32.data()));
+
+        for (uint32_t j = 0; j < H; ++j) {
+            EXPECT_EQ(dst_f32[1 * H + j], 0.0f);
+        }
+        auto row_rel_l2 = [&](size_t r) {
+            double err_sq = 0.0, ref_sq = 0.0;
+            for (uint32_t j = 0; j < H; ++j) {
+                double d = static_cast<double>(dst_f32[r * H + j]) - static_cast<double>(src_f32[r * H + j]);
+                err_sq += d * d;
+                ref_sq += static_cast<double>(src_f32[r * H + j]) * static_cast<double>(src_f32[r * H + j]);
+            }
+            return std::sqrt(err_sq / std::max(ref_sq, 1e-12));
+        };
+        EXPECT_TRUE(row_rel_l2(0) < 0.01);
+        EXPECT_TRUE(row_rel_l2(2) < 0.01);
+        EXPECT_TRUE(row_rel_l2(3) < 0.03);
+        EXPECT_TRUE(std::fabs(dst_f32[3 * H + 0] - 120.0f) < 1e-2f);
+
+        std::vector<uint16_t> src_bf16(rows * H, 0);
+        for (size_t i = 0; i < src_f32.size(); ++i) src_bf16[i] = ink::pp_f32_to_bf16(src_f32[i]);
+        std::vector<uint8_t> packed_u16;
+        ink::pp_quantize_rows_u16(src_bf16.data(), rows, H, false, ink::PpWireQuantMode::Int8, packed_u16);
+        EXPECT_EQ(packed_u16.size(), rows * (sizeof(float) + H));
+        EXPECT_TRUE(packed_u16.size() * 19u <= rows * H * sizeof(uint16_t) * 10u);
+
+        std::vector<uint16_t> dst_bf16(rows * H, 0);
+        EXPECT_TRUE(ink::pp_dequantize_rows_u16(packed_u16.data(), packed_u16.size(), rows, H, false, ink::PpWireQuantMode::Int8, dst_bf16.data()));
+        double bf_err_sq = 0.0, bf_ref_sq = 0.0;
+        for (uint32_t j = 0; j < H; ++j) {
+            double a = static_cast<double>(ink::pp_bf16_to_f32(src_bf16[j]));
+            double b = static_cast<double>(ink::pp_bf16_to_f32(dst_bf16[j]));
+            bf_err_sq += (a - b) * (a - b);
+            bf_ref_sq += a * a;
+        }
+        EXPECT_TRUE(std::sqrt(bf_err_sq / std::max(bf_ref_sq, 1e-12)) < 0.01);
+        EXPECT_TRUE(std::fabs(ink::pp_fp16_to_f32(ink::pp_f32_to_fp16(1.9999f)) - 2.0f) < 1e-3f);
+        EXPECT_TRUE(std::fabs(ink::pp_fp16_to_f32(ink::pp_f32_to_fp16(-1.9999f)) + 2.0f) < 1e-3f);
+    });
+    run_test("pp_wire_quant_fp8_e4m3_roundtrip_and_size", []() {
+        EXPECT_EQ(ink::pp_fp8_e4m3_to_f32(ink::pp_f32_to_fp8_e4m3(0.0f)), 0.0f);
+        EXPECT_TRUE(std::fabs(ink::pp_fp8_e4m3_to_f32(ink::pp_f32_to_fp8_e4m3(448.0f)) - 448.0f) < 1e-3f);
+        EXPECT_TRUE(std::fabs(ink::pp_fp8_e4m3_to_f32(ink::pp_f32_to_fp8_e4m3(-448.0f)) + 448.0f) < 1e-3f);
+        EXPECT_TRUE(std::fabs(ink::pp_fp8_e4m3_to_f32(ink::pp_f32_to_fp8_e4m3(9999.0f)) - 448.0f) < 1e-3f);
+        EXPECT_TRUE(std::fabs(ink::pp_fp8_e4m3_to_f32(ink::pp_f32_to_fp8_e4m3(1.5f)) - 1.5f) < 1e-3f);
+
+        const uint32_t H = 256;
+        const size_t rows = 3;
+        std::vector<float> src_f32(rows * H, 0.0f);
+        for (uint32_t j = 0; j < H; ++j) {
+            src_f32[0 * H + j] = std::sin(static_cast<float>(j) * 0.23f) * 2.75f;
+            src_f32[1 * H + j] = 0.0f;
+            src_f32[2 * H + j] = std::cos(static_cast<float>(j) * 0.11f) * 0.25f;
+        }
+
+        std::vector<uint8_t> packed;
+        ink::pp_quantize_rows_f32(src_f32.data(), rows, H, ink::PpWireQuantMode::Fp8E4M3, packed);
+        EXPECT_EQ(packed.size(), rows * (sizeof(float) + H));
+
+        std::vector<float> dst_f32(rows * H, -1.0f);
+        EXPECT_TRUE(ink::pp_dequantize_rows_f32(packed.data(), packed.size(), rows, H, ink::PpWireQuantMode::Fp8E4M3, dst_f32.data()));
+        for (uint32_t j = 0; j < H; ++j) {
+            EXPECT_EQ(dst_f32[1 * H + j], 0.0f);
+        }
+        double err_sq = 0.0, ref_sq = 0.0;
+        for (size_t i = 0; i < rows * H; ++i) {
+            double d = static_cast<double>(dst_f32[i]) - static_cast<double>(src_f32[i]);
+            err_sq += d * d;
+            ref_sq += static_cast<double>(src_f32[i]) * static_cast<double>(src_f32[i]);
+        }
+        const double rel_l2 = std::sqrt(err_sq / std::max(ref_sq, 1e-12));
+        EXPECT_TRUE(rel_l2 < 0.035);
+    });
+    run_test("pp_wire_quant_handshake_and_loopback_transfer", []() {
+        EXPECT_EQ(ink::pp_negotiate_wire_quant(ink::PpWireQuantMode::None, ink::PpWireQuantMode::Int8), ink::PpWireQuantMode::None);
+        EXPECT_EQ(ink::pp_negotiate_wire_quant(ink::PpWireQuantMode::Int8, ink::PpWireQuantMode::None), ink::PpWireQuantMode::None);
+        EXPECT_EQ(ink::pp_negotiate_wire_quant(ink::PpWireQuantMode::Int8, ink::PpWireQuantMode::Int8), ink::PpWireQuantMode::Int8);
+        EXPECT_EQ(ink::pp_negotiate_wire_quant(ink::PpWireQuantMode::Fp8E4M3, ink::PpWireQuantMode::Fp8E4M3), ink::PpWireQuantMode::Fp8E4M3);
+        EXPECT_EQ(ink::pp_negotiate_wire_quant(ink::PpWireQuantMode::Int8, ink::PpWireQuantMode::Fp8E4M3), ink::PpWireQuantMode::Int8);
+
+        for (ink::PpWireQuantMode mode : {ink::PpWireQuantMode::Int8, ink::PpWireQuantMode::Fp8E4M3}) {
+            ink::PpConfig tail_cfg;
+            tail_cfg.role = ink::PpRole::Tail;
+            tail_cfg.layer_start = 4;
+            tail_cfg.layer_end = 7;
+            tail_cfg.listen_host = "127.0.0.1";
+            tail_cfg.listen_port = 0;
+            tail_cfg.timeout_ms = 5000;
+            tail_cfg.wire_quant_mode = mode;
+
+            ink::PpComm tail_comm(tail_cfg);
+            const int port = tail_comm.bind_listener();
+            EXPECT_TRUE(port > 0);
+
+            ink::PpHandshakeInfo tail_hs{};
+            tail_hs.stage_rank = 1;
+            tail_hs.world_size = 2;
+            tail_hs.num_streams = 1;
+            tail_hs.hidden_dim = 128;
+            tail_hs.model_digest_u64 = 0x12345678ull;
+            tail_hs.layer_start = 4;
+            tail_hs.layer_end = 7;
+            tail_hs.num_hidden_layers = 8;
+            tail_hs.vocab_size = 32000;
+
+            std::vector<uint16_t> recv_act;
+            ink::PpBatchActivationMsg recv_batch{};
+            bool tail_ok = false;
+            std::thread tail_thr([&]() {
+                tail_comm.accept_upstream(tail_hs);
+                ink::PpMsgType mt{};
+                ink::PpActivationHeader ah{};
+                if (!tail_comm.recv_next_upstream_message(mt, &ah, &recv_act, nullptr, nullptr, nullptr, nullptr, 5000)) return;
+                if (mt != ink::PpMsgType::PP_MSG_ACTIVATIONS) return;
+                if (!tail_comm.send_token_return(ah.req_seq, ah.slot_id, 42, 1)) return;
+                if (!tail_comm.recv_next_upstream_message(mt, nullptr, nullptr, nullptr, nullptr, nullptr, &recv_batch, 5000)) return;
+                if (mt != ink::PpMsgType::PP_MSG_BATCH_ACTIVATIONS) return;
+                int32_t toks[2] = {7, 8};
+                if (!tail_comm.send_batch_token_return(recv_batch.hdr.req_seq, 2, toks)) return;
+                tail_ok = true;
+            });
+
+            ink::PpConfig head_cfg;
+            head_cfg.role = ink::PpRole::Head;
+            head_cfg.layer_start = 0;
+            head_cfg.layer_end = 3;
+            head_cfg.next_host = "127.0.0.1";
+            head_cfg.next_port = port;
+            head_cfg.timeout_ms = 5000;
+            head_cfg.wire_quant_mode = mode;
+
+            ink::PpComm head_comm(head_cfg);
+            ink::PpHandshakeInfo head_hs = tail_hs;
+            head_hs.stage_rank = 0;
+            head_hs.layer_start = 0;
+            head_hs.layer_end = 3;
+            head_comm.connect_downstream(head_hs);
+            EXPECT_EQ(head_comm.negotiated_wire_quant_mode(), mode);
+
+            std::vector<uint16_t> act_in(2 * 128);
+            for (size_t i = 0; i < act_in.size(); ++i) {
+                act_in[i] = ink::pp_f32_to_bf16(std::sin(static_cast<float>(i) * 0.13f) * 4.0f);
+            }
+            EXPECT_TRUE(head_comm.send_activations(100, 0, 0, 2, 0u, act_in.data()));
+            ink::PpTokenReturnMsg tr{};
+            EXPECT_TRUE(head_comm.recv_token_return(tr));
+            EXPECT_EQ(tr.token_id, 42);
+
+            int32_t sids[2] = {0, 1};
+            int32_t poss[2] = {5, 9};
+            EXPECT_TRUE(head_comm.send_batch_activations(101, 2, sids, poss, 0u, act_in.data()));
+            ink::PpBatchTokenReturnHeader bth{};
+            std::vector<int32_t> btoks;
+            EXPECT_TRUE(head_comm.recv_batch_token_return(bth, btoks));
+            EXPECT_EQ((int)btoks.size(), 2);
+
+            tail_thr.join();
+            EXPECT_TRUE(tail_ok);
+            EXPECT_EQ(recv_act.size(), act_in.size());
+            EXPECT_EQ(recv_batch.data.size(), act_in.size());
+
+            double err_sq = 0.0, ref_sq = 0.0;
+            for (size_t i = 0; i < act_in.size(); ++i) {
+                double a = static_cast<double>(ink::pp_bf16_to_f32(act_in[i]));
+                double b = static_cast<double>(ink::pp_bf16_to_f32(recv_act[i]));
+                err_sq += (a - b) * (a - b);
+                ref_sq += a * a;
+            }
+            const double limit = (mode == ink::PpWireQuantMode::Int8) ? 0.01 : 0.035;
+            EXPECT_TRUE(std::sqrt(err_sq / std::max(ref_sq, 1e-12)) < limit);
+
+            const auto snap = head_comm.snapshot_telemetry();
+            EXPECT_EQ(snap.totals.wire_quant_mode, std::string(ink::pp_wire_quant_mode_name(mode)));
+            EXPECT_EQ(snap.totals.wire_bytes_raw, static_cast<uint64_t>(2u * act_in.size() * sizeof(uint16_t)));
+            EXPECT_TRUE(snap.totals.wire_bytes_sent > 0u);
+            EXPECT_TRUE(snap.totals.wire_bytes_sent < snap.totals.wire_bytes_raw);
+        }
+    });
+    run_test("pp_udp_fec_shard_encode_and_single_loss_recovery", []() {
+        std::vector<uint8_t> payload(5137);
+        for (size_t i = 0; i < payload.size(); ++i) {
+            payload[i] = static_cast<uint8_t>((i * 73u + 19u) & 0xFFu);
+        }
+        std::vector<std::vector<uint8_t>> pkts;
+        EXPECT_TRUE(ink::pp_udp_fec_encode(42u, static_cast<uint16_t>(ink::PpMsgType::PP_MSG_ACTIVATIONS),
+                                           payload.data(), payload.size(), pkts));
+        EXPECT_EQ((int)pkts.size(), 6);
+
+        {
+            ink::PpUdpFecReassembler rx;
+            ink::PpUdpFecFrame out{};
+            bool recovered = false;
+            bool done = false;
+            for (size_t i = 0; i < pkts.size(); ++i) {
+                if (rx.ingest_packet(pkts[i].data(), pkts[i].size(), out, recovered)) {
+                    done = true;
+                    break;
+                }
+            }
+            EXPECT_TRUE(done);
+            EXPECT_TRUE(!recovered);
+            EXPECT_EQ(out.frame_seq, 42ull);
+            EXPECT_EQ(out.payload, payload);
+        }
+
+        for (size_t drop = 0; drop < pkts.size(); ++drop) {
+            ink::PpUdpFecReassembler rx;
+            ink::PpUdpFecFrame out{};
+            bool recovered = false;
+            bool done = false;
+            for (size_t i = 0; i < pkts.size(); ++i) {
+                if (i == drop) continue;
+                if (rx.ingest_packet(pkts[i].data(), pkts[i].size(), out, recovered)) {
+                    done = true;
+                    break;
+                }
+            }
+            EXPECT_TRUE(done);
+            EXPECT_EQ(recovered, drop + 1u < pkts.size());
+            EXPECT_EQ(out.payload, payload);
+        }
+
+        {
+            ink::PpUdpFecReassembler rx;
+            ink::PpUdpFecFrame out{};
+            bool recovered = false;
+            bool done = false;
+            for (size_t i = 2; i < pkts.size(); ++i) {
+                if (rx.ingest_packet(pkts[i].data(), pkts[i].size(), out, recovered)) {
+                    done = true;
+                }
+            }
+            EXPECT_TRUE(!done);
+        }
+
+        {
+            ink::PpUdpFecReassembler rx;
+            ink::PpUdpFecFrame out{};
+            bool recovered = false;
+            auto bad = pkts;
+            bad[0].back() ^= 0xFFu;
+            bool done = false;
+            for (size_t i = 0; i + 1u < bad.size(); ++i) {
+                if (rx.ingest_packet(bad[i].data(), bad[i].size(), out, recovered)) {
+                    done = true;
+                }
+            }
+            EXPECT_TRUE(!done);
+        }
+    });
+    run_test("pp_udp_fec_loopback_socket_and_tcp_fallback", []() {
+        ink::PpConfig tail_cfg;
+        tail_cfg.role = ink::PpRole::Tail;
+        tail_cfg.layer_start = 4;
+        tail_cfg.layer_end = 7;
+        tail_cfg.listen_host = "127.0.0.1";
+        tail_cfg.listen_port = 0;
+        tail_cfg.timeout_ms = 5000;
+        tail_cfg.udp_fec_enabled = true;
+        tail_cfg.udp_port_offset = 0;
+        tail_cfg.udp_fec_max_payload_bytes = 2048u;
+
+        ink::PpComm tail_comm(tail_cfg);
+        const int port = tail_comm.bind_listener();
+        EXPECT_TRUE(port > 0);
+
+        ink::PpHandshakeInfo tail_hs{};
+        tail_hs.stage_rank = 1;
+        tail_hs.world_size = 2;
+        tail_hs.num_streams = 1;
+        tail_hs.hidden_dim = 128;
+        tail_hs.model_digest_u64 = 0xABCDEF01ull;
+        tail_hs.layer_start = 4;
+        tail_hs.layer_end = 7;
+        tail_hs.num_hidden_layers = 8;
+        tail_hs.vocab_size = 32000;
+
+        std::vector<uint16_t> small_rx;
+        std::vector<uint16_t> large_rx;
+        ink::PpBatchActivationMsg batch_rx{};
+        bool tail_ok = false;
+        std::thread tail_thr([&]() {
+            tail_comm.accept_upstream(tail_hs);
+            ink::PpMsgType mt{};
+            ink::PpActivationHeader ah{};
+            if (!tail_comm.recv_next_upstream_message(mt, &ah, &small_rx, nullptr, nullptr, nullptr, nullptr, 5000)) return;
+            if (mt != ink::PpMsgType::PP_MSG_ACTIVATIONS || ah.req_seq != 1001ull) return;
+            if (!tail_comm.send_token_return(ah.req_seq, ah.slot_id, 11, 1)) return;
+            if (!tail_comm.recv_next_upstream_message(mt, &ah, &large_rx, nullptr, nullptr, nullptr, nullptr, 5000)) return;
+            if (mt != ink::PpMsgType::PP_MSG_ACTIVATIONS || ah.req_seq != 1002ull) return;
+            if (!tail_comm.send_token_return(ah.req_seq, ah.slot_id, 22, 1)) return;
+            if (!tail_comm.recv_next_upstream_message(mt, nullptr, nullptr, nullptr, nullptr, nullptr, &batch_rx, 5000)) return;
+            if (mt != ink::PpMsgType::PP_MSG_BATCH_ACTIVATIONS || batch_rx.hdr.req_seq != 1003ull) return;
+            int32_t toks[2] = {33, 44};
+            if (!tail_comm.send_batch_token_return(batch_rx.hdr.req_seq, 2, toks)) return;
+            tail_ok = true;
+        });
+
+        ink::PpConfig head_cfg;
+        head_cfg.role = ink::PpRole::Head;
+        head_cfg.layer_start = 0;
+        head_cfg.layer_end = 3;
+        head_cfg.next_host = "127.0.0.1";
+        head_cfg.next_port = port;
+        head_cfg.timeout_ms = 5000;
+        head_cfg.udp_fec_enabled = true;
+        head_cfg.udp_port_offset = 0;
+        head_cfg.udp_fec_max_payload_bytes = 2048u;
+
+        ink::PpComm head_comm(head_cfg);
+        ink::PpHandshakeInfo head_hs = tail_hs;
+        head_hs.stage_rank = 0;
+        head_hs.layer_start = 0;
+        head_hs.layer_end = 3;
+        head_comm.connect_downstream(head_hs);
+
+        std::vector<uint16_t> small_tx(128);
+        for (size_t i = 0; i < small_tx.size(); ++i) small_tx[i] = static_cast<uint16_t>(0x3C00u + i);
+        EXPECT_TRUE(head_comm.send_activations(1001ull, 0, 0, 1, 0u, small_tx.data()));
+        ink::PpTokenReturnMsg tr{};
+        EXPECT_TRUE(head_comm.recv_token_return(tr));
+        EXPECT_EQ(tr.token_id, 11);
+
+        std::vector<uint16_t> large_tx(32 * 128);
+        for (size_t i = 0; i < large_tx.size(); ++i) large_tx[i] = static_cast<uint16_t>(i & 0x7FFFu);
+        EXPECT_TRUE(head_comm.send_activations(1002ull, 0, 1, 32, 0u, large_tx.data()));
+        EXPECT_TRUE(head_comm.recv_token_return(tr));
+        EXPECT_EQ(tr.token_id, 22);
+
+        std::vector<uint16_t> batch_tx(2 * 128);
+        for (size_t i = 0; i < batch_tx.size(); ++i) batch_tx[i] = static_cast<uint16_t>(0x4000u + i);
+        int32_t sids[2] = {0, 1};
+        int32_t poss[2] = {2, 3};
+        EXPECT_TRUE(head_comm.send_batch_activations(1003ull, 2, sids, poss, 0u, batch_tx.data()));
+        ink::PpBatchTokenReturnHeader bth{};
+        std::vector<int32_t> btoks;
+        EXPECT_TRUE(head_comm.recv_batch_token_return(bth, btoks));
+        EXPECT_EQ((int)btoks.size(), 2);
+
+        tail_thr.join();
+        EXPECT_TRUE(tail_ok);
+        EXPECT_EQ(small_rx, small_tx);
+        EXPECT_EQ(large_rx, large_tx);
+        EXPECT_EQ(batch_rx.data, batch_tx);
+
+        const auto hsnap = head_comm.snapshot_telemetry();
+        const auto tsnap = tail_comm.snapshot_telemetry();
+        EXPECT_TRUE(hsnap.totals.udp_fec_frames_sent >= 2u);
+        EXPECT_TRUE(hsnap.totals.udp_fec_tcp_fallbacks >= 1u);
+        EXPECT_TRUE(tsnap.totals.udp_fec_frames_recv >= 1u);
+    });
+    run_test("pp_hedged_multipath_dedup_and_secondary_win", []() {
+        std::vector<ink::PpEndpoint> hedges;
+        EXPECT_TRUE(ink::parse_pp_hedge_peers("127.0.0.1:9002,127.0.0.1:9003", hedges));
+        EXPECT_EQ((int)hedges.size(), 2);
+        EXPECT_EQ(hedges[0].port, 9002);
+        EXPECT_EQ(hedges[1].port, 9003);
+
+        std::string phost;
+        int pport = 0;
+        hedges.clear();
+        EXPECT_TRUE(ink::parse_pp_next_with_hedges("127.0.0.1:9001|127.0.0.1:9002|127.0.0.1:9003", phost, pport, hedges));
+        EXPECT_EQ(phost, std::string("127.0.0.1"));
+        EXPECT_EQ(pport, 9001);
+        EXPECT_EQ((int)hedges.size(), 2);
+
+        ink::PpSeqDedupRing dedup(4);
+        EXPECT_TRUE(dedup.try_accept(10));
+        EXPECT_TRUE(!dedup.try_accept(10));
+        EXPECT_TRUE(dedup.try_accept(11));
+        EXPECT_TRUE(dedup.try_accept(12));
+        EXPECT_TRUE(dedup.try_accept(13));
+        EXPECT_TRUE(dedup.try_accept(14));
+        EXPECT_TRUE(!dedup.contains(10));
+        EXPECT_TRUE(dedup.try_accept(10));
+
+        ink::PpConfig tail_cfg;
+        tail_cfg.role = ink::PpRole::Tail;
+        tail_cfg.layer_start = 4;
+        tail_cfg.layer_end = 7;
+        tail_cfg.listen_host = "127.0.0.1";
+        tail_cfg.listen_port = 0;
+        tail_cfg.timeout_ms = 5000;
+
+        ink::PpComm tail_comm(tail_cfg);
+        const int tail_port = tail_comm.bind_listener();
+        EXPECT_TRUE(tail_port > 0);
+
+        ink::socket_t proxy_listen = ::socket(AF_INET, SOCK_STREAM, 0);
+        int one = 1;
+        ::setsockopt(proxy_listen, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof(one));
+        sockaddr_in paddr{};
+        paddr.sin_family = AF_INET;
+        paddr.sin_port = 0;
+        ::inet_pton(AF_INET, "127.0.0.1", &paddr.sin_addr);
+        EXPECT_EQ(::bind(proxy_listen, reinterpret_cast<sockaddr*>(&paddr), sizeof(paddr)), 0);
+        EXPECT_EQ(::listen(proxy_listen, 4), 0);
+        socklen_t plen = sizeof(paddr);
+        EXPECT_EQ(::getsockname(proxy_listen, reinterpret_cast<sockaddr*>(&paddr), &plen), 0);
+        const int proxy_port = static_cast<int>(ntohs(paddr.sin_port));
+
+        std::atomic<bool> proxy_delay_active{false};
+        std::atomic<bool> proxy_stop{false};
+        std::thread proxy_thr([&]() {
+            ink::socket_t cfd = ::accept(proxy_listen, nullptr, nullptr);
+            if (cfd == ink::kInvalidSocket) return;
+            ink::socket_t sfd = ::socket(AF_INET, SOCK_STREAM, 0);
+            sockaddr_in taddr{};
+            taddr.sin_family = AF_INET;
+            taddr.sin_port = htons(static_cast<uint16_t>(tail_port));
+            ::inet_pton(AF_INET, "127.0.0.1", &taddr.sin_addr);
+            if (::connect(sfd, reinterpret_cast<sockaddr*>(&taddr), sizeof(taddr)) != 0) {
+                ink::win32::close_socket(cfd);
+                ink::win32::close_socket(sfd);
+                return;
+            }
+            std::thread c2s([&]() {
+                uint8_t buf[4096];
+                while (!proxy_stop.load(std::memory_order_acquire)) {
+                    fd_set rfds;
+                    FD_ZERO(&rfds);
+                    FD_SET(cfd, &rfds);
+                    timeval tv{0, 50000};
+                    if (::select(static_cast<int>(cfd) + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+                    ssize_t n = ::recv(cfd, reinterpret_cast<char*>(buf), sizeof(buf), 0);
+                    if (n <= 0) break;
+                    if (proxy_delay_active.load(std::memory_order_acquire)) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                    }
+                    ssize_t off = 0;
+                    while (off < n) {
+                        ssize_t w = ::send(sfd, reinterpret_cast<const char*>(buf + off), static_cast<size_t>(n - off), 0);
+                        if (w <= 0) break;
+                        off += w;
+                    }
+                }
+            });
+            std::thread s2c([&]() {
+                uint8_t buf[4096];
+                while (!proxy_stop.load(std::memory_order_acquire)) {
+                    fd_set rfds;
+                    FD_ZERO(&rfds);
+                    FD_SET(sfd, &rfds);
+                    timeval tv{0, 50000};
+                    if (::select(static_cast<int>(sfd) + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+                    ssize_t n = ::recv(sfd, reinterpret_cast<char*>(buf), sizeof(buf), 0);
+                    if (n <= 0) break;
+                    ssize_t off = 0;
+                    while (off < n) {
+                        ssize_t w = ::send(cfd, reinterpret_cast<const char*>(buf + off), static_cast<size_t>(n - off), 0);
+                        if (w <= 0) break;
+                        off += w;
+                    }
+                }
+            });
+            c2s.join();
+            s2c.join();
+            ink::win32::close_socket(cfd);
+            ink::win32::close_socket(sfd);
+            ink::win32::close_socket(proxy_listen);
+        });
+
+        ink::PpHandshakeInfo tail_hs{};
+        tail_hs.stage_rank = 1;
+        tail_hs.world_size = 2;
+        tail_hs.num_streams = 1;
+        tail_hs.hidden_dim = 64;
+        tail_hs.model_digest_u64 = 0x55AA55AAull;
+        tail_hs.layer_start = 4;
+        tail_hs.layer_end = 7;
+        tail_hs.num_hidden_layers = 8;
+        tail_hs.vocab_size = 32000;
+
+        std::vector<uint16_t> rx1;
+        std::vector<uint16_t> rx2;
+        bool tail_ok = false;
+        std::thread tail_thr([&]() {
+            tail_comm.accept_upstream(tail_hs);
+            ink::PpMsgType mt{};
+            ink::PpActivationHeader ah{};
+            if (!tail_comm.recv_next_upstream_message(mt, &ah, &rx1, nullptr, nullptr, nullptr, nullptr, 5000)) return;
+            if (mt != ink::PpMsgType::PP_MSG_ACTIVATIONS || ah.req_seq != 555ull) return;
+            if (!tail_comm.send_token_return(ah.req_seq, ah.slot_id, 77, 1)) return;
+            if (!tail_comm.recv_next_upstream_message(mt, &ah, &rx2, nullptr, nullptr, nullptr, nullptr, 5000)) return;
+            if (mt != ink::PpMsgType::PP_MSG_ACTIVATIONS || ah.req_seq != 556ull) return;
+            if (!tail_comm.send_token_return(ah.req_seq, ah.slot_id, 88, 1)) return;
+            tail_ok = true;
+        });
+
+        ink::PpConfig head_cfg;
+        head_cfg.role = ink::PpRole::Head;
+        head_cfg.layer_start = 0;
+        head_cfg.layer_end = 3;
+        head_cfg.next_host = "127.0.0.1";
+        head_cfg.next_port = proxy_port;
+        head_cfg.hedge_peers.push_back(ink::PpEndpoint{"127.0.0.1", tail_port});
+        head_cfg.timeout_ms = 5000;
+
+        ink::PpComm head_comm(head_cfg);
+        ink::PpHandshakeInfo head_hs = tail_hs;
+        head_hs.stage_rank = 0;
+        head_hs.layer_start = 0;
+        head_hs.layer_end = 3;
+        head_comm.connect_downstream(head_hs);
+
+        proxy_delay_active.store(true, std::memory_order_release);
+
+        std::vector<uint16_t> tx1(64, 0x3F80u);
+        EXPECT_TRUE(head_comm.send_activations(555ull, 0, 0, 1, 0u, tx1.data()));
+        ink::PpTokenReturnMsg tr{};
+        EXPECT_TRUE(head_comm.recv_token_return(tr));
+        EXPECT_EQ(tr.token_id, 77);
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+        std::vector<uint16_t> tx2(64, 0x4000u);
+        EXPECT_TRUE(head_comm.send_activations(556ull, 0, 1, 1, 0u, tx2.data()));
+        EXPECT_TRUE(head_comm.recv_token_return(tr));
+        EXPECT_EQ(tr.token_id, 88);
+
+        proxy_stop.store(true, std::memory_order_release);
+        head_comm.close_all();
+        tail_thr.join();
+        tail_comm.close_all();
+        proxy_thr.join();
+
+        EXPECT_TRUE(tail_ok);
+        EXPECT_EQ(rx1, tx1);
+        EXPECT_EQ(rx2, tx2);
+
+        const auto hsnap = head_comm.snapshot_telemetry();
+        const auto tsnap = tail_comm.snapshot_telemetry();
+        EXPECT_TRUE(hsnap.totals.hedge_sends >= 2u);
+        EXPECT_TRUE(tsnap.totals.hedge_wins >= 1u);
+        EXPECT_TRUE(tsnap.totals.hedge_dedup_drops >= 1u);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }
