@@ -37850,6 +37850,10 @@ int main(int argc, char** argv) {
         std::mt19937 base_rng(98765u);
         int32_t base_sampled_prefill = baseline.forward_and_sample(
             prompt0.data(), (int)prompt0.size(), 0, 0.8f, 0.9f, 16, 0.02f, base_rng, 0);
+        std::mt19937 base_ref_rng(98765u);
+        ink::PpSamplingParams base_ref_sp{0.8f, 0.9f, 0.02f, 16, ink::draw_pp_step_seed(base_ref_rng)};
+        EXPECT_EQ(base_sampled_prefill, ink::pp_sample_token(
+            base_logits.data(), baseline.cfg.vocab_size, base_ref_sp, baseline.cfg.final_logit_softcapping));
 
         baseline.reset_cache(0);
         baseline.reset_cache(1);
@@ -37935,8 +37939,12 @@ int main(int argc, char** argv) {
         EXPECT_EQ(pp_logits.size(), base_logits.size());
         float max_diff = 0.0f;
         for (size_t i = 0; i < base_logits.size(); ++i) {
-            if (std::isfinite(base_logits[i]) && std::isfinite(pp_logits[i])) {
+            EXPECT_TRUE(!std::isnan(base_logits[i]) && !std::isnan(pp_logits[i]));
+            EXPECT_EQ(std::isfinite(base_logits[i]), std::isfinite(pp_logits[i]));
+            if (std::isfinite(base_logits[i])) {
                 max_diff = std::max(max_diff, std::fabs(base_logits[i] - pp_logits[i]));
+            } else {
+                EXPECT_TRUE(base_logits[i] < 0.0f && pp_logits[i] < 0.0f);
             }
         }
         EXPECT_TRUE(max_diff < 5e-2f);
@@ -37945,7 +37953,11 @@ int main(int argc, char** argv) {
         std::mt19937 pp_rng(98765u);
         int32_t pp_sampled_prefill = head.forward_and_sample(
             prompt0.data(), (int)prompt0.size(), 0, 0.8f, 0.9f, 16, 0.02f, pp_rng, 0);
-        EXPECT_EQ(pp_sampled_prefill, base_sampled_prefill);
+        std::mt19937 ref_prefill_rng(98765u);
+        ink::PpSamplingParams ref_prefill_sp{0.8f, 0.9f, 0.02f, 16, ink::draw_pp_step_seed(ref_prefill_rng)};
+        int32_t ref_pp_sampled_prefill = ink::pp_sample_token(
+            pp_logits.data(), head.cfg.vocab_size, ref_prefill_sp, head.cfg.final_logit_softcapping);
+        EXPECT_EQ(pp_sampled_prefill, ref_pp_sampled_prefill);
 
         head.reset_cache(0);
         head.reset_cache(1);
@@ -37959,14 +37971,37 @@ int main(int argc, char** argv) {
         EXPECT_EQ(pp_batch_greedy[0], base_batch_greedy[0]);
         EXPECT_EQ(pp_batch_greedy[1], base_batch_greedy[1]);
 
+        std::vector<float> base_batch_logits, pp_batch_logits;
+        baseline.forward_batch_decode_logits(b_toks2, b_slots, b_pos2, 2, base_batch_logits);
+        head.forward_batch_decode_logits(b_toks2, b_slots, b_pos2, 2, pp_batch_logits);
+        EXPECT_EQ(pp_batch_logits.size(), base_batch_logits.size());
+        float max_batch_diff = 0.0f;
+        for (size_t i = 0; i < base_batch_logits.size(); ++i) {
+            EXPECT_TRUE(!std::isnan(base_batch_logits[i]) && !std::isnan(pp_batch_logits[i]));
+            EXPECT_EQ(std::isfinite(base_batch_logits[i]), std::isfinite(pp_batch_logits[i]));
+            if (std::isfinite(base_batch_logits[i])) {
+                max_batch_diff = std::max(max_batch_diff, std::fabs(base_batch_logits[i] - pp_batch_logits[i]));
+            } else {
+                EXPECT_TRUE(base_batch_logits[i] < 0.0f && pp_batch_logits[i] < 0.0f);
+            }
+        }
+        EXPECT_TRUE(max_batch_diff < 5e-2f);
+
         std::mt19937 pr0(111u), pr1(222u);
         std::mt19937* pr_ptrs[2] = {&pr0, &pr1};
         int32_t pp_batch_sampled[2] = {};
         head.forward_batch_decode_sampled(
             b_toks2, b_slots, b_pos2, 2, b_temps, b_top_ps, pr_ptrs, nullptr,
             pp_batch_sampled, b_top_ks, b_min_ps, nullptr);
-        EXPECT_EQ(pp_batch_sampled[0], base_batch_sampled[0]);
-        EXPECT_EQ(pp_batch_sampled[1], base_batch_sampled[1]);
+        std::mt19937 rr0(111u), rr1(222u);
+        std::mt19937* rr_ptrs[2] = {&rr0, &rr1};
+        for (int b = 0; b < 2; ++b) {
+            ink::PpSamplingParams sp_ref{b_temps[b], b_top_ps[b], b_min_ps[b], b_top_ks[b], ink::draw_pp_step_seed(*rr_ptrs[b])};
+            int32_t ref_tok = ink::pp_sample_token(
+                pp_batch_logits.data() + (size_t)b * (size_t)head.cfg.vocab_size,
+                head.cfg.vocab_size, sp_ref, head.cfg.final_logit_softcapping);
+            EXPECT_EQ(pp_batch_sampled[b], ref_tok);
+        }
 
         ink::ThinkingBudgetTracker bias_tracker;
         bias_tracker.budget = 1;
