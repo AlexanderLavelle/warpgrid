@@ -1585,6 +1585,841 @@ struct QuantMoE {
     }
 };
 
+/** Coalesced 4-per-lane warp-register FWHT-128 with 1/sqrt(128) normalization. */
+__device__ __forceinline__ void fwht_warp_128_f4(
+    float& v0,
+    float& v1,
+    float& v2,
+    float& v3,
+    uint32_t lane) {
+    constexpr float kInvSqrt128 = 0.08838834764831845f;
+    float a0 = v0 + v1;
+    float a1 = v0 - v1;
+    float a2 = v2 + v3;
+    float a3 = v2 - v3;
+    v0 = a0 + a2;
+    v1 = a1 + a3;
+    v2 = a0 - a2;
+    v3 = a1 - a3;
+    #pragma unroll
+    for (uint32_t s = 1u; s < 32u; s <<= 1u) {
+        float p0 = __shfl_xor_sync(0xFFFFFFFFu, v0, s);
+        float p1 = __shfl_xor_sync(0xFFFFFFFFu, v1, s);
+        float p2 = __shfl_xor_sync(0xFFFFFFFFu, v2, s);
+        float p3 = __shfl_xor_sync(0xFFFFFFFFu, v3, s);
+        bool neg = (lane & s) != 0u;
+        v0 = neg ? (p0 - v0) : (v0 + p0);
+        v1 = neg ? (p1 - v1) : (v1 + p1);
+        v2 = neg ? (p2 - v2) : (v2 + p2);
+        v3 = neg ? (p3 - v3) : (v3 + p3);
+    }
+    v0 *= kInvSqrt128;
+    v1 *= kInvSqrt128;
+    v2 *= kInvSqrt128;
+    v3 *= kInvSqrt128;
+}
+
+__device__ __forceinline__ float f16_bits_to_f32(uint16_t h) {
+    return __half2float(__ushort_as_half(h));
+}
+
+__device__ __forceinline__ float4 load_h4_as_f4(const uint16_t* __restrict__ p) {
+    uint2 raw = *reinterpret_cast<const uint2*>(p);
+    float2 lo = __half22float2(*reinterpret_cast<const half2*>(&raw.x));
+    float2 hi = __half22float2(*reinterpret_cast<const half2*>(&raw.y));
+    return make_float4(lo.x, lo.y, hi.x, hi.y);
+}
+
+__device__ __forceinline__ void store_f4_as_h4(__half* __restrict__ p, float v0, float v1, float v2, float v3) {
+    half2 h01 = __floats2half2_rn(v0, v1);
+    half2 h23 = __floats2half2_rn(v2, v3);
+    uint2 packed;
+    packed.x = *reinterpret_cast<const uint32_t*>(&h01);
+    packed.y = *reinterpret_cast<const uint32_t*>(&h23);
+    *reinterpret_cast<uint2*>(p) = packed;
+}
+
+__device__ __forceinline__ uint16_t f32_to_bf16_rn_bits(float f) {
+    uint32_t u = __float_as_uint(f);
+    if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu)) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+
+__device__ __forceinline__ uint32_t pack_bf16_2(float a, float b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __nv_bfloat162 v = __floats2bfloat162_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&v);
+#else
+    return static_cast<uint32_t>(f32_to_bf16_rn_bits(a)) | (static_cast<uint32_t>(f32_to_bf16_rn_bits(b)) << 16);
+#endif
+}
+
+__device__ __forceinline__ void store_f4_as_bf16_4(uint16_t* __restrict__ p, float v0, float v1, float v2, float v3) {
+    uint2 packed;
+    packed.x = pack_bf16_2(v0, v1);
+    packed.y = pack_bf16_2(v2, v3);
+    *reinterpret_cast<uint2*>(p) = packed;
+}
+
+__device__ __forceinline__ float4 load_bf16_4_as_f4(const uint16_t* __restrict__ p) {
+    uint2 raw = *reinterpret_cast<const uint2*>(p);
+    return make_float4(
+        __uint_as_float((raw.x & 0xFFFFu) << 16),
+        __uint_as_float(raw.x & 0xFFFF0000u),
+        __uint_as_float((raw.y & 0xFFFFu) << 16),
+        __uint_as_float(raw.y & 0xFFFF0000u));
+}
+
+__device__ __forceinline__ int4 ld_stream_int4(const int4* p) {
+    int4 v;
+    asm volatile("ld.global.cs.v4.s32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ void mma_m16n8k16_f32_f16(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+template <bool InBf16, bool OutF16>
+__global__ void hadamard128_scale_pre_kernel(
+    const void* __restrict__ x_ptr,
+    const uint16_t* __restrict__ suh,
+    void* __restrict__ xh_ptr,
+    uint32_t M,
+    uint32_t K) {
+    uint32_t warp = threadIdx.x >> 5u;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t m = blockIdx.x * (blockDim.x >> 5u) + warp;
+    uint32_t blk = blockIdx.y;
+    uint32_t k0 = blk * 128u + lane * 4u;
+    if (m >= M || k0 >= K) return;
+    size_t off = static_cast<size_t>(m) * K + k0;
+    float4 xv;
+    if constexpr (InBf16) {
+        xv = load_bf16_4_as_f4(reinterpret_cast<const uint16_t*>(x_ptr) + off);
+    } else {
+        xv = *reinterpret_cast<const float4*>(reinterpret_cast<const float*>(x_ptr) + off);
+    }
+    float4 sv = load_h4_as_f4(suh + k0);
+    float v0 = xv.x * sv.x;
+    float v1 = xv.y * sv.y;
+    float v2 = xv.z * sv.z;
+    float v3 = xv.w * sv.w;
+    fwht_warp_128_f4(v0, v1, v2, v3, lane);
+    if constexpr (OutF16) {
+        store_f4_as_h4(reinterpret_cast<__half*>(xh_ptr) + off, v0, v1, v2, v3);
+    } else {
+        *reinterpret_cast<float4*>(reinterpret_cast<float*>(xh_ptr) + off) = make_float4(v0, v1, v2, v3);
+    }
+}
+
+/** Dispatches coalesced warp-register Hadamard-128 pre-rotation with per-channel FP16 scale. */
+template <bool InBf16, bool OutF16>
+inline void launch_hadamard128_scale_pre(
+    const void* x,
+    const uint16_t* suh_f16,
+    void* xh,
+    uint32_t M,
+    uint32_t K,
+    cudaStream_t stream) {
+    if (M == 0u || K == 0u) return;
+    uint32_t wpb = (M >= 8u) ? 8u : M;
+    dim3 grid((M + wpb - 1u) / wpb, K >> 7u, 1u);
+    hadamard128_scale_pre_kernel<InBf16, OutF16><<<grid, wpb * 32u, 0, stream>>>(x, suh_f16, xh, M, K);
+}
+
+template <bool OutF16>
+__global__ void hadamard128_scale_pre_grouped_kernel(
+    const float* __restrict__ x,
+    const uint16_t* __restrict__ suh,
+    void* __restrict__ xh_ptr,
+    uint32_t M,
+    uint32_t groups,
+    uint32_t K) {
+    uint32_t warp = threadIdx.x >> 5u;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t m = blockIdx.x * (blockDim.x >> 5u) + warp;
+    uint32_t blk = blockIdx.y;
+    uint32_t g = blockIdx.z;
+    uint32_t k0 = blk * 128u + lane * 4u;
+    if (m >= M || g >= groups || k0 >= K) return;
+    size_t row_off = (static_cast<size_t>(m) * groups + g) * K + k0;
+    float4 xv = *reinterpret_cast<const float4*>(x + row_off);
+    float4 sv = load_h4_as_f4(suh + static_cast<size_t>(g) * K + k0);
+    float v0 = xv.x * sv.x;
+    float v1 = xv.y * sv.y;
+    float v2 = xv.z * sv.z;
+    float v3 = xv.w * sv.w;
+    fwht_warp_128_f4(v0, v1, v2, v3, lane);
+    if constexpr (OutF16) {
+        store_f4_as_h4(reinterpret_cast<__half*>(xh_ptr) + row_off, v0, v1, v2, v3);
+    } else {
+        *reinterpret_cast<float4*>(reinterpret_cast<float*>(xh_ptr) + row_off) = make_float4(v0, v1, v2, v3);
+    }
+}
+
+/** Dispatches grouped warp-register Hadamard-128 pre-rotation with per-group FP16 scales. */
+template <bool OutF16>
+inline void launch_hadamard128_scale_pre_grouped(
+    const float* x,
+    const uint16_t* suh_f16,
+    void* xh,
+    uint32_t M,
+    uint32_t groups,
+    uint32_t K,
+    cudaStream_t stream) {
+    if (M == 0u || groups == 0u || K == 0u) return;
+    uint32_t wpb = (M >= 8u) ? 8u : M;
+    dim3 grid((M + wpb - 1u) / wpb, K >> 7u, groups);
+    hadamard128_scale_pre_grouped_kernel<OutF16><<<grid, wpb * 32u, 0, stream>>>(x, suh_f16, xh, M, groups, K);
+}
+
+/** Policy-based 8-warp 16x16 tiled Hadamard-128 GEMV with Split-K and fused post-FWHT-128. */
+template <typename Decoder, int TM, bool ATOMIC_OUT>
+__global__ void quant_h128_gemv_sk_kernel(
+    const float* __restrict__ xh,
+    const uint32_t* __restrict__ tiles,
+    const uint16_t* __restrict__ svh,
+    float* __restrict__ y,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    uint32_t split_k,
+    bool n_major = false) {
+    uint32_t n_blk = blockIdx.x;
+    uint32_t m_base = blockIdx.y * static_cast<uint32_t>(TM);
+    uint32_t sk_id = blockIdx.z;
+    uint32_t warp = threadIdx.x >> 5u;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t tn = n_blk * 8u + warp;
+    uint32_t tiles_n = N >> 4u;
+    uint32_t tiles_k = K >> 4u;
+    if (tn >= tiles_n || m_base >= M) return;
+
+    uint32_t tk_per = (tiles_k + split_k - 1u) / split_k;
+    uint32_t tk_start = sk_id * tk_per;
+    uint32_t tk_end = min(tiles_k, tk_start + tk_per);
+    if (tk_start >= tk_end) return;
+
+    uint32_t r0 = (lane & 3u) << 1u;
+    uint32_t c0 = lane >> 2u;
+    constexpr size_t tile_words = static_cast<size_t>(Decoder::kWordsPerTile);
+
+    float acc0[TM];
+    float acc1[TM];
+    #pragma unroll
+    for (int m = 0; m < TM; ++m) {
+        acc0[m] = 0.0f;
+        acc1[m] = 0.0f;
+    }
+
+    size_t k_stride = n_major ? (8u * tile_words) : (static_cast<size_t>(tiles_n) * tile_words);
+    const uint32_t* tptr = tiles + (n_major ? (((static_cast<size_t>(n_blk) * tiles_k + tk_start) * 8u + warp) * tile_words)
+                                            : ((static_cast<size_t>(tk_start) * tiles_n + tn) * tile_words));
+    for (uint32_t tk = tk_start; tk < tk_end; ++tk, tptr += k_stride) {
+        typename Decoder::TileRegs tr;
+        Decoder::load_tile(tr, tptr, lane);
+        float w0, w1, w2, w3, w4, w5, w6, w7;
+        Decoder::decode_lane8(tr, lane, w0, w1, w2, w3, w4, w5, w6, w7);
+
+        uint32_t kbase = tk << 4u;
+        #pragma unroll
+        for (int m = 0; m < TM; ++m) {
+            if (m_base + static_cast<uint32_t>(m) < M) {
+                const float* xm = xh + static_cast<size_t>(m_base + static_cast<uint32_t>(m)) * K + kbase;
+                float x0 = xm[r0];
+                float x1 = xm[r0 + 1u];
+                float x2 = xm[r0 + 8u];
+                float x3 = xm[r0 + 9u];
+                acc0[m] = fmaf(x0, w0, acc0[m]);
+                acc0[m] = fmaf(x1, w1, acc0[m]);
+                acc0[m] = fmaf(x2, w2, acc0[m]);
+                acc0[m] = fmaf(x3, w3, acc0[m]);
+                acc1[m] = fmaf(x0, w4, acc1[m]);
+                acc1[m] = fmaf(x1, w5, acc1[m]);
+                acc1[m] = fmaf(x2, w6, acc1[m]);
+                acc1[m] = fmaf(x3, w7, acc1[m]);
+            }
+        }
+    }
+
+    __shared__ float smem[TM][128];
+
+    #pragma unroll
+    for (int m = 0; m < TM; ++m) {
+        acc0[m] += __shfl_xor_sync(0xFFFFFFFFu, acc0[m], 1u);
+        acc0[m] += __shfl_xor_sync(0xFFFFFFFFu, acc0[m], 2u);
+        acc1[m] += __shfl_xor_sync(0xFFFFFFFFu, acc1[m], 1u);
+        acc1[m] += __shfl_xor_sync(0xFFFFFFFFu, acc1[m], 2u);
+        if ((lane & 3u) == 0u) {
+            smem[m][warp * 16u + c0] = acc0[m];
+            smem[m][warp * 16u + c0 + 8u] = acc1[m];
+        }
+    }
+    __syncthreads();
+
+    if (warp < static_cast<uint32_t>(TM)) {
+        uint32_t m = warp;
+        if (m_base + m < M) {
+            uint32_t idx = lane * 4u;
+            float v0 = smem[m][idx + 0u];
+            float v1 = smem[m][idx + 1u];
+            float v2 = smem[m][idx + 2u];
+            float v3 = smem[m][idx + 3u];
+            fwht_warp_128_f4(v0, v1, v2, v3, lane);
+            uint32_t n0 = n_blk * 128u + idx;
+            float* ym = y + static_cast<size_t>(m_base + m) * N + n0;
+            float o0 = v0 * f16_bits_to_f32(svh[n0 + 0u]);
+            float o1 = v1 * f16_bits_to_f32(svh[n0 + 1u]);
+            float o2 = v2 * f16_bits_to_f32(svh[n0 + 2u]);
+            float o3 = v3 * f16_bits_to_f32(svh[n0 + 3u]);
+            if constexpr (ATOMIC_OUT) {
+                atomicAdd(&ym[0], o0);
+                atomicAdd(&ym[1], o1);
+                atomicAdd(&ym[2], o2);
+                atomicAdd(&ym[3], o3);
+            } else {
+                ym[0] = o0;
+                ym[1] = o1;
+                ym[2] = o2;
+                ym[3] = o3;
+            }
+        }
+    }
+}
+
+/** Policy-based grouped 16x16 tiled Hadamard-128 GEMV with Split-K. */
+template <typename Decoder>
+__global__ void quant_h128_grouped_gemv_kernel(
+    const float* __restrict__ xh,
+    const uint8_t* __restrict__ tiles_bytes,
+    const uint16_t* __restrict__ svh,
+    float* __restrict__ y,
+    uint32_t M,
+    uint32_t groups,
+    uint32_t N,
+    uint32_t K,
+    uint32_t group_stride_bytes,
+    uint32_t split_k,
+    bool n_major = false) {
+    uint32_t n_blk = blockIdx.x;
+    uint32_t gm = blockIdx.y;
+    uint32_t sk_id = blockIdx.z;
+    uint32_t g = gm % groups;
+    uint32_t m = gm / groups;
+    uint32_t warp = threadIdx.x >> 5u;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t tn = n_blk * 8u + warp;
+    uint32_t tiles_n = N >> 4u;
+    uint32_t tiles_k = K >> 4u;
+    if (tn >= tiles_n || m >= M) return;
+
+    uint32_t tk_per = (tiles_k + split_k - 1u) / split_k;
+    uint32_t tk_start = sk_id * tk_per;
+    uint32_t tk_end = min(tiles_k, tk_start + tk_per);
+    if (tk_start >= tk_end) return;
+
+    const uint32_t* tiles = reinterpret_cast<const uint32_t*>(tiles_bytes + static_cast<size_t>(g) * group_stride_bytes);
+    const float* xm = xh + (static_cast<size_t>(m) * groups + g) * K;
+    const uint16_t* sg = svh + static_cast<size_t>(g) * N;
+
+    uint32_t r0 = (lane & 3u) << 1u;
+    uint32_t c0 = lane >> 2u;
+    constexpr size_t tile_words = static_cast<size_t>(Decoder::kWordsPerTile);
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    size_t k_stride = n_major ? (8u * tile_words) : (static_cast<size_t>(tiles_n) * tile_words);
+    const uint32_t* tptr = tiles + (n_major ? (((static_cast<size_t>(n_blk) * tiles_k + tk_start) * 8u + warp) * tile_words)
+                                            : ((static_cast<size_t>(tk_start) * tiles_n + tn) * tile_words));
+    for (uint32_t tk = tk_start; tk < tk_end; ++tk, tptr += k_stride) {
+        typename Decoder::TileRegs tr;
+        Decoder::load_tile(tr, tptr, lane);
+        float w0, w1, w2, w3, w4, w5, w6, w7;
+        Decoder::decode_lane8(tr, lane, w0, w1, w2, w3, w4, w5, w6, w7);
+        const float* xk = xm + (tk << 4u);
+        float x0 = xk[r0], x1 = xk[r0 + 1u], x2 = xk[r0 + 8u], x3 = xk[r0 + 9u];
+        acc0 = fmaf(x0, w0, acc0);
+        acc0 = fmaf(x1, w1, acc0);
+        acc0 = fmaf(x2, w2, acc0);
+        acc0 = fmaf(x3, w3, acc0);
+        acc1 = fmaf(x0, w4, acc1);
+        acc1 = fmaf(x1, w5, acc1);
+        acc1 = fmaf(x2, w6, acc1);
+        acc1 = fmaf(x3, w7, acc1);
+    }
+
+    __shared__ float smem[128];
+    acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 1u);
+    acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 2u);
+    acc1 += __shfl_xor_sync(0xFFFFFFFFu, acc1, 1u);
+    acc1 += __shfl_xor_sync(0xFFFFFFFFu, acc1, 2u);
+    if ((lane & 3u) == 0u) {
+        smem[warp * 16u + c0] = acc0;
+        smem[warp * 16u + c0 + 8u] = acc1;
+    }
+    __syncthreads();
+
+    if (warp == 0u) {
+        uint32_t idx = lane * 4u;
+        float v0 = smem[idx + 0u], v1 = smem[idx + 1u], v2 = smem[idx + 2u], v3 = smem[idx + 3u];
+        fwht_warp_128_f4(v0, v1, v2, v3, lane);
+        uint32_t n0 = n_blk * 128u + idx;
+        float* ym = y + (static_cast<size_t>(m) * groups + g) * N + n0;
+        float o0 = v0 * f16_bits_to_f32(sg[n0 + 0u]);
+        float o1 = v1 * f16_bits_to_f32(sg[n0 + 1u]);
+        float o2 = v2 * f16_bits_to_f32(sg[n0 + 2u]);
+        float o3 = v3 * f16_bits_to_f32(sg[n0 + 3u]);
+        if (split_k > 1u) {
+            atomicAdd(&ym[0], o0);
+            atomicAdd(&ym[1], o1);
+            atomicAdd(&ym[2], o2);
+            atomicAdd(&ym[3], o3);
+        } else {
+            ym[0] = o0;
+            ym[1] = o1;
+            ym[2] = o2;
+            ym[3] = o3;
+        }
+    }
+}
+
+/** Policy-based 4-warp K-split Tensor Core m16n8k16 GEMV/GEMM core for Hadamard-128 tiles. */
+template <typename Decoder, bool SPLIT_K>
+__device__ __forceinline__ void quant_h128_dense_4w_ksplit_core(
+    const __half* __restrict__ xh_base,
+    uint32_t x_row_stride,
+    const uint32_t* __restrict__ tiles,
+    const uint16_t* __restrict__ svh,
+    float* __restrict__ out_base,
+    uint32_t y_row_stride,
+    size_t sk_stride_elems,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    uint32_t n_blk,
+    uint32_t sk_id,
+    uint32_t split_k,
+    bool n_major = false) {
+    uint32_t tiles_n = N >> 4u;
+    uint32_t tiles_k = K >> 4u;
+    uint32_t tk_per = SPLIT_K ? ((tiles_k + split_k - 1u) / split_k) : tiles_k;
+    uint32_t cta_tk0 = sk_id * tk_per;
+    uint32_t cta_tk1 = min(tiles_k, cta_tk0 + tk_per);
+    if (cta_tk0 >= cta_tk1) return;
+
+    uint32_t warp = threadIdx.x >> 5u;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t gid = lane >> 2u;
+    uint32_t tid = lane & 3u;
+
+    uint32_t cta_ntk = cta_tk1 - cta_tk0;
+    uint32_t w_per = (cta_ntk + 3u) >> 2u;
+    uint32_t w_tk0 = cta_tk0 + warp * w_per;
+    uint32_t w_tk1 = min(cta_tk1, w_tk0 + w_per);
+
+    constexpr uint32_t tile_words = Decoder::kWordsPerTile;
+    constexpr uint32_t blk_int4 = (8u * tile_words) >> 2u;
+    constexpr uint32_t N_PASS = (blk_int4 + 31u) >> 5u;
+    size_t k_stride_int4 = n_major ? static_cast<size_t>(blk_int4) : ((static_cast<size_t>(tiles_n) * tile_words) >> 2u);
+
+    __shared__ union {
+        alignas(16) uint32_t w_smem[4][8u * tile_words];
+        float red_smem[4][8][128];
+    } sm;
+    uint32_t* my_w = sm.w_smem[warp];
+    int4* my_w4 = reinterpret_cast<int4*>(my_w);
+
+    float c0[8][2];
+    float c1[8][2];
+    #pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+        c0[nt][0] = 0.0f;
+        c0[nt][1] = 0.0f;
+        c1[nt][0] = 0.0f;
+        c1[nt][1] = 0.0f;
+    }
+
+    if (w_tk0 < w_tk1) {
+        const int4* g_ptr = reinterpret_cast<const int4*>(
+            tiles + (n_major ? ((static_cast<size_t>(n_blk) * tiles_k + w_tk0) * 8u * tile_words)
+                             : ((static_cast<size_t>(w_tk0) * tiles_n + n_blk * 8u) * tile_words)));
+        int4 cur[N_PASS];
+        #pragma unroll
+        for (uint32_t p = 0u; p < N_PASS; ++p) {
+            uint32_t idx4 = p * 32u + lane;
+            if (idx4 < blk_int4) cur[p] = ld_stream_int4(g_ptr + idx4);
+        }
+        for (uint32_t tk = w_tk0; tk < w_tk1; ++tk) {
+            #pragma unroll
+            for (uint32_t p = 0u; p < N_PASS; ++p) {
+                uint32_t idx4 = p * 32u + lane;
+                if (idx4 < blk_int4) my_w4[idx4] = cur[p];
+            }
+            __syncwarp();
+            g_ptr += k_stride_int4;
+            if (tk + 1u < w_tk1) {
+                #pragma unroll
+                for (uint32_t p = 0u; p < N_PASS; ++p) {
+                    uint32_t idx4 = p * 32u + lane;
+                    if (idx4 < blk_int4) cur[p] = ld_stream_int4(g_ptr + idx4);
+                }
+            }
+            uint32_t kbase = tk << 4u;
+            uint32_t a0 = 0u, a2 = 0u;
+            if (gid < M) {
+                const __half* xp0 = xh_base + static_cast<size_t>(gid) * x_row_stride + kbase;
+                a0 = __ldg(reinterpret_cast<const uint32_t*>(xp0 + tid * 2u));
+                a2 = __ldg(reinterpret_cast<const uint32_t*>(xp0 + tid * 2u + 8u));
+            }
+            #pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                const uint32_t* tp = my_w + static_cast<uint32_t>(nt) * tile_words;
+                uint32_t b00, b01, b10, b11;
+                Decoder::decode_lane8_h2_smem(tp, lane, b00, b01, b10, b11);
+                float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+                mma_m16n8k16_f32_f16(c0[nt][0], c0[nt][1], d0, d1, a0, 0u, a2, 0u, b00, b01);
+                mma_m16n8k16_f32_f16(c1[nt][0], c1[nt][1], d2, d3, a0, 0u, a2, 0u, b10, b11);
+            }
+            __syncwarp();
+        }
+    }
+
+    __syncthreads();
+    if (gid < M) {
+        #pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            uint32_t n_off = static_cast<uint32_t>(nt) * 16u;
+            sm.red_smem[warp][gid][n_off + tid * 2u + 0u] = c0[nt][0];
+            sm.red_smem[warp][gid][n_off + tid * 2u + 1u] = c0[nt][1];
+            sm.red_smem[warp][gid][n_off + 8u + tid * 2u + 0u] = c1[nt][0];
+            sm.red_smem[warp][gid][n_off + 8u + tid * 2u + 1u] = c1[nt][1];
+        }
+    }
+    __syncthreads();
+
+    uint32_t idx = lane * 4u;
+    float4 sv = load_h4_as_f4(svh + n_blk * 128u + idx);
+    size_t sk_off = SPLIT_K ? (static_cast<size_t>(sk_id) * sk_stride_elems) : 0u;
+    for (uint32_t r = warp; r < M; r += 4u) {
+        float v0 = (sm.red_smem[0][r][idx + 0u] + sm.red_smem[1][r][idx + 0u]) + (sm.red_smem[2][r][idx + 0u] + sm.red_smem[3][r][idx + 0u]);
+        float v1 = (sm.red_smem[0][r][idx + 1u] + sm.red_smem[1][r][idx + 1u]) + (sm.red_smem[2][r][idx + 1u] + sm.red_smem[3][r][idx + 1u]);
+        float v2 = (sm.red_smem[0][r][idx + 2u] + sm.red_smem[1][r][idx + 2u]) + (sm.red_smem[2][r][idx + 2u] + sm.red_smem[3][r][idx + 2u]);
+        float v3 = (sm.red_smem[0][r][idx + 3u] + sm.red_smem[1][r][idx + 3u]) + (sm.red_smem[2][r][idx + 3u] + sm.red_smem[3][r][idx + 3u]);
+        fwht_warp_128_f4(v0, v1, v2, v3, lane);
+        v0 *= sv.x;
+        v1 *= sv.y;
+        v2 *= sv.z;
+        v3 *= sv.w;
+        float* dst = out_base + sk_off + static_cast<size_t>(r) * y_row_stride + n_blk * 128u + idx;
+        *reinterpret_cast<float4*>(dst) = make_float4(v0, v1, v2, v3);
+    }
+}
+
+template <typename Decoder, bool SPLIT_K>
+__global__ __launch_bounds__(128, 4) void quant_h128_dense_4w_ksplit_kernel(
+    const __half* __restrict__ xh,
+    const uint32_t* __restrict__ tiles,
+    const uint16_t* __restrict__ svh,
+    float* __restrict__ out,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    uint32_t split_k,
+    bool n_major = false) {
+    quant_h128_dense_4w_ksplit_core<Decoder, SPLIT_K>(
+        xh, K, tiles, svh, out, N, static_cast<size_t>(M) * static_cast<size_t>(N),
+        M, N, K, blockIdx.x, SPLIT_K ? blockIdx.z : 0u, split_k, n_major);
+}
+
+template <typename Decoder, bool SPLIT_K>
+__global__ __launch_bounds__(128, 4) void quant_h128_dual_gemm_4w_ksplit_kernel(
+    const __half* __restrict__ xh_g,
+    const __half* __restrict__ xh_u,
+    const uint32_t* __restrict__ tg,
+    const uint32_t* __restrict__ tu,
+    const uint16_t* __restrict__ svg,
+    const uint16_t* __restrict__ svu,
+    float* __restrict__ yg,
+    float* __restrict__ yu,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    uint32_t split_k,
+    bool n_major = false) {
+    bool is_u = (blockIdx.y & 1u) != 0u;
+    quant_h128_dense_4w_ksplit_core<Decoder, SPLIT_K>(
+        is_u ? xh_u : xh_g, K, is_u ? tu : tg, is_u ? svu : svg,
+        is_u ? yu : yg, N, static_cast<size_t>(M) * static_cast<size_t>(N),
+        M, N, K, blockIdx.x, SPLIT_K ? blockIdx.z : 0u, split_k, n_major);
+}
+
+template <typename Decoder, bool SPLIT_K>
+__global__ __launch_bounds__(128, 4) void quant_h128_dual_dense_4w_ksplit_kernel(
+    const __half* __restrict__ xh_a,
+    const __half* __restrict__ xh_b,
+    const uint32_t* __restrict__ ta,
+    const uint32_t* __restrict__ tb,
+    const uint16_t* __restrict__ sva,
+    const uint16_t* __restrict__ svb,
+    float* __restrict__ ya,
+    float* __restrict__ yb,
+    uint32_t M,
+    uint32_t N_a,
+    uint32_t N_b,
+    uint32_t K,
+    uint32_t split_k,
+    bool n_major = false) {
+    uint32_t n_blk_a = N_a >> 7u;
+    bool is_b = (blockIdx.x >= n_blk_a);
+    uint32_t n_blk = is_b ? (blockIdx.x - n_blk_a) : blockIdx.x;
+    uint32_t N_use = is_b ? N_b : N_a;
+    quant_h128_dense_4w_ksplit_core<Decoder, SPLIT_K>(
+        is_b ? xh_b : xh_a, K, is_b ? tb : ta, is_b ? svb : sva,
+        is_b ? yb : ya, N_use, static_cast<size_t>(M) * static_cast<size_t>(N_use),
+        M, N_use, K, n_blk, SPLIT_K ? blockIdx.z : 0u, split_k, n_major);
+}
+
+template <typename Decoder, bool SPLIT_K>
+__global__ __launch_bounds__(128, 4) void quant_h128_grouped_4w_ksplit_kernel(
+    const __half* __restrict__ xh,
+    const uint8_t* __restrict__ tiles_bytes,
+    const uint16_t* __restrict__ svh,
+    float* __restrict__ out,
+    uint32_t M,
+    uint32_t groups,
+    uint32_t N,
+    uint32_t K,
+    uint32_t group_stride_bytes,
+    uint32_t split_k,
+    bool n_major = false) {
+    uint32_t g = blockIdx.y;
+    const uint32_t* tiles = reinterpret_cast<const uint32_t*>(tiles_bytes + static_cast<size_t>(g) * group_stride_bytes);
+    quant_h128_dense_4w_ksplit_core<Decoder, SPLIT_K>(
+        xh + static_cast<size_t>(g) * K, groups * K, tiles, svh + static_cast<size_t>(g) * N,
+        out + static_cast<size_t>(g) * N, groups * N, static_cast<size_t>(M) * static_cast<size_t>(groups) * static_cast<size_t>(N),
+        M, N, K, blockIdx.x, SPLIT_K ? blockIdx.z : 0u, split_k, n_major);
+}
+
+__device__ __forceinline__ float quant_h128_swiglu_elem(float g, float u, float clamp) {
+    if (clamp > 0.0f) {
+        g = fminf(g, clamp);
+        u = fmaxf(fminf(u, clamp), -clamp);
+    }
+    return (g / (1.0f + expf(-g))) * u;
+}
+
+/** Policy-based fused MoE gate+up+SwiGLU kernel for Hadamard-128 tiled decoders. */
+template <typename DecoderG, typename DecoderU>
+__global__ void quant_h128_moe_gate_up_swiglu_kernel(
+    const float* __restrict__ xh_g,
+    const float* __restrict__ xh_u,
+    const uint8_t* __restrict__ g_bytes,
+    const uint16_t* __restrict__ g_svh,
+    uint32_t g_stride,
+    const uint8_t* __restrict__ u_bytes,
+    const uint16_t* __restrict__ u_svh,
+    uint32_t u_stride,
+    const int32_t* __restrict__ topk_ids,
+    float* __restrict__ out_act,
+    uint32_t T,
+    uint32_t top_k,
+    uint32_t N,
+    uint32_t K,
+    uint32_t e_start,
+    uint32_t e_count,
+    float clamp) {
+    uint32_t n_blk = blockIdx.x;
+    uint32_t slot = blockIdx.y;
+    uint32_t warp = threadIdx.x >> 5u;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t tn = n_blk * 8u + warp;
+    uint32_t tiles_n = N >> 4u;
+    uint32_t tiles_k = K >> 4u;
+    if (tn >= tiles_n || slot >= T * top_k) return;
+
+    int32_t e = topk_ids[slot];
+    if (e < static_cast<int32_t>(e_start) || e >= static_cast<int32_t>(e_start + e_count)) return;
+    uint32_t le = static_cast<uint32_t>(e) - e_start;
+
+    const uint32_t* g_ptr = reinterpret_cast<const uint32_t*>(g_bytes + static_cast<size_t>(le) * g_stride);
+    const uint32_t* u_ptr = reinterpret_cast<const uint32_t*>(u_bytes + static_cast<size_t>(le) * u_stride);
+    const float* xg = xh_g + static_cast<size_t>(slot) * K;
+    const float* xu = xh_u + static_cast<size_t>(slot) * K;
+
+    uint32_t r0 = (lane & 3u) << 1u;
+    uint32_t c0 = lane >> 2u;
+    constexpr size_t g_words = static_cast<size_t>(DecoderG::kWordsPerTile);
+    constexpr size_t u_words = static_cast<size_t>(DecoderU::kWordsPerTile);
+
+    float ga0 = 0.0f, ga1 = 0.0f, ua0 = 0.0f, ua1 = 0.0f;
+    for (uint32_t tk = 0u; tk < tiles_k; ++tk) {
+        size_t tile_idx = static_cast<size_t>(tk) * tiles_n + tn;
+        typename DecoderG::TileRegs trg;
+        DecoderG::load_tile(trg, g_ptr + tile_idx * g_words, lane);
+        float w0, w1, w2, w3, w4, w5, w6, w7;
+        DecoderG::decode_lane8(trg, lane, w0, w1, w2, w3, w4, w5, w6, w7);
+        const float* xgk = xg + (tk << 4u);
+        float gx0 = xgk[r0], gx1 = xgk[r0 + 1u], gx2 = xgk[r0 + 8u], gx3 = xgk[r0 + 9u];
+        ga0 = fmaf(gx0, w0, ga0);
+        ga0 = fmaf(gx1, w1, ga0);
+        ga0 = fmaf(gx2, w2, ga0);
+        ga0 = fmaf(gx3, w3, ga0);
+        ga1 = fmaf(gx0, w4, ga1);
+        ga1 = fmaf(gx1, w5, ga1);
+        ga1 = fmaf(gx2, w6, ga1);
+        ga1 = fmaf(gx3, w7, ga1);
+
+        typename DecoderU::TileRegs tru;
+        DecoderU::load_tile(tru, u_ptr + tile_idx * u_words, lane);
+        DecoderU::decode_lane8(tru, lane, w0, w1, w2, w3, w4, w5, w6, w7);
+        const float* xuk = xu + (tk << 4u);
+        float ux0 = xuk[r0], ux1 = xuk[r0 + 1u], ux2 = xuk[r0 + 8u], ux3 = xuk[r0 + 9u];
+        ua0 = fmaf(ux0, w0, ua0);
+        ua0 = fmaf(ux1, w1, ua0);
+        ua0 = fmaf(ux2, w2, ua0);
+        ua0 = fmaf(ux3, w3, ua0);
+        ua1 = fmaf(ux0, w4, ua1);
+        ua1 = fmaf(ux1, w5, ua1);
+        ua1 = fmaf(ux2, w6, ua1);
+        ua1 = fmaf(ux3, w7, ua1);
+    }
+
+    __shared__ float smem_g[128];
+    __shared__ float smem_u[128];
+    ga0 += __shfl_xor_sync(0xFFFFFFFFu, ga0, 1u);
+    ga0 += __shfl_xor_sync(0xFFFFFFFFu, ga0, 2u);
+    ga1 += __shfl_xor_sync(0xFFFFFFFFu, ga1, 1u);
+    ga1 += __shfl_xor_sync(0xFFFFFFFFu, ga1, 2u);
+    ua0 += __shfl_xor_sync(0xFFFFFFFFu, ua0, 1u);
+    ua0 += __shfl_xor_sync(0xFFFFFFFFu, ua0, 2u);
+    ua1 += __shfl_xor_sync(0xFFFFFFFFu, ua1, 1u);
+    ua1 += __shfl_xor_sync(0xFFFFFFFFu, ua1, 2u);
+    if ((lane & 3u) == 0u) {
+        smem_g[warp * 16u + c0] = ga0;
+        smem_g[warp * 16u + c0 + 8u] = ga1;
+        smem_u[warp * 16u + c0] = ua0;
+        smem_u[warp * 16u + c0 + 8u] = ua1;
+    }
+    __syncthreads();
+
+    if (warp == 0u) {
+        uint32_t idx = lane * 4u;
+        float g0 = smem_g[idx + 0u], g1 = smem_g[idx + 1u], g2 = smem_g[idx + 2u], g3 = smem_g[idx + 3u];
+        float u0 = smem_u[idx + 0u], u1 = smem_u[idx + 1u], u2 = smem_u[idx + 2u], u3 = smem_u[idx + 3u];
+        fwht_warp_128_f4(g0, g1, g2, g3, lane);
+        fwht_warp_128_f4(u0, u1, u2, u3, lane);
+        uint32_t n0 = n_blk * 128u + idx;
+        const uint16_t* gs = g_svh + static_cast<size_t>(le) * N + n0;
+        const uint16_t* us = u_svh + static_cast<size_t>(le) * N + n0;
+        float* oa = out_act + static_cast<size_t>(slot) * N + n0;
+        oa[0] = quant_h128_swiglu_elem(g0 * f16_bits_to_f32(gs[0]), u0 * f16_bits_to_f32(us[0]), clamp);
+        oa[1] = quant_h128_swiglu_elem(g1 * f16_bits_to_f32(gs[1]), u1 * f16_bits_to_f32(us[1]), clamp);
+        oa[2] = quant_h128_swiglu_elem(g2 * f16_bits_to_f32(gs[2]), u2 * f16_bits_to_f32(us[2]), clamp);
+        oa[3] = quant_h128_swiglu_elem(g3 * f16_bits_to_f32(gs[3]), u3 * f16_bits_to_f32(us[3]), clamp);
+    }
+}
+
+/** Policy-based MoE down projection + weighted accumulation for Hadamard-128 tiled decoders. */
+template <typename Decoder>
+__global__ void quant_h128_moe_down_accum_kernel(
+    const float* __restrict__ xh,
+    const uint8_t* __restrict__ d_bytes,
+    const uint16_t* __restrict__ d_svh,
+    uint32_t d_stride,
+    const int32_t* __restrict__ topk_ids,
+    const float* __restrict__ topk_w,
+    float* __restrict__ out_hidden,
+    uint32_t T,
+    uint32_t top_k,
+    uint32_t N,
+    uint32_t K,
+    uint32_t e_start,
+    uint32_t e_count,
+    uint32_t split_k) {
+    uint32_t n_blk = blockIdx.x;
+    uint32_t slot = blockIdx.y;
+    uint32_t sk_id = blockIdx.z;
+    uint32_t warp = threadIdx.x >> 5u;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t tn = n_blk * 8u + warp;
+    uint32_t tiles_n = N >> 4u;
+    uint32_t tiles_k = K >> 4u;
+    if (tn >= tiles_n || slot >= T * top_k) return;
+
+    int32_t e = topk_ids[slot];
+    if (e < static_cast<int32_t>(e_start) || e >= static_cast<int32_t>(e_start + e_count)) return;
+    uint32_t le = static_cast<uint32_t>(e) - e_start;
+    uint32_t t = slot / top_k;
+    float rw = topk_w[slot];
+
+    uint32_t tk_per = (tiles_k + split_k - 1u) / split_k;
+    uint32_t tk_start = sk_id * tk_per;
+    uint32_t tk_end = min(tiles_k, tk_start + tk_per);
+    if (tk_start >= tk_end) return;
+
+    const uint32_t* d_ptr = reinterpret_cast<const uint32_t*>(d_bytes + static_cast<size_t>(le) * d_stride);
+    const float* xm = xh + static_cast<size_t>(slot) * K;
+
+    uint32_t r0 = (lane & 3u) << 1u;
+    uint32_t c0 = lane >> 2u;
+    constexpr size_t tile_words = static_cast<size_t>(Decoder::kWordsPerTile);
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    for (uint32_t tk = tk_start; tk < tk_end; ++tk) {
+        const uint32_t* tptr = d_ptr + (static_cast<size_t>(tk) * tiles_n + tn) * tile_words;
+        typename Decoder::TileRegs tr;
+        Decoder::load_tile(tr, tptr, lane);
+        float w0, w1, w2, w3, w4, w5, w6, w7;
+        Decoder::decode_lane8(tr, lane, w0, w1, w2, w3, w4, w5, w6, w7);
+        const float* xk = xm + (tk << 4u);
+        float x0 = xk[r0], x1 = xk[r0 + 1u], x2 = xk[r0 + 8u], x3 = xk[r0 + 9u];
+        acc0 = fmaf(x0, w0, acc0);
+        acc0 = fmaf(x1, w1, acc0);
+        acc0 = fmaf(x2, w2, acc0);
+        acc0 = fmaf(x3, w3, acc0);
+        acc1 = fmaf(x0, w4, acc1);
+        acc1 = fmaf(x1, w5, acc1);
+        acc1 = fmaf(x2, w6, acc1);
+        acc1 = fmaf(x3, w7, acc1);
+    }
+
+    __shared__ float smem[128];
+    acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 1u);
+    acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 2u);
+    acc1 += __shfl_xor_sync(0xFFFFFFFFu, acc1, 1u);
+    acc1 += __shfl_xor_sync(0xFFFFFFFFu, acc1, 2u);
+    if ((lane & 3u) == 0u) {
+        smem[warp * 16u + c0] = acc0;
+        smem[warp * 16u + c0 + 8u] = acc1;
+    }
+    __syncthreads();
+
+    if (warp == 0u) {
+        uint32_t idx = lane * 4u;
+        float v0 = smem[idx + 0u], v1 = smem[idx + 1u], v2 = smem[idx + 2u], v3 = smem[idx + 3u];
+        fwht_warp_128_f4(v0, v1, v2, v3, lane);
+        uint32_t n0 = n_blk * 128u + idx;
+        const uint16_t* ds = d_svh + static_cast<size_t>(le) * N + n0;
+        float* oh = out_hidden + static_cast<size_t>(t) * N + n0;
+        atomicAdd(&oh[0], rw * v0 * f16_bits_to_f32(ds[0]));
+        atomicAdd(&oh[1], rw * v1 * f16_bits_to_f32(ds[1]));
+        atomicAdd(&oh[2], rw * v2 * f16_bits_to_f32(ds[2]));
+        atomicAdd(&oh[3], rw * v3 * f16_bits_to_f32(ds[3]));
+    }
+}
+
 }
 }
 #endif
