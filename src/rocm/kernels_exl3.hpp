@@ -1,9 +1,200 @@
 #pragma once
+#include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 #include <cstdint>
 
 namespace ink {
 namespace rocm_exl3 {
+
+#if defined(__HIPCC__)
+
+__device__ __forceinline__ __half2 exl3_decode_mul1_pair(uint32_t w0, uint32_t w1) {
+    const uint32_t x0 = w0 * 0x83DCD12Du;
+    const uint32_t x1 = w1 * 0x83DCD12Du;
+#if defined(__gfx950__) || defined(__gfx942__) || defined(__gfx1100__) || defined(__gfx1101__) || \
+    defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || \
+    defined(__gfx1200__) || defined(__gfx1201__)
+    uint32_t sum0, sum1;
+    asm("v_sad_u8 %0, %1, 0, %2" : "=v"(sum0) : "v"(x0), "s"(0x6400u));
+    asm("v_sad_u8 %0, %1, 0, %2" : "=v"(sum1) : "v"(x1), "s"(0x6400u));
+#else
+    const uint32_t sum0 = (x0 & 0xffu) + ((x0 >> 8) & 0xffu) + ((x0 >> 16) & 0xffu) + (x0 >> 24) + 0x6400u;
+    const uint32_t sum1 = (x1 & 0xffu) + ((x1 >> 8) & 0xffu) + ((x1 >> 16) & 0xffu) + (x1 >> 24) + 0x6400u;
+#endif
+    const __half2 k_inv = __half2half2(__ushort_as_half(0x1eee));
+    const __half2 k_bias = __half2half2(__ushort_as_half(0xc931));
+    return __hfma2(__halves2half2(__ushort_as_half(static_cast<uint16_t>(sum0)),
+                                  __ushort_as_half(static_cast<uint16_t>(sum1))),
+                   k_inv, k_bias);
+}
+
+template <int OFF>
+__device__ __forceinline__ uint32_t exl3_ext_const_bit(uint32_t u0, uint32_t u1, uint32_t u2) {
+    if constexpr (OFF == 0) {
+        return u0 >> 16;
+    } else if constexpr (OFF <= 16) {
+        return (u0 >> (16 - OFF)) & 0xffffu;
+    } else if constexpr (OFF < 32) {
+        return ((u0 << (OFF - 16)) | (u1 >> (48 - OFF))) & 0xffffu;
+    } else if constexpr (OFF == 32) {
+        return u1 >> 16;
+    } else if constexpr (OFF <= 48) {
+        return (u1 >> (48 - OFF)) & 0xffffu;
+    } else if constexpr (OFF < 64) {
+        return ((u1 << (OFF - 48)) | (u2 >> (80 - OFF))) & 0xffffu;
+    } else {
+        return (u2 >> (80 - OFF)) & 0xffffu;
+    }
+}
+
+/**
+ * Policy-compatible EXL3 16x16 QTIP/MCG trellis decoder for rocm_quant Tile16-F16 skeletons.
+ */
+template <int BITS_X2>
+struct Exl3TrellisDecoder {
+    static constexpr uint32_t kTileWords = static_cast<uint32_t>(BITS_X2 * 4);
+
+    struct RawTile {
+        uint32_t rw0;
+        uint32_t rw1;
+    };
+
+    struct Plan {
+        static constexpr int kBaseOff = (257 * BITS_X2) >> 1;
+        static constexpr int kO1 = ((258 * BITS_X2) >> 1) - kBaseOff;
+        static constexpr int kO2 = ((259 * BITS_X2) >> 1) - kBaseOff;
+        static constexpr int kO3 = ((260 * BITS_X2) >> 1) - kBaseOff;
+        static constexpr int kO4 = ((261 * BITS_X2) >> 1) - kBaseOff;
+        static constexpr int kO5 = ((262 * BITS_X2) >> 1) - kBaseOff;
+        static constexpr int kO6 = ((263 * BITS_X2) >> 1) - kBaseOff;
+        static constexpr int kO7 = ((264 * BITS_X2) >> 1) - kBaseOff;
+
+        uint32_t align;
+        uint32_t inv;
+        uint32_t w0i;
+        uint32_t w1i;
+        uint32_t w2i;
+        uint32_t w3i;
+
+        __device__ __forceinline__ explicit Plan(uint32_t lane) {
+            const uint32_t b0 = (((lane * 8u + 257u) * static_cast<uint32_t>(BITS_X2)) >> 1) - 16u;
+            const uint32_t i0 = b0 >> 5;
+            align = b0 & 31u;
+            inv = (32u - align) & 31u;
+            w0i = i0 % kTileWords;
+            w1i = (i0 + 1u) % kTileWords;
+            w2i = (i0 + 2u) % kTileWords;
+            w3i = (i0 + 3u) % kTileWords;
+        }
+
+        __device__ __forceinline__ RawTile load_raw(const uint32_t* __restrict__ ptr, uint32_t lane) const {
+            RawTile raw{};
+            if constexpr (BITS_X2 <= 8) {
+                raw.rw0 = (lane < kTileWords) ? ptr[lane] : 0u;
+                raw.rw1 = 0u;
+            } else {
+                raw.rw0 = ptr[lane];
+                raw.rw1 = (lane + 32u < kTileWords) ? ptr[lane + 32u] : 0u;
+            }
+            return raw;
+        }
+
+        __device__ __forceinline__ void unpack_aligned_u96(const RawTile& raw,
+                                                           uint32_t& u0, uint32_t& u1, uint32_t& u2) const {
+            uint32_t a0, a1, a2, a3;
+            if constexpr (BITS_X2 <= 8) {
+                a0 = __shfl(raw.rw0, static_cast<int>(w0i), 32);
+                a1 = __shfl(raw.rw0, static_cast<int>(w1i), 32);
+                a2 = __shfl(raw.rw0, static_cast<int>(w2i), 32);
+                a3 = 0u;
+            } else if constexpr (BITS_X2 <= 13) {
+                const uint32_t lo0 = __shfl(raw.rw0, static_cast<int>(w0i & 31u), 32);
+                const uint32_t hi0 = __shfl(raw.rw1, static_cast<int>(w0i & 31u), 32);
+                const uint32_t lo1 = __shfl(raw.rw0, static_cast<int>(w1i & 31u), 32);
+                const uint32_t hi1 = __shfl(raw.rw1, static_cast<int>(w1i & 31u), 32);
+                const uint32_t lo2 = __shfl(raw.rw0, static_cast<int>(w2i & 31u), 32);
+                const uint32_t hi2 = __shfl(raw.rw1, static_cast<int>(w2i & 31u), 32);
+                a0 = (w0i < 32u) ? lo0 : hi0;
+                a1 = (w1i < 32u) ? lo1 : hi1;
+                a2 = (w2i < 32u) ? lo2 : hi2;
+                a3 = 0u;
+            } else {
+                const uint32_t lo0 = __shfl(raw.rw0, static_cast<int>(w0i & 31u), 32);
+                const uint32_t hi0 = __shfl(raw.rw1, static_cast<int>(w0i & 31u), 32);
+                const uint32_t lo1 = __shfl(raw.rw0, static_cast<int>(w1i & 31u), 32);
+                const uint32_t hi1 = __shfl(raw.rw1, static_cast<int>(w1i & 31u), 32);
+                const uint32_t lo2 = __shfl(raw.rw0, static_cast<int>(w2i & 31u), 32);
+                const uint32_t hi2 = __shfl(raw.rw1, static_cast<int>(w2i & 31u), 32);
+                const uint32_t lo3 = __shfl(raw.rw0, static_cast<int>(w3i & 31u), 32);
+                const uint32_t hi3 = __shfl(raw.rw1, static_cast<int>(w3i & 31u), 32);
+                a0 = (w0i < 32u) ? lo0 : hi0;
+                a1 = (w1i < 32u) ? lo1 : hi1;
+                a2 = (w2i < 32u) ? lo2 : hi2;
+                a3 = (w3i < 32u) ? lo3 : hi3;
+            }
+            u0 = (align == 0u) ? a0 : ((a0 << align) | (a1 >> inv));
+            u1 = (align == 0u) ? a1 : ((a1 << align) | (a2 >> inv));
+            u2 = 0u;
+            if constexpr (BITS_X2 >= 14) {
+                u2 = (align == 0u) ? a2 : ((a2 << align) | (a3 >> inv));
+            }
+        }
+
+        __device__ __forceinline__ void decode_h2(const RawTile& raw, uint32_t lane,
+                                                  __half2& h01, __half2& h23,
+                                                  __half2& h45, __half2& h67) const {
+            (void)lane;
+            uint32_t u0, u1, u2;
+            unpack_aligned_u96(raw, u0, u1, u2);
+            h01 = exl3_decode_mul1_pair(u0 >> 16, exl3_ext_const_bit<kO1>(u0, u1, u2));
+            h23 = exl3_decode_mul1_pair(exl3_ext_const_bit<kO2>(u0, u1, u2), exl3_ext_const_bit<kO3>(u0, u1, u2));
+            h45 = exl3_decode_mul1_pair(exl3_ext_const_bit<kO4>(u0, u1, u2), exl3_ext_const_bit<kO5>(u0, u1, u2));
+            h67 = exl3_decode_mul1_pair(exl3_ext_const_bit<kO6>(u0, u1, u2), exl3_ext_const_bit<kO7>(u0, u1, u2));
+        }
+
+        __device__ __forceinline__ void decode_dot_f4(const RawTile& raw, uint32_t lane,
+                                                      float2 x01, float2 x23,
+                                                      float& acc0, float& acc1) const {
+            (void)lane;
+            uint32_t u0, u1, u2;
+            unpack_aligned_u96(raw, u0, u1, u2);
+            float2 f01 = __half22float2(exl3_decode_mul1_pair(u0 >> 16, exl3_ext_const_bit<kO1>(u0, u1, u2)));
+            float2 f23 = __half22float2(exl3_decode_mul1_pair(exl3_ext_const_bit<kO2>(u0, u1, u2), exl3_ext_const_bit<kO3>(u0, u1, u2)));
+            acc0 = fmaf(x01.x, f01.x, acc0);
+            acc0 = fmaf(x01.y, f01.y, acc0);
+            acc0 = fmaf(x23.x, f23.x, acc0);
+            acc0 = fmaf(x23.y, f23.y, acc0);
+
+            f01 = __half22float2(exl3_decode_mul1_pair(exl3_ext_const_bit<kO4>(u0, u1, u2), exl3_ext_const_bit<kO5>(u0, u1, u2)));
+            f23 = __half22float2(exl3_decode_mul1_pair(exl3_ext_const_bit<kO6>(u0, u1, u2), exl3_ext_const_bit<kO7>(u0, u1, u2)));
+            acc1 = fmaf(x01.x, f01.x, acc1);
+            acc1 = fmaf(x01.y, f01.y, acc1);
+            acc1 = fmaf(x23.x, f23.x, acc1);
+            acc1 = fmaf(x23.y, f23.y, acc1);
+        }
+
+        __device__ __forceinline__ void decode_f4(const RawTile& raw, uint32_t lane,
+                                                  float& d0, float& d1, float& d2, float& d3,
+                                                  float& e0, float& e1, float& e2, float& e3) const {
+            __half2 h01, h23, h45, h67;
+            decode_h2(raw, lane, h01, h23, h45, h67);
+            const float2 f01 = __half22float2(h01);
+            const float2 f23 = __half22float2(h23);
+            const float2 f45 = __half22float2(h45);
+            const float2 f67 = __half22float2(h67);
+            d0 = f01.x;
+            d1 = f01.y;
+            d2 = f23.x;
+            d3 = f23.y;
+            e0 = f45.x;
+            e1 = f45.y;
+            e2 = f67.x;
+            e3 = f67.y;
+        }
+    };
+};
+
+#endif
 
 struct Exl3FoldedShexp {
     const uint8_t* gate_trellis = nullptr;

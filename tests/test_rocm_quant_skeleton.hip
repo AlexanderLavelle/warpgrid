@@ -1,5 +1,7 @@
+#include "exl3_math.hpp"
 #include "fitq_format.hpp"
 #include "models/qwen4/fitq_weights.hpp"
+#include "rocm/kernels_exl3.hpp"
 #include "rocm/kernels_fitq.hpp"
 #include "rocm/quant_skeleton.hpp"
 #include <hip/hip_bf16.h>
@@ -687,6 +689,180 @@ void test_fitq_qwen4_moe_mixed_codes() {
     check_true("fitq_qwen4_moe_mixed_codes_parity", all_ok);
 }
 
+template <int BITS_X2>
+bool verify_exl3_skeleton_bitrate(std::mt19937& rng) {
+    using Decoder = ink::rocm_exl3::Exl3TrellisDecoder<BITS_X2>;
+    std::uniform_real_distribution<float> dist_x(-0.5f, 0.5f);
+    std::uniform_real_distribution<float> dist_s(-1.0f, 1.0f);
+
+    const uint32_t M = 3u;
+    const uint32_t N = 256u;
+    const uint32_t K = 256u;
+    const uint32_t tiles_k = K >> 4u;
+    const uint32_t tiles_n = N >> 4u;
+    const size_t tile_words = static_cast<size_t>(BITS_X2) * 4u;
+
+    std::vector<float> h_x(static_cast<size_t>(M) * K);
+    for (float& v : h_x) v = dist_x(rng);
+    std::vector<uint16_t> h_suh(K);
+    std::vector<uint16_t> h_svh(N);
+    for (uint16_t& s : h_suh) s = float_to_f16_bits(dist_s(rng) >= 0.0f ? 1.0f : -1.0f);
+    for (uint16_t& s : h_svh) s = float_to_f16_bits(dist_s(rng) >= 0.0f ? 0.5f : -0.5f);
+
+    std::vector<uint32_t> h_trellis_km(static_cast<size_t>(tiles_k) * tiles_n * tile_words);
+    for (uint32_t& w : h_trellis_km) w = rng();
+
+    std::vector<uint8_t> h_trellis_nm_bytes(h_trellis_km.size() * sizeof(uint32_t));
+    std::memcpy(h_trellis_nm_bytes.data(), h_trellis_km.data(), h_trellis_nm_bytes.size());
+    ink::exl3_repack_trellis_n_major(h_trellis_nm_bytes, tiles_k, tiles_n, static_cast<uint32_t>(BITS_X2));
+
+    std::vector<float> h_xh_f32(static_cast<size_t>(M) * K);
+    std::vector<uint16_t> h_xh_f16(static_cast<size_t>(M) * K);
+    for (uint32_t m = 0u; m < M; ++m) {
+        for (uint32_t k = 0u; k < K; ++k) {
+            h_xh_f32[static_cast<size_t>(m) * K + k] =
+                h_x[static_cast<size_t>(m) * K + k] * f16_bits_to_float(h_suh[k]);
+        }
+        ink::exl3_fwht128_cpu(h_xh_f32.data() + static_cast<size_t>(m) * K, K);
+        for (uint32_t k = 0u; k < K; ++k) {
+            h_xh_f16[static_cast<size_t>(m) * K + k] = float_to_f16_bits(h_xh_f32[static_cast<size_t>(m) * K + k]);
+        }
+    }
+
+    std::vector<float> ref_y(static_cast<size_t>(M) * N, 0.0f);
+    ink::exl3_gemv_cpu(h_x.data(), h_trellis_km.data(), h_suh.data(), h_svh.data(), ref_y.data(), M, N, K, BITS_X2);
+
+    uint16_t *d_xh = nullptr, *d_svh = nullptr, *d_w_f16 = nullptr;
+    uint32_t *d_tr_km = nullptr, *d_tr_nm = nullptr;
+    float *d_y = nullptr, *d_partial = nullptr;
+    const uint32_t split_k = 4u;
+    CHECK_HIP(hipMalloc(&d_xh, h_xh_f16.size() * sizeof(uint16_t)));
+    CHECK_HIP(hipMalloc(&d_svh, h_svh.size() * sizeof(uint16_t)));
+    CHECK_HIP(hipMalloc(&d_w_f16, static_cast<size_t>(N) * K * sizeof(uint16_t)));
+    CHECK_HIP(hipMalloc(&d_tr_km, h_trellis_km.size() * sizeof(uint32_t)));
+    CHECK_HIP(hipMalloc(&d_tr_nm, h_trellis_nm_bytes.size()));
+    CHECK_HIP(hipMalloc(&d_y, ref_y.size() * sizeof(float)));
+    CHECK_HIP(hipMalloc(&d_partial, static_cast<size_t>(M) * split_k * N * sizeof(float)));
+
+    CHECK_HIP(hipMemcpy(d_xh, h_xh_f16.data(), h_xh_f16.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(d_svh, h_svh.data(), h_svh.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(d_tr_km, h_trellis_km.data(), h_trellis_km.size() * sizeof(uint32_t), hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(d_tr_nm, h_trellis_nm_bytes.data(), h_trellis_nm_bytes.size(), hipMemcpyHostToDevice));
+
+    bool ok = true;
+    const uint32_t n_blks = (N + 127u) >> 7u;
+    std::vector<float> got_y(ref_y.size());
+
+    for (int nm = 0; nm < 2; ++nm) {
+        const bool n_major = (nm != 0);
+        const uint32_t* d_tr = n_major ? d_tr_nm : d_tr_km;
+
+        hipLaunchKernelGGL(
+            (ink::rocm_quant::quant_linear_tile16_f16_rot128_kernel<Decoder, false, false>),
+            dim3(n_blks, M, 1u), dim3(256u), 0, nullptr,
+            d_xh, d_tr, d_svh, d_y, M, N, K, n_major, 0.0f);
+        CHECK_HIP(hipDeviceSynchronize());
+        CHECK_HIP(hipMemcpy(got_y.data(), d_y, got_y.size() * sizeof(float), hipMemcpyDeviceToHost));
+        float max_err = 0.0f;
+        for (size_t i = 0; i < ref_y.size(); ++i) max_err = std::max(max_err, std::fabs(got_y[i] - ref_y[i]));
+        if (max_err > 1e-2f) {
+            printf("  exl3 rot128 bx2=%d n_major=%d max_err=%g\n", BITS_X2, nm, max_err);
+            ok = false;
+        }
+
+        hipLaunchKernelGGL(
+            (ink::rocm_quant::quant_linear_tile16_f16_m_rot128_kernel<Decoder, 4, false>),
+            dim3(n_blks, 1u, 1u), dim3(256u), 0, nullptr,
+            d_xh, d_tr, d_svh, d_y, M, N, K, n_major, 0.0f);
+        CHECK_HIP(hipDeviceSynchronize());
+        CHECK_HIP(hipMemcpy(got_y.data(), d_y, got_y.size() * sizeof(float), hipMemcpyDeviceToHost));
+        max_err = 0.0f;
+        for (size_t i = 0; i < ref_y.size(); ++i) max_err = std::max(max_err, std::fabs(got_y[i] - ref_y[i]));
+        if (max_err > 1e-2f) {
+            printf("  exl3 m_rot128 bx2=%d n_major=%d max_err=%g\n", BITS_X2, nm, max_err);
+            ok = false;
+        }
+
+        hipLaunchKernelGGL(
+            (ink::rocm_quant::quant_linear_tile16_f16_splitk_part_kernel<Decoder>),
+            dim3(n_blks, split_k, M), dim3(256u), 0, nullptr,
+            d_xh, d_tr, d_partial, M, N, K, split_k, n_major);
+        CHECK_HIP(hipDeviceSynchronize());
+        std::vector<float> h_part(static_cast<size_t>(M) * split_k * N);
+        CHECK_HIP(hipMemcpy(h_part.data(), d_partial, h_part.size() * sizeof(float), hipMemcpyDeviceToHost));
+        for (uint32_t m = 0u; m < M; ++m) {
+            std::vector<float> yh(N, 0.0f);
+            for (uint32_t sk = 0u; sk < split_k; ++sk) {
+                for (uint32_t n = 0u; n < N; ++n) {
+                    yh[n] += h_part[(static_cast<size_t>(m) * split_k + sk) * N + n];
+                }
+            }
+            ink::exl3_fwht128_cpu(yh.data(), N);
+            for (uint32_t n = 0u; n < N; ++n) {
+                float v = yh[n] * f16_bits_to_float(h_svh[n]);
+                float err = std::fabs(v - ref_y[static_cast<size_t>(m) * N + n]);
+                if (err > 1e-2f) {
+                    printf("  exl3 splitk bx2=%d n_major=%d m=%u n=%u err=%g\n", BITS_X2, nm, m, n, err);
+                    ok = false;
+                    break;
+                }
+            }
+        }
+
+        const uint32_t total_tiles = tiles_k * tiles_n;
+        hipLaunchKernelGGL(
+            (ink::rocm_quant::quant_dequant_tile16_f16_nk_kernel<Decoder>),
+            dim3((total_tiles + 7u) / 8u, 1u, 1u), dim3(256u), 0, nullptr,
+            d_tr, d_w_f16, N, K, n_major);
+        CHECK_HIP(hipDeviceSynchronize());
+        std::vector<uint16_t> h_w(static_cast<size_t>(N) * K);
+        CHECK_HIP(hipMemcpy(h_w.data(), d_w_f16, h_w.size() * sizeof(uint16_t), hipMemcpyDeviceToHost));
+        float tile_ref[16][16];
+        for (uint32_t tk = 0u; tk < tiles_k && ok; ++tk) {
+            for (uint32_t tn = 0u; tn < tiles_n && ok; ++tn) {
+                ink::exl3_decode_tile_cpu(h_trellis_km.data() + (static_cast<size_t>(tk) * tiles_n + tn) * tile_words, BITS_X2, tile_ref);
+                for (uint32_t r = 0u; r < 16u; ++r) {
+                    for (uint32_t c = 0u; c < 16u; ++c) {
+                        float got = f16_bits_to_float(h_w[static_cast<size_t>(tn * 16u + c) * K + (tk * 16u + r)]);
+                        if (std::fabs(got - tile_ref[r][c]) > 1e-4f) {
+                            printf("  exl3 dequant bx2=%d n_major=%d diff=%g\n", BITS_X2, nm, std::fabs(got - tile_ref[r][c]));
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (!ok) break;
+                }
+            }
+        }
+    }
+
+    CHECK_HIP(hipFree(d_xh));
+    CHECK_HIP(hipFree(d_svh));
+    CHECK_HIP(hipFree(d_w_f16));
+    CHECK_HIP(hipFree(d_tr_km));
+    CHECK_HIP(hipFree(d_tr_nm));
+    CHECK_HIP(hipFree(d_y));
+    CHECK_HIP(hipFree(d_partial));
+    return ok;
+}
+
+void test_exl3_decoder_policy_all_bitrates() {
+    std::mt19937 rng(314159u);
+    bool all_ok = true;
+    all_ok &= verify_exl3_skeleton_bitrate<3>(rng);
+    all_ok &= verify_exl3_skeleton_bitrate<4>(rng);
+    all_ok &= verify_exl3_skeleton_bitrate<5>(rng);
+    all_ok &= verify_exl3_skeleton_bitrate<6>(rng);
+    all_ok &= verify_exl3_skeleton_bitrate<7>(rng);
+    all_ok &= verify_exl3_skeleton_bitrate<8>(rng);
+    all_ok &= verify_exl3_skeleton_bitrate<9>(rng);
+    all_ok &= verify_exl3_skeleton_bitrate<10>(rng);
+    all_ok &= verify_exl3_skeleton_bitrate<12>(rng);
+    all_ok &= verify_exl3_skeleton_bitrate<14>(rng);
+    all_ok &= verify_exl3_skeleton_bitrate<16>(rng);
+    check_true("exl3_decoder_policy_all_bitrates_quant_skeleton", all_ok);
+}
+
 }
 
 int main() {
@@ -695,6 +871,7 @@ int main() {
     test_fitq_packed_all_codes();
     test_fitq_plain8_shapes();
     test_fitq_qwen4_moe_mixed_codes();
+    test_exl3_decoder_policy_all_bitrates();
     printf("=== ROCm Quant Skeleton Summary: %d PASS, %d FAIL ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

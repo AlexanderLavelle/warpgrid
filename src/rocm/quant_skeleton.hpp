@@ -1417,5 +1417,694 @@ inline void launch_quant_moe_bf16(
     }
 }
 
+__device__ __forceinline__ void fwht128_wave32_norm_4x(float& v0, float& v1, float& v2, float& v3) {
+    fwht_wave32_4x(v0, v1, v2, v3);
+    v0 *= kInvSqrt128;
+    v1 *= kInvSqrt128;
+    v2 *= kInvSqrt128;
+    v3 *= kInvSqrt128;
+}
+
+__device__ __forceinline__ float4 load_f16x4_as_f32x4(const uint16_t* __restrict__ p) {
+    const uint2 raw = *reinterpret_cast<const uint2*>(p);
+    const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+    const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+    return make_float4(lo.x, lo.y, hi.x, hi.y);
+}
+
+__device__ __forceinline__ void store_f32x4_as_f16x4(uint16_t* __restrict__ p, float v0, float v1, float v2, float v3) {
+    const __half2 h01 = __floats2half2_rn(v0, v1);
+    const __half2 h23 = __floats2half2_rn(v2, v3);
+    uint2 packed;
+    packed.x = *reinterpret_cast<const uint32_t*>(&h01);
+    packed.y = *reinterpret_cast<const uint32_t*>(&h23);
+    *reinterpret_cast<uint2*>(p) = packed;
+}
+
+__device__ __forceinline__ uint16_t f32_to_bf16_rn_bits(float f) {
+    uint32_t u = __float_as_uint(f);
+    if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu)) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+
+__device__ __forceinline__ void store_f32x4_as_bf16x4(uint16_t* __restrict__ p, float v0, float v1, float v2, float v3) {
+    uint2 packed;
+    packed.x = static_cast<uint32_t>(f32_to_bf16_rn_bits(v0)) | (static_cast<uint32_t>(f32_to_bf16_rn_bits(v1)) << 16);
+    packed.y = static_cast<uint32_t>(f32_to_bf16_rn_bits(v2)) | (static_cast<uint32_t>(f32_to_bf16_rn_bits(v3)) << 16);
+    *reinterpret_cast<uint2*>(p) = packed;
+}
+
+__device__ __forceinline__ float4 load_bf16x4_as_f32x4(const uint16_t* __restrict__ p) {
+    const uint2 raw = *reinterpret_cast<const uint2*>(p);
+    return make_float4(
+        __uint_as_float((raw.x & 0xFFFFu) << 16),
+        __uint_as_float(raw.x & 0xFFFF0000u),
+        __uint_as_float((raw.y & 0xFFFFu) << 16),
+        __uint_as_float(raw.y & 0xFFFF0000u));
+}
+
+__device__ __forceinline__ float clamped_relu2_f32(float x, float scale) {
+    if (x <= 0.0f) return 0.0f;
+    if (scale <= 0.0f) return x * x;
+    const float c = scale * tanhf(fminf(x / scale, 20.0f));
+    const uint16_t cb_bits = f32_to_bf16_rn_bits(c);
+    const float cb = __uint_as_float(static_cast<uint32_t>(cb_bits) << 16);
+    return cb * cb;
+}
+
+__device__ __forceinline__ size_t tile16_f16_tile_index(
+    uint32_t n_blk,
+    uint32_t sw,
+    uint32_t tn,
+    uint32_t tk,
+    uint32_t tiles_k,
+    uint32_t tiles_n,
+    bool n_major) {
+    return n_major
+        ? ((static_cast<size_t>(n_blk) * tiles_k + tk) * 8u + sw)
+        : (static_cast<size_t>(tk) * tiles_n + tn);
+}
+
+template <typename Decoder>
+__device__ __forceinline__ void tile16_f16_dot_range_wave32(
+    const uint16_t* __restrict__ xm_f16,
+    const uint32_t* __restrict__ tiles,
+    uint32_t n_blk,
+    uint32_t sw,
+    uint32_t tn,
+    uint32_t tiles_n,
+    uint32_t tiles_k,
+    uint32_t tk_beg,
+    uint32_t tk_end,
+    uint32_t lane,
+    bool n_major,
+    float& acc0,
+    float& acc1) {
+    constexpr size_t kTileWords = Decoder::kTileWords;
+    acc0 = 0.0f;
+    acc1 = 0.0f;
+    if (tn < tiles_n && tk_beg < tk_end) {
+        const uint32_t r0 = (lane & 3u) * 2u;
+        typename Decoder::Plan plan(lane);
+        const size_t stride_words = (n_major ? static_cast<size_t>(8u) : static_cast<size_t>(tiles_n)) * kTileWords;
+        const uint32_t* tile_ptr = tiles + tile16_f16_tile_index(n_blk, sw, tn, tk_beg, tiles_k, tiles_n, n_major) * kTileWords;
+        typename Decoder::RawTile cur = plan.load_raw(tile_ptr, lane);
+        for (uint32_t tk = tk_beg; tk < tk_end; ++tk) {
+            const uint32_t k0 = tk * 16u + r0;
+            const uint32_t raw_lo = *reinterpret_cast<const uint32_t*>(xm_f16 + k0);
+            const uint32_t raw_hi = *reinterpret_cast<const uint32_t*>(xm_f16 + k0 + 8u);
+            typename Decoder::RawTile next{};
+            if (tk + 1u < tk_end) {
+                tile_ptr += stride_words;
+                next = plan.load_raw(tile_ptr, lane);
+            }
+            const float2 x01 = __half22float2(*reinterpret_cast<const __half2*>(&raw_lo));
+            const float2 x23 = __half22float2(*reinterpret_cast<const __half2*>(&raw_hi));
+            plan.decode_dot_f4(cur, lane, x01, x23, acc0, acc1);
+            cur = next;
+        }
+    }
+    acc0 += __shfl_xor(acc0, 1, 4);
+    acc0 += __shfl_xor(acc0, 2, 4);
+    acc1 += __shfl_xor(acc1, 1, 4);
+    acc1 += __shfl_xor(acc1, 2, 4);
+}
+
+template <typename Decoder, int MAX_M>
+__device__ __forceinline__ void tile16_f16_dot_range_m_wave32(
+    const uint16_t* __restrict__ xm_f16,
+    const uint32_t* __restrict__ tiles,
+    uint32_t M,
+    uint32_t K,
+    uint32_t n_blk,
+    uint32_t sw,
+    uint32_t tn,
+    uint32_t tiles_n,
+    uint32_t tiles_k,
+    uint32_t tk_beg,
+    uint32_t tk_end,
+    uint32_t lane,
+    bool n_major,
+    float a0[MAX_M],
+    float a1[MAX_M]) {
+    constexpr size_t kTileWords = Decoder::kTileWords;
+#pragma unroll
+    for (int i = 0; i < MAX_M; ++i) {
+        a0[i] = 0.0f;
+        a1[i] = 0.0f;
+    }
+    if (tn < tiles_n && tk_beg < tk_end) {
+        const uint32_t r0 = (lane & 3u) * 2u;
+        typename Decoder::Plan plan(lane);
+        const size_t stride_words = (n_major ? static_cast<size_t>(8u) : static_cast<size_t>(tiles_n)) * kTileWords;
+        const uint32_t* tile_ptr = tiles + tile16_f16_tile_index(n_blk, sw, tn, tk_beg, tiles_k, tiles_n, n_major) * kTileWords;
+        typename Decoder::RawTile cur = plan.load_raw(tile_ptr, lane);
+        for (uint32_t tk = tk_beg; tk < tk_end; ++tk) {
+            typename Decoder::RawTile next{};
+            if (tk + 1u < tk_end) {
+                tile_ptr += stride_words;
+                next = plan.load_raw(tile_ptr, lane);
+            }
+            float d0, d1, d2, d3, e0, e1, e2, e3;
+            plan.decode_f4(cur, lane, d0, d1, d2, d3, e0, e1, e2, e3);
+            const uint32_t k0 = tk * 16u + r0;
+#pragma unroll
+            for (int i = 0; i < MAX_M; ++i) {
+                if (static_cast<uint32_t>(i) < M) {
+                    const uint16_t* xm = xm_f16 + static_cast<size_t>(i) * K + k0;
+                    const uint32_t raw_lo = *reinterpret_cast<const uint32_t*>(xm);
+                    const uint32_t raw_hi = *reinterpret_cast<const uint32_t*>(xm + 8u);
+                    const float2 x01 = __half22float2(*reinterpret_cast<const __half2*>(&raw_lo));
+                    const float2 x23 = __half22float2(*reinterpret_cast<const __half2*>(&raw_hi));
+                    a0[i] = fmaf(x01.x, d0, a0[i]);
+                    a0[i] = fmaf(x01.y, d1, a0[i]);
+                    a0[i] = fmaf(x23.x, d2, a0[i]);
+                    a0[i] = fmaf(x23.y, d3, a0[i]);
+                    a1[i] = fmaf(x01.x, e0, a1[i]);
+                    a1[i] = fmaf(x01.y, e1, a1[i]);
+                    a1[i] = fmaf(x23.x, e2, a1[i]);
+                    a1[i] = fmaf(x23.y, e3, a1[i]);
+                }
+            }
+            cur = next;
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < MAX_M; ++i) {
+        if (static_cast<uint32_t>(i) < M) {
+            a0[i] += __shfl_xor(a0[i], 1, 4);
+            a0[i] += __shfl_xor(a0[i], 2, 4);
+            a1[i] += __shfl_xor(a1[i], 1, 4);
+            a1[i] += __shfl_xor(a1[i], 2, 4);
+        }
+    }
+}
+
+template <typename Decoder>
+__global__ void quant_dequant_tile16_f16_nk_kernel(
+    const uint32_t* __restrict__ tiles,
+    uint16_t* __restrict__ out_w,
+    uint32_t N,
+    uint32_t K,
+    bool n_major) {
+    const uint32_t sw = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t tiles_n = N >> 4u;
+    const uint32_t tiles_k = K >> 4u;
+    const uint32_t tile_id = blockIdx.x * (blockDim.x >> 5u) + sw;
+    if (tile_id >= tiles_k * tiles_n) return;
+
+    const uint32_t tk = tile_id / tiles_n;
+    const uint32_t tn = tile_id - tk * tiles_n;
+    constexpr size_t kTileWords = Decoder::kTileWords;
+    const size_t tidx = n_major
+        ? ((static_cast<size_t>(tn >> 3u) * tiles_k + tk) * 8u + (tn & 7u))
+        : (static_cast<size_t>(tk) * tiles_n + tn);
+
+    typename Decoder::Plan plan(lane);
+    typename Decoder::RawTile raw = plan.load_raw(tiles + tidx * kTileWords, lane);
+    __half2 h01, h23, h45, h67;
+    plan.decode_h2(raw, lane, h01, h23, h45, h67);
+
+    const uint32_t r0 = (lane & 3u) * 2u;
+    const uint32_t c0 = lane >> 2u;
+    const uint32_t k_base = tk * 16u + r0;
+    const uint32_t n_base = tn * 16u + c0;
+
+    *reinterpret_cast<uint32_t*>(out_w + static_cast<size_t>(n_base) * K + k_base) = *reinterpret_cast<const uint32_t*>(&h01);
+    *reinterpret_cast<uint32_t*>(out_w + static_cast<size_t>(n_base) * K + k_base + 8u) = *reinterpret_cast<const uint32_t*>(&h23);
+    *reinterpret_cast<uint32_t*>(out_w + static_cast<size_t>(n_base + 8u) * K + k_base) = *reinterpret_cast<const uint32_t*>(&h45);
+    *reinterpret_cast<uint32_t*>(out_w + static_cast<size_t>(n_base + 8u) * K + k_base + 8u) = *reinterpret_cast<const uint32_t*>(&h67);
+}
+
+template <typename Decoder, bool BETA_ADD = false, bool TO_BF16 = false>
+__global__ void quant_linear_tile16_f16_rot128_kernel(
+    const uint16_t* __restrict__ xh_f16,
+    const uint32_t* __restrict__ tiles,
+    const uint16_t* __restrict__ svh,
+    void* __restrict__ y_raw,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    bool n_major,
+    float clamp_scale) {
+    const uint32_t sw = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t n_blk = blockIdx.x;
+    const uint32_t m = blockIdx.y;
+    if (m >= M) return;
+
+    const uint32_t tn = n_blk * 8u + sw;
+    const uint32_t tiles_k = K >> 4u;
+    const uint32_t tiles_n = N >> 4u;
+    const uint32_t c0 = lane >> 2u;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    tile16_f16_dot_range_wave32<Decoder>(
+        xh_f16 + static_cast<size_t>(m) * K, tiles, n_blk, sw, tn, tiles_n, tiles_k, 0u, tiles_k, lane, n_major, acc0, acc1);
+
+    __shared__ float smem_y[128];
+    if ((lane & 3u) == 0u) {
+        smem_y[sw * 16u + c0] = acc0;
+        smem_y[sw * 16u + c0 + 8u] = acc1;
+    }
+    __syncthreads();
+
+    if (sw == 0u) {
+        const uint32_t n0 = n_blk * 128u + lane * 4u;
+        if (n0 < N) {
+            float v0 = smem_y[lane * 4u + 0u];
+            float v1 = smem_y[lane * 4u + 1u];
+            float v2 = smem_y[lane * 4u + 2u];
+            float v3 = smem_y[lane * 4u + 3u];
+            fwht128_wave32_norm_4x(v0, v1, v2, v3);
+            const float4 sv = load_f16x4_as_f32x4(svh + n0);
+            float o0 = v0 * sv.x;
+            float o1 = v1 * sv.y;
+            float o2 = v2 * sv.z;
+            float o3 = v3 * sv.w;
+            if constexpr (TO_BF16) {
+                if (clamp_scale > 0.0f) {
+                    o0 = clamped_relu2_f32(o0, clamp_scale);
+                    o1 = clamped_relu2_f32(o1, clamp_scale);
+                    o2 = clamped_relu2_f32(o2, clamp_scale);
+                    o3 = clamped_relu2_f32(o3, clamp_scale);
+                }
+                store_f32x4_as_bf16x4(reinterpret_cast<uint16_t*>(y_raw) + static_cast<size_t>(m) * N + n0, o0, o1, o2, o3);
+            } else {
+                float* dst = reinterpret_cast<float*>(y_raw) + static_cast<size_t>(m) * N + n0;
+                if constexpr (BETA_ADD) {
+                    const float4 prev = *reinterpret_cast<const float4*>(dst);
+                    o0 += prev.x;
+                    o1 += prev.y;
+                    o2 += prev.z;
+                    o3 += prev.w;
+                }
+                *reinterpret_cast<float4*>(dst) = make_float4(o0, o1, o2, o3);
+            }
+        }
+    }
+}
+
+template <typename Decoder, int MAX_M, bool TO_BF16>
+__global__ void quant_linear_tile16_f16_m_rot128_kernel(
+    const uint16_t* __restrict__ xh_f16,
+    const uint32_t* __restrict__ tiles,
+    const uint16_t* __restrict__ svh,
+    void* __restrict__ y_raw,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    bool n_major,
+    float clamp_scale) {
+    const uint32_t sw = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t n_blk = blockIdx.x;
+    const uint32_t tn = n_blk * 8u + sw;
+    const uint32_t tiles_k = K >> 4u;
+    const uint32_t tiles_n = N >> 4u;
+    const uint32_t c0 = lane >> 2u;
+
+    float a0[MAX_M];
+    float a1[MAX_M];
+    tile16_f16_dot_range_m_wave32<Decoder, MAX_M>(
+        xh_f16, tiles, M, K, n_blk, sw, tn, tiles_n, tiles_k, 0u, tiles_k, lane, n_major, a0, a1);
+
+    __shared__ float smem_y[MAX_M][128];
+#pragma unroll
+    for (int i = 0; i < MAX_M; ++i) {
+        if (static_cast<uint32_t>(i) < M && (lane & 3u) == 0u) {
+            smem_y[i][sw * 16u + c0] = a0[i];
+            smem_y[i][sw * 16u + c0 + 8u] = a1[i];
+        }
+    }
+    __syncthreads();
+
+    if (sw < M) {
+        const uint32_t n0 = n_blk * 128u + lane * 4u;
+        if (n0 < N) {
+            float v0 = smem_y[sw][lane * 4u + 0u];
+            float v1 = smem_y[sw][lane * 4u + 1u];
+            float v2 = smem_y[sw][lane * 4u + 2u];
+            float v3 = smem_y[sw][lane * 4u + 3u];
+            fwht128_wave32_norm_4x(v0, v1, v2, v3);
+            const float4 sv = load_f16x4_as_f32x4(svh + n0);
+            float o0 = v0 * sv.x;
+            float o1 = v1 * sv.y;
+            float o2 = v2 * sv.z;
+            float o3 = v3 * sv.w;
+            if constexpr (TO_BF16) {
+                if (clamp_scale > 0.0f) {
+                    o0 = clamped_relu2_f32(o0, clamp_scale);
+                    o1 = clamped_relu2_f32(o1, clamp_scale);
+                    o2 = clamped_relu2_f32(o2, clamp_scale);
+                    o3 = clamped_relu2_f32(o3, clamp_scale);
+                }
+                store_f32x4_as_bf16x4(reinterpret_cast<uint16_t*>(y_raw) + static_cast<size_t>(sw) * N + n0, o0, o1, o2, o3);
+            } else {
+                *reinterpret_cast<float4*>(reinterpret_cast<float*>(y_raw) + static_cast<size_t>(sw) * N + n0) =
+                    make_float4(o0, o1, o2, o3);
+            }
+        }
+    }
+}
+
+template <typename Decoder>
+__global__ void quant_linear_tile16_f16_splitk_part_kernel(
+    const uint16_t* __restrict__ xh_f16,
+    const uint32_t* __restrict__ tiles,
+    float* __restrict__ partial_yh,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    uint32_t split_k,
+    bool n_major) {
+    const uint32_t sw = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t n_blk = blockIdx.x;
+    const uint32_t sk = blockIdx.y;
+    const uint32_t m = blockIdx.z;
+    if (m >= M || sk >= split_k) return;
+
+    const uint32_t tn = n_blk * 8u + sw;
+    const uint32_t tiles_k = K >> 4u;
+    const uint32_t tiles_n = N >> 4u;
+    const uint32_t tk_per = (tiles_k + split_k - 1u) / split_k;
+    const uint32_t tk_beg = sk * tk_per;
+    const uint32_t tk_end = min(tiles_k, tk_beg + tk_per);
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    tile16_f16_dot_range_wave32<Decoder>(
+        xh_f16 + static_cast<size_t>(m) * K, tiles, n_blk, sw, tn, tiles_n, tiles_k, tk_beg, tk_end, lane, n_major, acc0, acc1);
+
+    if ((lane & 3u) == 0u && tn < tiles_n) {
+        const uint32_t c0 = lane >> 2u;
+        const size_t base = (static_cast<size_t>(m) * split_k + sk) * N + tn * 16u;
+        partial_yh[base + c0] = acc0;
+        partial_yh[base + c0 + 8u] = acc1;
+    }
+}
+
+template <typename Decoder, int MAX_M>
+__global__ void quant_linear_tile16_f16_splitk_part_m_kernel(
+    const uint16_t* __restrict__ xh_f16,
+    const uint32_t* __restrict__ tiles,
+    float* __restrict__ partial_yh,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    uint32_t split_k,
+    bool n_major) {
+    const uint32_t sw = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t n_blk = blockIdx.x;
+    const uint32_t sk = blockIdx.y;
+    if (sk >= split_k) return;
+
+    const uint32_t tn = n_blk * 8u + sw;
+    const uint32_t tiles_k = K >> 4u;
+    const uint32_t tiles_n = N >> 4u;
+    const uint32_t tk_per = (tiles_k + split_k - 1u) / split_k;
+    const uint32_t tk_beg = sk * tk_per;
+    const uint32_t tk_end = min(tiles_k, tk_beg + tk_per);
+
+    float a0[MAX_M];
+    float a1[MAX_M];
+    tile16_f16_dot_range_m_wave32<Decoder, MAX_M>(
+        xh_f16, tiles, M, K, n_blk, sw, tn, tiles_n, tiles_k, tk_beg, tk_end, lane, n_major, a0, a1);
+
+    if ((lane & 3u) == 0u && tn < tiles_n) {
+        const uint32_t c0 = lane >> 2u;
+#pragma unroll
+        for (int i = 0; i < MAX_M; ++i) {
+            if (static_cast<uint32_t>(i) < M) {
+                const size_t base = (static_cast<size_t>(i) * split_k + sk) * N + tn * 16u;
+                partial_yh[base + c0] = a0[i];
+                partial_yh[base + c0 + 8u] = a1[i];
+            }
+        }
+    }
+}
+
+template <typename Decoder>
+__device__ __forceinline__ void quant_moe_tile16_f16_splitk_body(
+    const uint16_t* __restrict__ xm,
+    const uint32_t* __restrict__ tiles,
+    float* __restrict__ partial_yh,
+    uint32_t slot,
+    uint32_t n_blk,
+    uint32_t sk,
+    uint32_t sw,
+    uint32_t lane,
+    uint32_t N,
+    uint32_t K,
+    uint32_t split_k,
+    bool n_major,
+    uint32_t partial_N_stride = 0u) {
+    const uint32_t out_N = (partial_N_stride > 0u) ? partial_N_stride : N;
+    const uint32_t tn = n_blk * 8u + sw;
+    const uint32_t tiles_k = K >> 4u;
+    const uint32_t tiles_n = N >> 4u;
+    const uint32_t tk_per = (tiles_k + split_k - 1u) / split_k;
+    const uint32_t tk_beg = sk * tk_per;
+    const uint32_t tk_end = min(tiles_k, tk_beg + tk_per);
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    tile16_f16_dot_range_wave32<Decoder>(
+        xm, tiles, n_blk, sw, tn, tiles_n, tiles_k, tk_beg, tk_end, lane, n_major, acc0, acc1);
+
+    if ((lane & 3u) == 0u && tn < tiles_n) {
+        const uint32_t c0 = lane >> 2u;
+        const size_t base = (static_cast<size_t>(slot) * split_k + sk) * out_N + tn * 16u;
+        partial_yh[base + c0] = acc0;
+        partial_yh[base + c0 + 8u] = acc1;
+    }
+}
+
+template <typename Decoder, bool APPLY_RELU2>
+__device__ __forceinline__ void quant_moe_tile16_f16_fused_body(
+    const uint16_t* __restrict__ xm,
+    const uint32_t* __restrict__ tiles,
+    const uint16_t* __restrict__ svh,
+    float* __restrict__ y_out,
+    float* smem_y,
+    uint32_t slot,
+    uint32_t n_blk,
+    uint32_t sw,
+    uint32_t lane,
+    uint32_t N,
+    uint32_t K,
+    bool n_major,
+    float clamp_scale,
+    uint32_t out_N_stride = 0u) {
+    const uint32_t out_N = (out_N_stride > 0u) ? out_N_stride : N;
+    const uint32_t tn = n_blk * 8u + sw;
+    const uint32_t tiles_k = K >> 4u;
+    const uint32_t tiles_n = N >> 4u;
+    const uint32_t c0 = lane >> 2u;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    tile16_f16_dot_range_wave32<Decoder>(
+        xm, tiles, n_blk, sw, tn, tiles_n, tiles_k, 0u, tiles_k, lane, n_major, acc0, acc1);
+
+    if ((lane & 3u) == 0u) {
+        smem_y[sw * 16u + c0] = acc0;
+        smem_y[sw * 16u + c0 + 8u] = acc1;
+    }
+    __syncthreads();
+
+    if (sw == 0u) {
+        const uint32_t n0 = n_blk * 128u + lane * 4u;
+        if (n0 < N) {
+            float v0 = smem_y[lane * 4u + 0u];
+            float v1 = smem_y[lane * 4u + 1u];
+            float v2 = smem_y[lane * 4u + 2u];
+            float v3 = smem_y[lane * 4u + 3u];
+            fwht128_wave32_norm_4x(v0, v1, v2, v3);
+            const float4 sv = load_f16x4_as_f32x4(svh + n0);
+            float o0 = v0 * sv.x;
+            float o1 = v1 * sv.y;
+            float o2 = v2 * sv.z;
+            float o3 = v3 * sv.w;
+            if constexpr (APPLY_RELU2) {
+                o0 = clamped_relu2_f32(o0, clamp_scale);
+                o1 = clamped_relu2_f32(o1, clamp_scale);
+                o2 = clamped_relu2_f32(o2, clamp_scale);
+                o3 = clamped_relu2_f32(o3, clamp_scale);
+            }
+            *reinterpret_cast<float4*>(y_out + static_cast<size_t>(slot) * out_N + n0) = make_float4(o0, o1, o2, o3);
+        }
+    }
+}
+
+template <typename Decoder, bool APPLY_RELU2>
+__device__ __forceinline__ void quant_moe_tile16_f16_grouped_active_body(
+    const uint16_t* __restrict__ xh_f16,
+    const int32_t* __restrict__ sorted_slots,
+    const uint32_t* __restrict__ tiles,
+    const uint16_t* __restrict__ svh,
+    float* __restrict__ y_out,
+    float* smem_y,
+    uint32_t start,
+    uint32_t count,
+    uint32_t n_blk,
+    uint32_t sw,
+    uint32_t lane,
+    uint32_t N,
+    uint32_t K,
+    bool n_major,
+    float clamp_scale,
+    uint32_t out_N_stride = 0u,
+    uint32_t xh_K_stride = 0u) {
+    const uint32_t out_N = (out_N_stride > 0u) ? out_N_stride : N;
+    const uint32_t xh_K = (xh_K_stride > 0u) ? xh_K_stride : K;
+    const uint32_t tn = n_blk * 8u + sw;
+    const uint32_t tiles_k = K >> 4u;
+    const uint32_t tiles_n = N >> 4u;
+    constexpr size_t kTileWords = Decoder::kTileWords;
+    const uint32_t r0 = (lane & 3u) * 2u;
+    const uint32_t c0 = lane >> 2u;
+    typename Decoder::Plan plan(lane);
+    const size_t stride_words = (n_major ? static_cast<size_t>(8u) : static_cast<size_t>(tiles_n)) * kTileWords;
+
+    for (uint32_t m_off = 0u; m_off < count; m_off += 4u) {
+        const uint32_t tile_m = min(4u, count - m_off);
+        const uint32_t s0 = static_cast<uint32_t>(sorted_slots[start + m_off + 0u]);
+        const uint32_t s1 = (tile_m > 1u) ? static_cast<uint32_t>(sorted_slots[start + m_off + 1u]) : s0;
+        const uint32_t s2 = (tile_m > 2u) ? static_cast<uint32_t>(sorted_slots[start + m_off + 2u]) : s0;
+        const uint32_t s3 = (tile_m > 3u) ? static_cast<uint32_t>(sorted_slots[start + m_off + 3u]) : s0;
+
+        float lo0 = 0.0f, lo1 = 0.0f, lo2 = 0.0f, lo3 = 0.0f;
+        float hi0 = 0.0f, hi1 = 0.0f, hi2 = 0.0f, hi3 = 0.0f;
+
+        if (tn < tiles_n && tiles_k > 0u) {
+            const uint16_t* xm0 = xh_f16 + static_cast<size_t>(s0) * xh_K + r0;
+            const uint32_t* tile_ptr = tiles + tile16_f16_tile_index(n_blk, sw, tn, 0u, tiles_k, tiles_n, n_major) * kTileWords;
+            typename Decoder::RawTile cur = plan.load_raw(tile_ptr, lane);
+            if (tile_m == 1u) {
+                for (uint32_t tk = 0u; tk < tiles_k; ++tk) {
+                    const uint32_t kb = tk * 16u;
+                    const uint32_t rl = *reinterpret_cast<const uint32_t*>(xm0 + kb);
+                    const uint32_t rh = *reinterpret_cast<const uint32_t*>(xm0 + kb + 8u);
+                    typename Decoder::RawTile next{};
+                    if (tk + 1u < tiles_k) {
+                        tile_ptr += stride_words;
+                        next = plan.load_raw(tile_ptr, lane);
+                    }
+                    const float2 x01 = __half22float2(*reinterpret_cast<const __half2*>(&rl));
+                    const float2 x23 = __half22float2(*reinterpret_cast<const __half2*>(&rh));
+                    plan.decode_dot_f4(cur, lane, x01, x23, lo0, hi0);
+                    cur = next;
+                }
+            } else {
+                const uint16_t* xm1 = xh_f16 + static_cast<size_t>(s1) * xh_K + r0;
+                const uint16_t* xm2 = xh_f16 + static_cast<size_t>(s2) * xh_K + r0;
+                const uint16_t* xm3 = xh_f16 + static_cast<size_t>(s3) * xh_K + r0;
+                for (uint32_t tk = 0u; tk < tiles_k; ++tk) {
+                    typename Decoder::RawTile next{};
+                    if (tk + 1u < tiles_k) {
+                        tile_ptr += stride_words;
+                        next = plan.load_raw(tile_ptr, lane);
+                    }
+                    float d0, d1, d2, d3, e0, e1, e2, e3;
+                    plan.decode_f4(cur, lane, d0, d1, d2, d3, e0, e1, e2, e3);
+                    const uint32_t kb = tk * 16u;
+                    auto acc_slot = [&](const uint16_t* xm, float& rlo, float& rhi) {
+                        const uint32_t rl = *reinterpret_cast<const uint32_t*>(xm + kb);
+                        const uint32_t rh = *reinterpret_cast<const uint32_t*>(xm + kb + 8u);
+                        const float2 x01 = __half22float2(*reinterpret_cast<const __half2*>(&rl));
+                        const float2 x23 = __half22float2(*reinterpret_cast<const __half2*>(&rh));
+                        rlo = fmaf(x01.x, d0, rlo);
+                        rlo = fmaf(x01.y, d1, rlo);
+                        rlo = fmaf(x23.x, d2, rlo);
+                        rlo = fmaf(x23.y, d3, rlo);
+                        rhi = fmaf(x01.x, e0, rhi);
+                        rhi = fmaf(x01.y, e1, rhi);
+                        rhi = fmaf(x23.x, e2, rhi);
+                        rhi = fmaf(x23.y, e3, rhi);
+                    };
+                    acc_slot(xm0, lo0, hi0);
+                    acc_slot(xm1, lo1, hi1);
+                    if (tile_m > 2u) acc_slot(xm2, lo2, hi2);
+                    if (tile_m > 3u) acc_slot(xm3, lo3, hi3);
+                    cur = next;
+                }
+            }
+        }
+
+        lo0 += __shfl_xor(lo0, 1, 4);
+        lo0 += __shfl_xor(lo0, 2, 4);
+        hi0 += __shfl_xor(hi0, 1, 4);
+        hi0 += __shfl_xor(hi0, 2, 4);
+        if ((lane & 3u) == 0u) {
+            smem_y[0u * 128u + sw * 16u + c0] = lo0;
+            smem_y[0u * 128u + sw * 16u + c0 + 8u] = hi0;
+        }
+        if (tile_m > 1u) {
+            lo1 += __shfl_xor(lo1, 1, 4);
+            lo1 += __shfl_xor(lo1, 2, 4);
+            hi1 += __shfl_xor(hi1, 1, 4);
+            hi1 += __shfl_xor(hi1, 2, 4);
+            if ((lane & 3u) == 0u) {
+                smem_y[1u * 128u + sw * 16u + c0] = lo1;
+                smem_y[1u * 128u + sw * 16u + c0 + 8u] = hi1;
+            }
+        }
+        if (tile_m > 2u) {
+            lo2 += __shfl_xor(lo2, 1, 4);
+            lo2 += __shfl_xor(lo2, 2, 4);
+            hi2 += __shfl_xor(hi2, 1, 4);
+            hi2 += __shfl_xor(hi2, 2, 4);
+            if ((lane & 3u) == 0u) {
+                smem_y[2u * 128u + sw * 16u + c0] = lo2;
+                smem_y[2u * 128u + sw * 16u + c0 + 8u] = hi2;
+            }
+        }
+        if (tile_m > 3u) {
+            lo3 += __shfl_xor(lo3, 1, 4);
+            lo3 += __shfl_xor(lo3, 2, 4);
+            hi3 += __shfl_xor(hi3, 1, 4);
+            hi3 += __shfl_xor(hi3, 2, 4);
+            if ((lane & 3u) == 0u) {
+                smem_y[3u * 128u + sw * 16u + c0] = lo3;
+                smem_y[3u * 128u + sw * 16u + c0 + 8u] = hi3;
+            }
+        }
+        __syncthreads();
+
+        if (sw < tile_m) {
+            const uint32_t slot_out = (sw == 0u) ? s0 : ((sw == 1u) ? s1 : ((sw == 2u) ? s2 : s3));
+            const uint32_t n0 = n_blk * 128u + lane * 4u;
+            if (n0 < N) {
+                float v0 = smem_y[sw * 128u + lane * 4u + 0u];
+                float v1 = smem_y[sw * 128u + lane * 4u + 1u];
+                float v2 = smem_y[sw * 128u + lane * 4u + 2u];
+                float v3 = smem_y[sw * 128u + lane * 4u + 3u];
+                fwht128_wave32_norm_4x(v0, v1, v2, v3);
+                const float4 sv = load_f16x4_as_f32x4(svh + n0);
+                float o0 = v0 * sv.x;
+                float o1 = v1 * sv.y;
+                float o2 = v2 * sv.z;
+                float o3 = v3 * sv.w;
+                if constexpr (APPLY_RELU2) {
+                    o0 = clamped_relu2_f32(o0, clamp_scale);
+                    o1 = clamped_relu2_f32(o1, clamp_scale);
+                    o2 = clamped_relu2_f32(o2, clamp_scale);
+                    o3 = clamped_relu2_f32(o3, clamp_scale);
+                }
+                *reinterpret_cast<float4*>(y_out + static_cast<size_t>(slot_out) * out_N + n0) = make_float4(o0, o1, o2, o3);
+            }
+        }
+        if (m_off + 4u < count) {
+            __syncthreads();
+        }
+    }
+}
+
 }
 }
