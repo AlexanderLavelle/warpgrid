@@ -167,11 +167,14 @@ struct Exl3PsoSet {
     id<MTLComputePipelineState> gemv_splitk = nil;
     id<MTLComputePipelineState> gemm = nil;
     id<MTLComputePipelineState> moe_w1 = nil;
+    id<MTLComputePipelineState> moe_w1_fused_xh = nil;
     id<MTLComputePipelineState> moe_w2 = nil;
     id<MTLComputePipelineState> moe_w2_splitk = nil;
     id<MTLComputePipelineState> moe_w1_grp_sm = nil;
+    id<MTLComputePipelineState> moe_w1_grp_sm_fused_xh = nil;
     id<MTLComputePipelineState> moe_w2_grp_sm = nil;
     id<MTLComputePipelineState> moe_w1_grp = nil;
+    id<MTLComputePipelineState> moe_w1_grp_fused_xh = nil;
     id<MTLComputePipelineState> moe_w2_grp = nil;
 };
 
@@ -500,21 +503,27 @@ struct NemoChonkModel::Impl {
     id<MTLComputePipelineState> p_exl3_post_sk_bf16 = nil;
     id<MTLComputePipelineState> p_exl3_moe_pre_bf16 = nil;
     id<MTLComputePipelineState> p_exl3_moe_w1_mixed = nil;
+    id<MTLComputePipelineState> p_exl3_moe_w1_fused_xh_mixed = nil;
     id<MTLComputePipelineState> p_exl3_moe_w2_mixed = nil;
     id<MTLComputePipelineState> p_exl3_moe_w2_sk_mixed = nil;
     id<MTLComputePipelineState> p_exl3_moe_w2_post_red = nil;
     id<MTLComputePipelineState> p_exl3_moe_w1_grp_sm_mixed = nil;
+    id<MTLComputePipelineState> p_exl3_moe_w1_grp_sm_fused_xh_mixed = nil;
     id<MTLComputePipelineState> p_exl3_moe_w2_grp_sm_mixed = nil;
     id<MTLComputePipelineState> p_exl3_moe_w1_grp_mixed = nil;
+    id<MTLComputePipelineState> p_exl3_moe_w1_grp_fused_xh_mixed = nil;
     id<MTLComputePipelineState> p_exl3_moe_w2_grp_mixed = nil;
     id<MTLComputePipelineState> p_exl3_moe_slot_pre = nil;
     id<MTLComputePipelineState> p_exl3_moe_slot_pre_var = nil;
     id<MTLComputePipelineState> p_exl3_moe_w1_var = nil;
+    id<MTLComputePipelineState> p_exl3_moe_w1_fused_xh_var = nil;
     id<MTLComputePipelineState> p_exl3_moe_w2_var = nil;
     id<MTLComputePipelineState> p_exl3_moe_w2_sk_var = nil;
     id<MTLComputePipelineState> p_exl3_moe_w1_grp_sm_var = nil;
+    id<MTLComputePipelineState> p_exl3_moe_w1_grp_sm_fused_xh_var = nil;
     id<MTLComputePipelineState> p_exl3_moe_w2_grp_sm_var = nil;
     id<MTLComputePipelineState> p_exl3_moe_w1_grp_var = nil;
+    id<MTLComputePipelineState> p_exl3_moe_w1_grp_fused_xh_var = nil;
     id<MTLComputePipelineState> p_exl3_moe_w2_grp_var = nil;
     id<MTLComputePipelineState> p_exl3_moe_down_bf16 = nil;
     std::unordered_map<uint32_t, Exl3PsoSet> exl3_psos;
@@ -789,11 +798,14 @@ struct NemoChonkModel::Impl {
         ps.gemv_splitk = load_pso_const_u32("exl3_gemv_splitk_from_xh_f16", bits_x2);
         ps.gemm = load_pso_const_u32("exl3_gemm_from_xh_f16", bits_x2);
         ps.moe_w1 = load_pso_const_u32("exl3_moe_gemv_from_xh_f16_clamped_relu2", bits_x2);
+        ps.moe_w1_fused_xh = load_pso_const_u32("exl3_moe_w1_fused_rot128_to_xh_f16", bits_x2);
         ps.moe_w2 = load_pso_const_u32("exl3_moe_gemv_from_xh_f16", bits_x2);
         ps.moe_w2_splitk = load_pso_const_u32("exl3_moe_gemv_splitk_from_xh_f16", bits_x2);
         ps.moe_w1_grp_sm = load_pso_const_u32("exl3_moe_w1_grouped_small", bits_x2);
+        ps.moe_w1_grp_sm_fused_xh = load_pso_const_u32("exl3_moe_w1_grouped_small_fused_xh", bits_x2);
         ps.moe_w2_grp_sm = load_pso_const_u32("exl3_moe_w2_grouped_small", bits_x2);
         ps.moe_w1_grp = load_pso_const_u32("exl3_moe_w1_grouped", bits_x2);
+        ps.moe_w1_grp_fused_xh = load_pso_const_u32("exl3_moe_w1_grouped_fused_xh", bits_x2);
         ps.moe_w2_grp = load_pso_const_u32("exl3_moe_w2_grouped", bits_x2);
         return exl3_psos.emplace(bits_x2, ps).first->second;
     }
@@ -887,21 +899,27 @@ struct NemoChonkModel::Impl {
         p_exl3_post_sk_bf16 = load_pso("exl3_hadamard128_post_splitk_f32_to_bf16");
         p_exl3_moe_pre_bf16 = load_pso("exl3_moe_hadamard128_pre_bf16_to_f16");
         p_exl3_moe_w1_mixed = load_pso("exl3_moe_gemv_from_xh_f16_clamped_relu2_mixed");
+        p_exl3_moe_w1_fused_xh_mixed = load_pso("exl3_moe_w1_fused_rot128_to_xh_f16_mixed");
         p_exl3_moe_w2_mixed = load_pso("exl3_moe_gemv_from_xh_f16_mixed");
         p_exl3_moe_w2_sk_mixed = load_pso("exl3_moe_gemv_splitk_from_xh_f16_mixed");
         p_exl3_moe_w2_post_red = load_pso("exl3_moe_w2_post_splitk_reduce_bf16");
         p_exl3_moe_w1_grp_sm_mixed = load_pso("exl3_moe_w1_grouped_small_mixed");
+        p_exl3_moe_w1_grp_sm_fused_xh_mixed = load_pso("exl3_moe_w1_grouped_small_fused_xh_mixed");
         p_exl3_moe_w2_grp_sm_mixed = load_pso("exl3_moe_w2_grouped_small_mixed");
         p_exl3_moe_w1_grp_mixed = load_pso("exl3_moe_w1_grouped_mixed");
+        p_exl3_moe_w1_grp_fused_xh_mixed = load_pso("exl3_moe_w1_grouped_fused_xh_mixed");
         p_exl3_moe_w2_grp_mixed = load_pso("exl3_moe_w2_grouped_mixed");
         p_exl3_moe_slot_pre = load_pso("exl3_moe_slot_hadamard128_pre_f32_to_f16");
         p_exl3_moe_slot_pre_var = load_pso("exl3_moe_slot_hadamard128_pre_f32_to_f16_var");
         p_exl3_moe_w1_var = load_pso("exl3_moe_gemv_from_xh_f16_clamped_relu2_var");
+        p_exl3_moe_w1_fused_xh_var = load_pso("exl3_moe_w1_fused_rot128_to_xh_f16_var");
         p_exl3_moe_w2_var = load_pso("exl3_moe_gemv_from_xh_f16_var");
         p_exl3_moe_w2_sk_var = load_pso("exl3_moe_gemv_splitk_from_xh_f16_var");
         p_exl3_moe_w1_grp_sm_var = load_pso("exl3_moe_w1_grouped_small_var");
+        p_exl3_moe_w1_grp_sm_fused_xh_var = load_pso("exl3_moe_w1_grouped_small_fused_xh_var");
         p_exl3_moe_w2_grp_sm_var = load_pso("exl3_moe_w2_grouped_small_var");
         p_exl3_moe_w1_grp_var = load_pso("exl3_moe_w1_grouped_var");
+        p_exl3_moe_w1_grp_fused_xh_var = load_pso("exl3_moe_w1_grouped_fused_xh_var");
         p_exl3_moe_w2_grp_var = load_pso("exl3_moe_w2_grouped_var");
         p_exl3_moe_down_bf16 = load_pso("exl3_moe_down_reduce_to_bf16");
         dummy_buf = alloc_buf(64);
@@ -1648,20 +1666,21 @@ struct NemoChonkModel::Impl {
                 [wenc setBytes:&mp1 length:sizeof(mp1) atIndex:4];
                 [wenc dispatchThreadgroups:MTLSizeMake((uint32_t)D_lat / 128u, (uint32_t)(T * K), 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
-                [wenc setComputePipelineState:(bw.exp_var_inter ? p_exl3_moe_w1_var : (bw.exp_w1_mixed ? p_exl3_moe_w1_mixed : ensure_exl3_pso(bw.exp_w1_bits_x2).moe_w1))];
+                [wenc setComputePipelineState:(bw.exp_var_inter ? p_exl3_moe_w1_fused_xh_var : (bw.exp_w1_mixed ? p_exl3_moe_w1_fused_xh_mixed : ensure_exl3_pso(bw.exp_w1_bits_x2).moe_w1_fused_xh))];
                 [wenc setBuffer:b_exl3_xh offset:0 atIndex:0];
                 [wenc setBuffer:bw.exp_w1_trellis offset:0 atIndex:1];
                 [wenc setBuffer:bw.exp_w1_svh offset:0 atIndex:2];
-                [wenc setBuffer:d_moe_slot_ids offset:0 atIndex:3];
-                [wenc setBuffer:b_exl3_moe_inter offset:0 atIndex:4];
-                [wenc setBytes:&mp1 length:sizeof(mp1) atIndex:5];
+                [wenc setBuffer:bw.exp_w2_suh offset:0 atIndex:3];
+                [wenc setBuffer:d_moe_slot_ids offset:0 atIndex:4];
+                [wenc setBuffer:b_exl3_moe_inter offset:0 atIndex:5];
+                [wenc setBytes:&mp1 length:sizeof(mp1) atIndex:6];
                 if (bw.exp_w1_mixed) {
-                    [wenc setBuffer:bw.exp_w1_bits_buf offset:0 atIndex:6];
-                    [wenc setBuffer:bw.exp_w1_off_buf offset:0 atIndex:7];
+                    [wenc setBuffer:bw.exp_w1_bits_buf offset:0 atIndex:7];
+                    [wenc setBuffer:bw.exp_w1_off_buf offset:0 atIndex:8];
                 }
                 if (bw.exp_var_inter) {
-                    [wenc setBuffer:bw.exp_inter_buf offset:0 atIndex:8];
-                    [wenc setBuffer:bw.exp_inter_off_buf offset:0 atIndex:9];
+                    [wenc setBuffer:bw.exp_inter_buf offset:0 atIndex:9];
+                    [wenc setBuffer:bw.exp_inter_off_buf offset:0 atIndex:10];
                 }
                 [wenc dispatchThreadgroups:MTLSizeMake(((uint32_t)I_use + 127u) / 128u, (uint32_t)(T * K), 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
@@ -1669,20 +1688,8 @@ struct NemoChonkModel::Impl {
                     (uint32_t)T, (uint32_t)K, (uint32_t)D_lat, (uint32_t)I_use,
                     0u, (uint32_t)vram_slots, bw.exp_w2_stride_words, 0.0f
                 };
-                [wenc setComputePipelineState:(bw.exp_var_inter ? p_exl3_moe_slot_pre_var : p_exl3_moe_slot_pre)];
-                [wenc setBuffer:b_exl3_moe_inter offset:0 atIndex:0];
-                [wenc setBuffer:bw.exp_w2_suh offset:0 atIndex:1];
-                [wenc setBuffer:d_moe_slot_ids offset:0 atIndex:2];
-                [wenc setBuffer:b_exl3_xh offset:0 atIndex:3];
-                [wenc setBytes:&mp2 length:sizeof(mp2) atIndex:4];
-                if (bw.exp_var_inter) {
-                    [wenc setBuffer:bw.exp_inter_buf offset:0 atIndex:5];
-                    [wenc setBuffer:bw.exp_inter_off_buf offset:0 atIndex:6];
-                }
-                [wenc dispatchThreadgroups:MTLSizeMake((uint32_t)I_use / 128u, (uint32_t)(T * K), 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-
                 [wenc setComputePipelineState:(bw.exp_var_inter ? p_exl3_moe_w2_var : (bw.exp_w2_mixed ? p_exl3_moe_w2_mixed : ensure_exl3_pso(bw.exp_w2_bits_x2).moe_w2))];
-                [wenc setBuffer:b_exl3_xh offset:0 atIndex:0];
+                [wenc setBuffer:b_exl3_moe_inter offset:0 atIndex:0];
                 [wenc setBuffer:bw.exp_w2_trellis offset:0 atIndex:1];
                 [wenc setBuffer:bw.exp_w2_svh offset:0 atIndex:2];
                 [wenc setBuffer:d_moe_slot_ids offset:0 atIndex:3];
@@ -2015,38 +2022,23 @@ struct NemoChonkModel::Impl {
             [enc dispatchThreadgroups:MTLSizeMake((uint32_t)D_lat / 128u, (uint32_t)(T * K), 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
             if (T == 1) {
-                [enc setComputePipelineState:(bw.exp_var_inter ? p_exl3_moe_w1_var : (bw.exp_w1_mixed ? p_exl3_moe_w1_mixed : ensure_exl3_pso(bw.exp_w1_bits_x2).moe_w1))];
+                [enc setComputePipelineState:(bw.exp_var_inter ? p_exl3_moe_w1_fused_xh_var : (bw.exp_w1_mixed ? p_exl3_moe_w1_fused_xh_mixed : ensure_exl3_pso(bw.exp_w1_bits_x2).moe_w1_fused_xh))];
                 [enc setBuffer:b_exl3_xh offset:0 atIndex:0];
                 [enc setBuffer:bw.exp_w1_trellis offset:0 atIndex:1];
                 [enc setBuffer:bw.exp_w1_svh offset:0 atIndex:2];
-                [enc setBuffer:d_moe_ids offset:0 atIndex:3];
-                [enc setBuffer:b_exl3_moe_inter offset:0 atIndex:4];
-                [enc setBytes:&mp1 length:sizeof(mp1) atIndex:5];
+                [enc setBuffer:bw.exp_w2_suh offset:0 atIndex:3];
+                [enc setBuffer:d_moe_ids offset:0 atIndex:4];
+                [enc setBuffer:b_exl3_moe_inter offset:0 atIndex:5];
+                [enc setBytes:&mp1 length:sizeof(mp1) atIndex:6];
                 if (bw.exp_w1_mixed) {
-                    [enc setBuffer:bw.exp_w1_bits_buf offset:0 atIndex:6];
-                    [enc setBuffer:bw.exp_w1_off_buf offset:0 atIndex:7];
+                    [enc setBuffer:bw.exp_w1_bits_buf offset:0 atIndex:7];
+                    [enc setBuffer:bw.exp_w1_off_buf offset:0 atIndex:8];
                 }
                 if (bw.exp_var_inter) {
-                    [enc setBuffer:bw.exp_inter_buf offset:0 atIndex:8];
-                    [enc setBuffer:bw.exp_inter_off_buf offset:0 atIndex:9];
+                    [enc setBuffer:bw.exp_inter_buf offset:0 atIndex:9];
+                    [enc setBuffer:bw.exp_inter_off_buf offset:0 atIndex:10];
                 }
                 [enc dispatchThreadgroups:MTLSizeMake(((uint32_t)I_use + 127u) / 128u, (uint32_t)(T * K), 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-                Exl3MoeParams mp2{
-                    (uint32_t)T, (uint32_t)K, (uint32_t)D_lat, (uint32_t)I_use,
-                    0u, (uint32_t)E, bw.exp_w2_stride_words, 0.0f
-                };
-                [enc setComputePipelineState:(bw.exp_var_inter ? p_exl3_moe_slot_pre_var : p_exl3_moe_slot_pre)];
-                [enc setBuffer:b_exl3_moe_inter offset:0 atIndex:0];
-                [enc setBuffer:bw.exp_w2_suh offset:0 atIndex:1];
-                [enc setBuffer:d_moe_ids offset:0 atIndex:2];
-                [enc setBuffer:b_exl3_xh offset:0 atIndex:3];
-                [enc setBytes:&mp2 length:sizeof(mp2) atIndex:4];
-                if (bw.exp_var_inter) {
-                    [enc setBuffer:bw.exp_inter_buf offset:0 atIndex:5];
-                    [enc setBuffer:bw.exp_inter_off_buf offset:0 atIndex:6];
-                }
-                [enc dispatchThreadgroups:MTLSizeMake((uint32_t)I_use / 128u, (uint32_t)(T * K), 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
                 const uint32_t sk2 = std::min<uint32_t>(8u, std::max<uint32_t>(1u, (uint32_t)I_use / 64u));
                 Exl3MoeSplitKParams msk2{
@@ -2054,7 +2046,7 @@ struct NemoChonkModel::Impl {
                     0u, (uint32_t)E, bw.exp_w2_stride_words, sk2, 0.0f
                 };
                 [enc setComputePipelineState:(bw.exp_var_inter ? p_exl3_moe_w2_sk_var : (bw.exp_w2_mixed ? p_exl3_moe_w2_sk_mixed : ensure_exl3_pso(bw.exp_w2_bits_x2).moe_w2_splitk))];
-                [enc setBuffer:b_exl3_xh offset:0 atIndex:0];
+                [enc setBuffer:b_exl3_moe_inter offset:0 atIndex:0];
                 [enc setBuffer:bw.exp_w2_trellis offset:0 atIndex:1];
                 [enc setBuffer:d_moe_ids offset:0 atIndex:2];
                 [enc setBuffer:b_exl3_yh offset:0 atIndex:3];
@@ -2094,10 +2086,10 @@ struct NemoChonkModel::Impl {
                     bw.exp_w1_stride_words, cfg.clamped_relu2_scale
                 };
                 id<MTLComputePipelineState> pw1 = bw.exp_var_inter
-                    ? (use_large ? p_exl3_moe_w1_grp_var : p_exl3_moe_w1_grp_sm_var)
+                    ? (use_large ? p_exl3_moe_w1_grp_fused_xh_var : p_exl3_moe_w1_grp_sm_fused_xh_var)
                     : (bw.exp_w1_mixed
-                        ? (use_large ? p_exl3_moe_w1_grp_mixed : p_exl3_moe_w1_grp_sm_mixed)
-                        : (use_large ? ensure_exl3_pso(bw.exp_w1_bits_x2).moe_w1_grp : ensure_exl3_pso(bw.exp_w1_bits_x2).moe_w1_grp_sm));
+                        ? (use_large ? p_exl3_moe_w1_grp_fused_xh_mixed : p_exl3_moe_w1_grp_sm_fused_xh_mixed)
+                        : (use_large ? ensure_exl3_pso(bw.exp_w1_bits_x2).moe_w1_grp_fused_xh : ensure_exl3_pso(bw.exp_w1_bits_x2).moe_w1_grp_sm_fused_xh));
                 [enc setComputePipelineState:pw1];
                 [enc setBuffer:b_exl3_xh offset:0 atIndex:0];
                 [enc setBuffer:d_moe_exp_offsets offset:0 atIndex:1];
@@ -2106,15 +2098,16 @@ struct NemoChonkModel::Impl {
                 [enc setBuffer:d_moe_active_count offset:0 atIndex:4];
                 [enc setBuffer:bw.exp_w1_trellis offset:0 atIndex:5];
                 [enc setBuffer:bw.exp_w1_svh offset:0 atIndex:6];
-                [enc setBuffer:b_exl3_moe_inter offset:0 atIndex:7];
-                [enc setBytes:&gp1 length:sizeof(gp1) atIndex:8];
+                [enc setBuffer:bw.exp_w2_suh offset:0 atIndex:7];
+                [enc setBuffer:b_exl3_moe_inter offset:0 atIndex:8];
+                [enc setBytes:&gp1 length:sizeof(gp1) atIndex:9];
                 if (bw.exp_w1_mixed) {
-                    [enc setBuffer:bw.exp_w1_bits_buf offset:0 atIndex:9];
-                    [enc setBuffer:bw.exp_w1_off_buf offset:0 atIndex:10];
+                    [enc setBuffer:bw.exp_w1_bits_buf offset:0 atIndex:10];
+                    [enc setBuffer:bw.exp_w1_off_buf offset:0 atIndex:11];
                 }
                 if (bw.exp_var_inter) {
-                    [enc setBuffer:bw.exp_inter_buf offset:0 atIndex:11];
-                    [enc setBuffer:bw.exp_inter_off_buf offset:0 atIndex:12];
+                    [enc setBuffer:bw.exp_inter_buf offset:0 atIndex:12];
+                    [enc setBuffer:bw.exp_inter_off_buf offset:0 atIndex:13];
                 }
                 [enc dispatchThreadgroups:MTLSizeMake(((uint32_t)I_use + 127u) / 128u, (uint32_t)max_act, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
@@ -2122,18 +2115,6 @@ struct NemoChonkModel::Impl {
                     (uint32_t)T, (uint32_t)K, (uint32_t)D_lat, (uint32_t)I_use,
                     0u, (uint32_t)E, bw.exp_w2_stride_words, 0.0f
                 };
-                [enc setComputePipelineState:(bw.exp_var_inter ? p_exl3_moe_slot_pre_var : p_exl3_moe_slot_pre)];
-                [enc setBuffer:b_exl3_moe_inter offset:0 atIndex:0];
-                [enc setBuffer:bw.exp_w2_suh offset:0 atIndex:1];
-                [enc setBuffer:d_moe_ids offset:0 atIndex:2];
-                [enc setBuffer:b_exl3_xh offset:0 atIndex:3];
-                [enc setBytes:&mp2 length:sizeof(mp2) atIndex:4];
-                if (bw.exp_var_inter) {
-                    [enc setBuffer:bw.exp_inter_buf offset:0 atIndex:5];
-                    [enc setBuffer:bw.exp_inter_off_buf offset:0 atIndex:6];
-                }
-                [enc dispatchThreadgroups:MTLSizeMake((uint32_t)I_use / 128u, (uint32_t)(T * K), 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-
                 Exl3MoeGroupedParams gp2{
                     (uint32_t)T, (uint32_t)K, (uint32_t)E, (uint32_t)D_lat, (uint32_t)I_use,
                     bw.exp_w2_stride_words, 0.0f
@@ -2144,7 +2125,7 @@ struct NemoChonkModel::Impl {
                         ? (use_large ? p_exl3_moe_w2_grp_mixed : p_exl3_moe_w2_grp_sm_mixed)
                         : (use_large ? ensure_exl3_pso(bw.exp_w2_bits_x2).moe_w2_grp : ensure_exl3_pso(bw.exp_w2_bits_x2).moe_w2_grp_sm));
                 [enc setComputePipelineState:pw2];
-                [enc setBuffer:b_exl3_xh offset:0 atIndex:0];
+                [enc setBuffer:b_exl3_moe_inter offset:0 atIndex:0];
                 [enc setBuffer:d_moe_exp_offsets offset:0 atIndex:1];
                 [enc setBuffer:d_moe_sorted_pairs offset:0 atIndex:2];
                 [enc setBuffer:d_moe_active_exps offset:0 atIndex:3];

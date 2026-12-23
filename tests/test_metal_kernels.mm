@@ -17396,6 +17396,246 @@ int main() {
             }
             EXPECT_TRUE(std::sqrt(num) / std::max(std::sqrt(den), 1e-12) < 1e-2);
         });
+        run_test("exl3_quant_skeleton_all_bitrates_parity", []() {
+            auto p_pre = g_ctx.pso("exl3_hadamard128_pre_f32_to_f16");
+            auto p_post = g_ctx.pso("exl3_hadamard128_post_f32");
+            auto p_post_sk = g_ctx.pso("exl3_hadamard128_post_splitk_f32");
+            EXPECT_TRUE(p_pre != nil && p_post != nil && p_post_sk != nil);
+
+            auto f16_bits = [](float f) -> uint16_t { return ink::exl3_f32_to_f16_bits(f); };
+            std::mt19937 rng(202604u);
+            std::uniform_real_distribution<float> dist(-0.35f, 0.35f);
+
+            const uint32_t N = 128u;
+            const uint32_t K = 256u;
+            std::vector<uint16_t> h_suh(K), h_svh(N);
+            for (auto& s : h_suh) s = f16_bits(dist(rng) + 1.0f);
+            for (auto& s : h_svh) s = f16_bits(dist(rng) + 1.0f);
+            auto bsuh = g_ctx.buf(K * sizeof(uint16_t), h_suh.data());
+            auto bsvh = g_ctx.buf(N * sizeof(uint16_t), h_svh.data());
+
+            struct HParams { uint32_t M; uint32_t K; };
+            struct GParams { uint32_t M; uint32_t N; uint32_t K; };
+            struct SKParams { uint32_t M; uint32_t N; uint32_t K; uint32_t split_k; float clamp_scale; };
+
+            for (uint32_t bx2 : ink::kExl3SupportedBitsX2) {
+                auto p_qs_gemv = g_ctx.pso_const_u32("exl3_qs_gemv_from_xh_f16", bx2);
+                auto p_qs_sk = g_ctx.pso_const_u32("exl3_qs_gemv_splitk_m1_from_xh_f16", bx2);
+                auto p_qs_gemm = g_ctx.pso_const_u32("exl3_qs_gemm_from_xh_f16", bx2);
+                auto p_ref_gemv = g_ctx.pso_const_u32("exl3_gemv_from_xh_f16", bx2);
+                EXPECT_TRUE(p_qs_gemv != nil && p_qs_sk != nil && p_qs_gemm != nil && p_ref_gemv != nil);
+                if (!p_qs_gemv || !p_qs_sk || !p_qs_gemm || !p_ref_gemv) return;
+
+                std::vector<uint32_t> h_t((K / 16u) * (N / 16u) * (bx2 * 4u));
+                for (auto& w : h_t) w = rng();
+                auto bt = g_ctx.buf(h_t.size() * sizeof(uint32_t), h_t.data());
+
+                {
+                    const uint32_t M = 1u;
+                    std::vector<float> h_x(M * K), h_ref(M * N, 0.0f);
+                    for (auto& v : h_x) v = dist(rng);
+                    ink::exl3_gemv_cpu(h_x.data(), h_t.data(), h_suh.data(), h_svh.data(), h_ref.data(), M, N, K, (int)bx2);
+                    auto bx = g_ctx.buf(h_x.size() * sizeof(float), h_x.data());
+                    auto bxh = g_ctx.buf(h_x.size() * sizeof(uint16_t));
+                    auto by_qs = g_ctx.buf(M * N * sizeof(float));
+                    auto by_ref = g_ctx.buf(M * N * sizeof(float));
+                    auto by_sk_part = g_ctx.buf(4u * M * N * sizeof(float));
+                    auto by_sk = g_ctx.buf(M * N * sizeof(float));
+
+                    HParams hp{M, K};
+                    GParams gp{M, N, K};
+                    SKParams skp{M, N, K, 4u, 0.0f};
+                    id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+                    [enc setComputePipelineState:p_pre];
+                    [enc setBuffer:bx offset:0 atIndex:0];
+                    [enc setBuffer:bsuh offset:0 atIndex:1];
+                    [enc setBuffer:bxh offset:0 atIndex:2];
+                    [enc setBytes:&hp length:sizeof(hp) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(K / 128u, M, 1u) threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+
+                    [enc setComputePipelineState:p_qs_gemv];
+                    [enc setBuffer:bxh offset:0 atIndex:0];
+                    [enc setBuffer:bt offset:0 atIndex:1];
+                    [enc setBuffer:bsvh offset:0 atIndex:2];
+                    [enc setBuffer:by_qs offset:0 atIndex:3];
+                    [enc setBytes:&gp length:sizeof(gp) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(N / 128u, M, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+
+                    [enc setComputePipelineState:p_ref_gemv];
+                    [enc setBuffer:bxh offset:0 atIndex:0];
+                    [enc setBuffer:bt offset:0 atIndex:1];
+                    [enc setBuffer:bsvh offset:0 atIndex:2];
+                    [enc setBuffer:by_ref offset:0 atIndex:3];
+                    [enc setBytes:&gp length:sizeof(gp) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(N / 128u, M, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+
+                    [enc setComputePipelineState:p_qs_sk];
+                    [enc setBuffer:bxh offset:0 atIndex:0];
+                    [enc setBuffer:bt offset:0 atIndex:1];
+                    [enc setBuffer:by_sk_part offset:0 atIndex:2];
+                    [enc setBytes:&skp length:sizeof(skp) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake((N / 16u + 3u) / 4u, 1u, 4u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+
+                    [enc setComputePipelineState:p_post_sk];
+                    [enc setBuffer:by_sk_part offset:0 atIndex:0];
+                    [enc setBuffer:bsvh offset:0 atIndex:1];
+                    [enc setBuffer:by_sk offset:0 atIndex:2];
+                    [enc setBytes:&skp length:sizeof(skp) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(N / 128u, M, 1u) threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+
+                    [enc endEncoding];
+                    EXPECT_TRUE(g_ctx.run_cb(cb));
+
+                    const float* got_qs = (const float*)by_qs.contents;
+                    const float* got_ref = (const float*)by_ref.contents;
+                    const float* got_sk = (const float*)by_sk.contents;
+                    float max_err_cpu = 0.0f;
+                    float max_err_ref = 0.0f;
+                    float max_err_sk = 0.0f;
+                    for (uint32_t i = 0u; i < N; ++i) {
+                        max_err_cpu = std::max(max_err_cpu, std::fabs(got_qs[i] - h_ref[i]));
+                        max_err_ref = std::max(max_err_ref, std::fabs(got_qs[i] - got_ref[i]));
+                        max_err_sk = std::max(max_err_sk, std::fabs(got_sk[i] - h_ref[i]));
+                    }
+                    EXPECT_TRUE(max_err_cpu < 2e-2f);
+                    EXPECT_TRUE(max_err_ref < 1e-5f);
+                    EXPECT_TRUE(max_err_sk < 2e-2f);
+                }
+
+                {
+                    const uint32_t M = 36u;
+                    std::vector<float> h_x(M * K), h_ref(M * N, 0.0f);
+                    for (auto& v : h_x) v = dist(rng);
+                    ink::exl3_gemv_cpu(h_x.data(), h_t.data(), h_suh.data(), h_svh.data(), h_ref.data(), M, N, K, (int)bx2);
+                    auto bx = g_ctx.buf(h_x.size() * sizeof(float), h_x.data());
+                    auto bxh = g_ctx.buf(h_x.size() * sizeof(uint16_t));
+                    auto byh = g_ctx.buf(M * N * sizeof(float));
+                    auto by = g_ctx.buf(M * N * sizeof(float));
+
+                    HParams hp{M, K}, hpost{M, N};
+                    GParams gp{M, N, K};
+                    id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+                    [enc setComputePipelineState:p_pre];
+                    [enc setBuffer:bx offset:0 atIndex:0];
+                    [enc setBuffer:bsuh offset:0 atIndex:1];
+                    [enc setBuffer:bxh offset:0 atIndex:2];
+                    [enc setBytes:&hp length:sizeof(hp) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(K / 128u, M, 1u) threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+
+                    [enc setComputePipelineState:p_qs_gemm];
+                    [enc setBuffer:bxh offset:0 atIndex:0];
+                    [enc setBuffer:bt offset:0 atIndex:1];
+                    [enc setBuffer:byh offset:0 atIndex:2];
+                    [enc setBytes:&gp length:sizeof(gp) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake((N + 63u) / 64u, (M + 31u) / 32u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+
+                    [enc setComputePipelineState:p_post];
+                    [enc setBuffer:byh offset:0 atIndex:0];
+                    [enc setBuffer:bsvh offset:0 atIndex:1];
+                    [enc setBuffer:by offset:0 atIndex:2];
+                    [enc setBytes:&hpost length:sizeof(hpost) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(N / 128u, M, 1u) threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+
+                    [enc endEncoding];
+                    EXPECT_TRUE(g_ctx.run_cb(cb));
+
+                    const float* got = (const float*)by.contents;
+                    float max_err = 0.0f;
+                    for (size_t i = 0; i < h_ref.size(); ++i) {
+                        max_err = std::max(max_err, std::fabs(got[i] - h_ref[i]));
+                    }
+                    EXPECT_TRUE(max_err < 3e-2f);
+                }
+            }
+
+            {
+                const uint32_t E = 2u, T = 1u, top_k = 2u, I = 128u, D = 256u;
+                const uint32_t bx2 = 6u;
+                const uint32_t stride_words = (D / 16u) * (I / 16u) * (bx2 * 4u);
+                std::vector<uint32_t> h_w1_t(E * stride_words);
+                for (auto& w : h_w1_t) w = rng();
+                std::vector<uint16_t> h_w1_suh(E * D), h_w1_svh(E * I), h_w2_suh(E * I);
+                for (auto& s : h_w1_suh) s = f16_bits(dist(rng) + 1.0f);
+                for (auto& s : h_w1_svh) s = f16_bits(dist(rng) + 1.0f);
+                for (auto& s : h_w2_suh) s = f16_bits(dist(rng) + 1.0f);
+                std::vector<float> h_in(T * D);
+                for (auto& v : h_in) v = dist(rng);
+                int32_t h_ids[2] = {0, 1};
+
+                auto b_in = g_ctx.buf(h_in.size() * sizeof(float), h_in.data());
+                auto b_w1_t = g_ctx.buf(h_w1_t.size() * sizeof(uint32_t), h_w1_t.data());
+                auto b_w1_suh = g_ctx.buf(h_w1_suh.size() * sizeof(uint16_t), h_w1_suh.data());
+                auto b_w1_svh = g_ctx.buf(h_w1_svh.size() * sizeof(uint16_t), h_w1_svh.data());
+                auto b_w2_suh = g_ctx.buf(h_w2_suh.size() * sizeof(uint16_t), h_w2_suh.data());
+                auto b_ids = g_ctx.buf(sizeof(h_ids), h_ids);
+                auto b_xh = g_ctx.buf(T * top_k * D * sizeof(uint16_t));
+                auto b_inter_f32 = g_ctx.buf(T * top_k * I * sizeof(float));
+                auto b_xh_ref = g_ctx.buf(T * top_k * I * sizeof(uint16_t));
+                auto b_xh_fused = g_ctx.buf(T * top_k * I * sizeof(uint16_t));
+
+                auto p_moe_pre = g_ctx.pso("exl3_moe_hadamard128_pre_f32_to_f16");
+                auto p_moe_w1 = g_ctx.pso_const_u32("exl3_moe_gemv_from_xh_f16_clamped_relu2", bx2);
+                auto p_moe_slot_pre = g_ctx.pso("exl3_moe_slot_hadamard128_pre_f32_to_f16");
+                auto p_moe_w1_fused = g_ctx.pso_const_u32("exl3_moe_w1_fused_rot128_to_xh_f16", bx2);
+                EXPECT_TRUE(p_moe_pre != nil && p_moe_w1 != nil && p_moe_slot_pre != nil && p_moe_w1_fused != nil);
+
+                struct MoeP { uint32_t T, top_k, N, K, e_start, e_count, stride_words; float clamp_val; };
+                MoeP mp1{T, top_k, I, D, 0u, E, stride_words, 16.0f};
+                MoeP mp2{T, top_k, D, I, 0u, E, 0u, 0.0f};
+                id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+                [enc setComputePipelineState:p_moe_pre];
+                [enc setBuffer:b_in offset:0 atIndex:0];
+                [enc setBuffer:b_w1_suh offset:0 atIndex:1];
+                [enc setBuffer:b_ids offset:0 atIndex:2];
+                [enc setBuffer:b_xh offset:0 atIndex:3];
+                [enc setBytes:&mp1 length:sizeof(mp1) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(D / 128u, T * top_k, 1u) threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+
+                [enc setComputePipelineState:p_moe_w1];
+                [enc setBuffer:b_xh offset:0 atIndex:0];
+                [enc setBuffer:b_w1_t offset:0 atIndex:1];
+                [enc setBuffer:b_w1_svh offset:0 atIndex:2];
+                [enc setBuffer:b_ids offset:0 atIndex:3];
+                [enc setBuffer:b_inter_f32 offset:0 atIndex:4];
+                [enc setBytes:&mp1 length:sizeof(mp1) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(I / 128u, T * top_k, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+
+                [enc setComputePipelineState:p_moe_slot_pre];
+                [enc setBuffer:b_inter_f32 offset:0 atIndex:0];
+                [enc setBuffer:b_w2_suh offset:0 atIndex:1];
+                [enc setBuffer:b_ids offset:0 atIndex:2];
+                [enc setBuffer:b_xh_ref offset:0 atIndex:3];
+                [enc setBytes:&mp2 length:sizeof(mp2) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(I / 128u, T * top_k, 1u) threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+
+                [enc setComputePipelineState:p_moe_w1_fused];
+                [enc setBuffer:b_xh offset:0 atIndex:0];
+                [enc setBuffer:b_w1_t offset:0 atIndex:1];
+                [enc setBuffer:b_w1_svh offset:0 atIndex:2];
+                [enc setBuffer:b_w2_suh offset:0 atIndex:3];
+                [enc setBuffer:b_ids offset:0 atIndex:4];
+                [enc setBuffer:b_xh_fused offset:0 atIndex:5];
+                [enc setBytes:&mp1 length:sizeof(mp1) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(I / 128u, T * top_k, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+
+                [enc endEncoding];
+                EXPECT_TRUE(g_ctx.run_cb(cb));
+
+                const uint16_t* ref_h = (const uint16_t*)b_xh_ref.contents;
+                const uint16_t* fus_h = (const uint16_t*)b_xh_fused.contents;
+                uint32_t diffs = 0u;
+                for (uint32_t i = 0u; i < T * top_k * I; ++i) {
+                    if (ref_h[i] != fus_h[i]) ++diffs;
+                }
+                EXPECT_TRUE(diffs == 0u);
+            }
+        });
         printf("Metal kernel tests: %d passed, %d failed\n", g_passed, g_failed);
         return g_failed == 0 ? 0 : 1;
     }
