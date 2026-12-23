@@ -172,7 +172,7 @@ src/models/nemochonk/rocm/dflash2.o: src/models/nemochonk/rocm/dflash2.hip src/m
 src/rocm/kernels_exl3.o: src/rocm/kernels_exl3.hip src/rocm/kernels_exl3.hpp src/exl3_math.hpp
 	$(HIPCC) $(HIPFLAGS) -x hip -c src/rocm/kernels_exl3.hip -o src/rocm/kernels_exl3.o
 
-src/rocm/kernels_fitq.o: src/rocm/kernels_fitq.hip src/rocm/kernels_fitq.hpp
+src/rocm/kernels_fitq.o: src/rocm/kernels_fitq.hip src/rocm/kernels_fitq.hpp src/rocm/quant_skeleton.hpp
 	$(HIPCC) $(HIPFLAGS) -x hip -c src/rocm/kernels_fitq.hip -o src/rocm/kernels_fitq.o
 
 src/rocm/deepseek_v41_kernels.o: src/rocm/deepseek_v41_kernels.hip src/rocm/deepseek_v41_kernels.hpp
@@ -190,16 +190,20 @@ tests/test_host: tests/test_host.cpp tests/test_host_coverage.inc tests/test_exp
 tests/test_rocm_kernels: tests/test_rocm_kernels.hip src/dflash2/rocm/kernels.o src/models/inkling/rocm/kernels.o src/models/qwen4/rocm/kernels.o src/models/muse_glimmer/rocm/kernels.o src/models/nemochonk/rocm/kernels.o src/models/nemochonk/rocm/dsa_kernels.o src/rocm/kernels_exl3.o src/rocm/deepseek_v41_kernels.o src/dflash2/rocm/kernels.hpp src/models/inkling/rocm/kernels.hpp src/models/qwen4/rocm/kernels.hpp src/models/muse_glimmer/rocm/kernels.hpp src/models/muse_glimmer/config.hpp src/models/nemochonk/rocm/kernels.hpp src/models/nemochonk/rocm/dsa_kernels.hpp src/rocm/kernels_exl3.hpp src/rocm/deepseek_v41_kernels.hpp src/exl3_math.hpp src/sampling.hpp
 	$(HIPCC) $(HIPFLAGS) -x hip tests/test_rocm_kernels.hip -x none src/dflash2/rocm/kernels.o src/models/inkling/rocm/kernels.o src/models/qwen4/rocm/kernels.o src/models/muse_glimmer/rocm/kernels.o src/models/nemochonk/rocm/kernels.o src/models/nemochonk/rocm/dsa_kernels.o src/rocm/kernels_exl3.o src/rocm/deepseek_v41_kernels.o -o tests/test_rocm_kernels $(LDFLAGS)
 
+tests/test_rocm_quant_skeleton: tests/test_rocm_quant_skeleton.hip src/rocm/kernels_fitq.o src/rocm/kernels_fitq.hpp src/rocm/quant_skeleton.hpp src/fitq_format.hpp src/models/qwen4/fitq_weights.hpp
+	$(HIPCC) $(HIPFLAGS) -x hip tests/test_rocm_quant_skeleton.hip -x none src/rocm/kernels_fitq.o -o tests/test_rocm_quant_skeleton $(LDFLAGS)
+
 # Optional integration test. Pass the Qwen4 NVFP4 checkpoint directory at runtime.
 tests/test_qwen4_rocm_prefill tests/test_qwen4_rocm_decode: %: %.hip $(filter-out src/main_rocm.o,$(ROCM_OBJS)) $(ROCM_HDRS)
 	$(HIPCC) $(HIPFLAGS) -x hip $< -x none $(filter %.o,$^) -o $@ $(LDFLAGS)
 
-test: tests/test_host tests/test_rocm_kernels
+test: tests/test_host tests/test_rocm_kernels tests/test_rocm_quant_skeleton
 	./tests/test_host
 	./tests/test_rocm_kernels
+	./tests/test_rocm_quant_skeleton
 
 clean:
-	rm -f $(TARGET) $(ROCM_OBJS) tests/test_host tests/test_host_asan tests/test_host_cov tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_rocm_kernels tests/test_qwen4_rocm_prefill tests/test_qwen4_rocm_decode
+	rm -f $(TARGET) $(ROCM_OBJS) tests/test_host tests/test_host_asan tests/test_host_cov tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_rocm_kernels tests/test_rocm_quant_skeleton tests/test_qwen4_rocm_prefill tests/test_qwen4_rocm_decode
 else
 UNAME_M := $(shell uname -m)
 NVCC ?= /usr/local/cuda/bin/nvcc

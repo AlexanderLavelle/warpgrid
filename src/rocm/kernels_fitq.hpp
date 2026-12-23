@@ -72,7 +72,8 @@ void launch_fitq_packed_linear_bf16(
     float centre,
     uint32_t rot_in,
     uint32_t rot_out,
-    hipStream_t stream);
+    hipStream_t stream,
+    bool skip_rot_in = false);
 
 void launch_fitq_plain8_linear_bf16(
     const __hip_bfloat16* x,
