@@ -148,6 +148,8 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/prefix_cache.hpp"
 #include "../src/reap_profile.hpp"
 #include "../src/safetensors.hpp"
+#include "../src/fitq_format.hpp"
+#include "../src/fitq_loader.hpp"
 #include "../src/sampling.hpp"
 #include "../src/dspark_sampled_chain.hpp"
 #include "../src/elastic_decode.hpp"
@@ -17122,6 +17124,7 @@ static void test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip() {
 }
 
 #include "test_expert_offload.inc"
+#include "test_fitq.inc"
 
 static void test_host_test_cli_flag_parsing() {
     ink::HostTestCli cfg;
@@ -17203,6 +17206,9 @@ int main(int argc, char** argv) {
     ink::win32::ensure_winsock();
 #endif
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
+    run_test("test_fitq_19_official_conformance_vectors", test_fitq_19_official_conformance_vectors);
+    run_test("test_fitq_hadamard_signs_and_dequant_kinds", test_fitq_hadamard_signs_and_dequant_kinds);
+    run_test("test_fitq_synthetic_container_roundtrip_and_negative_security", test_fitq_synthetic_container_roundtrip_and_negative_security);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
     run_test("test_safetensors_portable_read_into_and_errors", test_safetensors_portable_read_into_and_errors);
     run_test("test_tokenizer_render_chat_and_tools", test_tokenizer_render_chat_and_tools);
