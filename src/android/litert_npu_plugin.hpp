@@ -192,16 +192,17 @@ public:
             }
         }
 
-#ifdef _WIN32
-        res.fallback_reason = "LiteRT Android NPU runtime is not supported on Windows host";
-        last_probe_ = res;
-        return res;
-#else
         if (cfg.runtime_lib_path.empty()) {
             res.fallback_reason = "empty runtime_lib_path";
             last_probe_ = res;
             return res;
         }
+
+#ifdef _WIN32
+        res.fallback_reason = "LiteRT Android NPU runtime is not supported on Windows host";
+        last_probe_ = res;
+        return res;
+#else
 
         void* h = ::dlopen(cfg.runtime_lib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
         if (!h) {
