@@ -19,6 +19,7 @@
 #include "../src/sampling.hpp"
 #include "../src/exl3_format.hpp"
 #include "../src/fitq_format.hpp"
+#include "../src/models/qwen4/fitq_weights.hpp"
 #include "metal/metal_smallbox.hpp"
 #include "models/muse_glimmer/config.hpp"
 #include "models/nemochonk/config.hpp"
@@ -16613,6 +16614,290 @@ int main() {
                 double rel_err = std::sqrt(num) / std::max(std::sqrt(den), 1e-12);
                 EXPECT_TRUE(rel_err < 1e-3);
             }
+        });
+
+        run_test("fitq_qwen4_rot8192_bf16_linear_and_moe_parity", []() {
+            struct FitqRotParams { uint32_t M; uint32_t D; uint32_t block; uint32_t has_signs; uint32_t is_inv; };
+            struct FitqRotOutParams { uint32_t M; uint32_t D; uint32_t block; uint32_t has_signs; uint32_t out_fp32; };
+            struct FitqEmbedParams { uint32_t T; uint32_t D; };
+            struct FitqMoeGuParams { uint32_t T; uint32_t K_top; uint32_t D; uint32_t inter2; };
+            struct FitqMoeMidParams { uint32_t slots; uint32_t inter; uint32_t gu_rot_out; uint32_t dn_rot_in; };
+            struct FitqMoeDnParams { uint32_t slots; uint32_t D; uint32_t inter; };
+            struct FitqMoeRedParams { uint32_t T; uint32_t K_top; uint32_t D; uint32_t dn_rot_out; };
+
+            auto p_rot_in = g_ctx.pso("fitq_fwht_rot_bf16_to_f32");
+            auto p_rot_out = g_ctx.pso("fitq_fwht_rot_f32_to_bf16");
+            auto p_embed = g_ctx.pso("fitq_embed_int8row_bf16");
+            auto p_moe_gu = g_ctx.pso("fitq_qwen4_moe_gate_up_f32");
+            auto p_moe_mid = g_ctx.pso("fitq_qwen4_moe_gu_unrot_swiglu_rot_f32");
+            auto p_moe_dn = g_ctx.pso("fitq_qwen4_moe_down_f32");
+            auto p_moe_red = g_ctx.pso("fitq_qwen4_moe_down_unrot_reduce_bf16");
+
+            std::mt19937 rng(99112233u);
+            std::uniform_real_distribution<float> fdist(-1.0f, 1.0f);
+            std::uniform_int_distribution<uint32_t> udist(0u, 0xFFFFFFFFu);
+
+            const uint32_t D8 = 8192u;
+            std::vector<uint16_t> h_x8_bf(D8);
+            std::vector<float> h_x8_f(D8);
+            for (uint32_t i = 0u; i < D8; ++i) {
+                float v = fdist(rng);
+                uint32_t u = 0u;
+                std::memcpy(&u, &v, 4u);
+                h_x8_bf[i] = static_cast<uint16_t>(u >> 16u);
+                u = static_cast<uint32_t>(h_x8_bf[i]) << 16u;
+                std::memcpy(&h_x8_f[i], &u, 4u);
+            }
+            std::vector<uint32_t> h_sin8(D8 / 32u);
+            for (auto& v : h_sin8) v = udist(rng);
+            std::vector<float> h_ref8 = h_x8_f;
+            ink::fitq_apply_rot_f32(h_ref8.data(), D8, D8, h_sin8.data());
+
+            auto b_x8 = g_ctx.buf(h_x8_bf.size() * 2u, h_x8_bf.data());
+            auto b_sin8 = g_ctx.buf(h_sin8.size() * 4u, h_sin8.data());
+            auto b_y8 = g_ctx.buf(D8 * 4u);
+            {
+                id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                FitqRotParams rp{1u, D8, D8, 1u, 0u};
+                [enc setComputePipelineState:p_rot_in];
+                [enc setBuffer:b_x8 offset:0 atIndex:0];
+                [enc setBuffer:b_sin8 offset:0 atIndex:1];
+                [enc setBuffer:b_y8 offset:0 atIndex:2];
+                [enc setBytes:&rp length:sizeof(rp) atIndex:3];
+                [enc setThreadgroupMemoryLength:D8 * sizeof(float) atIndex:0];
+                [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
+                    threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+                [enc endEncoding];
+                EXPECT_TRUE(g_ctx.run_cb(cb));
+                const float* got8 = (const float*)b_y8.contents;
+                double num = 0.0, den = 0.0;
+                for (uint32_t i = 0u; i < D8; ++i) {
+                    double d = static_cast<double>(got8[i]) - static_cast<double>(h_ref8[i]);
+                    num += d * d;
+                    den += static_cast<double>(h_ref8[i]) * static_cast<double>(h_ref8[i]);
+                }
+                EXPECT_TRUE(std::sqrt(num) / std::max(std::sqrt(den), 1e-12) < 1e-4);
+            }
+
+            {
+                const uint32_t T_e = 3u, D_e = 64u, V_e = 8u;
+                std::vector<int32_t> h_tids = {5, 0, 7};
+                std::vector<uint8_t> h_u8(V_e * D_e);
+                for (size_t i = 0; i < h_u8.size(); ++i) h_u8[i] = static_cast<uint8_t>((i * 29u) & 255u);
+                std::vector<uint16_t> h_sc(V_e);
+                for (uint32_t r = 0u; r < V_e; ++r) {
+                    float s = 0.01f * static_cast<float>(r + 1u);
+                    uint32_t u = 0u;
+                    std::memcpy(&u, &s, 4u);
+                    uint32_t sign = (u >> 16u) & 0x8000u;
+                    int32_t exp = static_cast<int32_t>((u >> 23u) & 0xFFu) - 127 + 15;
+                    uint32_t mant = u & 0x7FFFFFu;
+                    h_sc[r] = static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10u) | (mant >> 13u));
+                }
+                auto b_tids = g_ctx.buf(h_tids.size() * 4u, h_tids.data());
+                auto b_u8 = g_ctx.buf(h_u8.size(), h_u8.data());
+                auto b_sc = g_ctx.buf(h_sc.size() * 2u, h_sc.data());
+                auto b_out = g_ctx.buf(T_e * D_e * 2u);
+                id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                FitqEmbedParams ep{T_e, D_e};
+                [enc setComputePipelineState:p_embed];
+                [enc setBuffer:b_tids offset:0 atIndex:0];
+                [enc setBuffer:b_u8 offset:0 atIndex:1];
+                [enc setBuffer:b_sc offset:0 atIndex:2];
+                [enc setBuffer:b_out offset:0 atIndex:3];
+                [enc setBytes:&ep length:sizeof(ep) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(T_e, 1u, 1u)
+                    threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
+                [enc endEncoding];
+                EXPECT_TRUE(g_ctx.run_cb(cb));
+                const uint16_t* got = (const uint16_t*)b_out.contents;
+                for (uint32_t t = 0u; t < T_e; ++t) {
+                    const uint32_t row = static_cast<uint32_t>(h_tids[t]);
+                    const float sr = ink::fitq_f16_to_f32(h_sc[row]);
+                    for (uint32_t c = 0u; c < D_e; ++c) {
+                        const float want = sr * static_cast<float>(static_cast<int>(h_u8[row * D_e + c]) - 128);
+                        uint32_t u = static_cast<uint32_t>(got[t * D_e + c]) << 16u;
+                        float gv = 0.0f;
+                        std::memcpy(&gv, &u, 4u);
+                        EXPECT_TRUE(std::fabs(gv - want) <= std::max(1e-2f, std::fabs(want) * 2e-2f));
+                    }
+                }
+            }
+
+            {
+                const uint32_t T = 2u, K_top = 2u, E = 4u, D = 128u, inter = 64u;
+                const uint32_t gu_rot_in = 128u, gu_rot_out = 64u, dn_rot_in = 64u, dn_rot_out = 64u;
+                ink::Qwen4FitqPackedLayerExperts packed;
+                packed.num_experts = E;
+                packed.hidden_size = D;
+                packed.moe_inter = inter;
+                packed.gu_rot_in = gu_rot_in;
+                packed.gu_rot_out = gu_rot_out;
+                packed.dn_rot_in = dn_rot_in;
+                packed.dn_rot_out = dn_rot_out;
+                packed.gu_has_in_signs = true;
+                packed.gu_has_out_signs = true;
+                packed.dn_has_in_signs = true;
+                packed.dn_has_out_signs = true;
+                packed.gu_in_signs.resize(D / 32u);
+                for (auto& v : packed.gu_in_signs) v = udist(rng);
+
+                const uint32_t gu_cids[4] = {0u, 1u, 3u, 4u};
+                const uint32_t dn_cids[4] = {2u, 4u, 5u, 6u};
+                auto f32_to_f16 = [](float s) -> uint16_t {
+                    uint32_t u = 0u;
+                    std::memcpy(&u, &s, 4u);
+                    uint32_t sign = (u >> 16u) & 0x8000u;
+                    int32_t exp = static_cast<int32_t>((u >> 23u) & 0xFFu) - 127 + 15;
+                    uint32_t mant = u & 0x7FFFFFu;
+                    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10u) | (mant >> 13u));
+                };
+                for (uint32_t e = 0u; e < E; ++e) {
+                    ink::Qwen4FitqExpertDesc desc{};
+                    const auto& gspec = ink::kFitqCodeSpecs[gu_cids[e]];
+                    const auto& dspec = ink::kFitqCodeSpecs[dn_cids[e]];
+                    desc.gu_streams_off = packed.gu_streams.size();
+                    desc.gu_srow_off = packed.gu_srow.size();
+                    desc.gu_osigns_off = packed.gu_out_signs.size();
+                    desc.gu_code_id = gu_cids[e];
+                    desc.gu_W = gspec.W;
+                    desc.gu_unit = 0.015625f;
+                    desc.gu_centre = static_cast<float>(static_cast<double>(gspec.centre256) / 256.0);
+                    const size_t gu_words = ((2u * inter) / 16u) * (D / 16u) * gspec.W;
+                    for (size_t i = 0; i < gu_words; ++i) packed.gu_streams.push_back(udist(rng));
+                    for (size_t i = 0; i < 2u * inter; ++i) packed.gu_srow.push_back(f32_to_f16(0.05f + 0.001f * float(i & 15u)));
+                    for (size_t i = 0; i < (2u * inter) / 32u; ++i) packed.gu_out_signs.push_back(udist(rng));
+
+                    desc.dn_streams_off = packed.dn_streams.size();
+                    desc.dn_srow_off = packed.dn_srow.size();
+                    desc.dn_osigns_off = packed.dn_out_signs.size();
+                    desc.dn_isigns_off = packed.dn_in_signs.size();
+                    desc.dn_code_id = dn_cids[e];
+                    desc.dn_W = dspec.W;
+                    desc.dn_unit = 0.015625f;
+                    desc.dn_centre = static_cast<float>(static_cast<double>(dspec.centre256) / 256.0);
+                    const size_t dn_words = (D / 16u) * (inter / 16u) * dspec.W;
+                    for (size_t i = 0; i < dn_words; ++i) packed.dn_streams.push_back(udist(rng));
+                    for (size_t i = 0; i < D; ++i) packed.dn_srow.push_back(f32_to_f16(0.05f + 0.001f * float(i & 15u)));
+                    for (size_t i = 0; i < D / 32u; ++i) packed.dn_out_signs.push_back(udist(rng));
+                    for (size_t i = 0; i < inter / 32u; ++i) packed.dn_in_signs.push_back(udist(rng));
+                    packed.descs.push_back(desc);
+                }
+
+                std::vector<uint16_t> h_x_bf(T * D);
+                std::vector<float> h_x_f(T * D);
+                for (size_t i = 0; i < h_x_bf.size(); ++i) {
+                    float v = fdist(rng);
+                    uint32_t u = 0u;
+                    std::memcpy(&u, &v, 4u);
+                    h_x_bf[i] = static_cast<uint16_t>(u >> 16u);
+                    u = static_cast<uint32_t>(h_x_bf[i]) << 16u;
+                    std::memcpy(&h_x_f[i], &u, 4u);
+                }
+                int32_t h_topk[4] = {0, 3, 2, 1};
+                float h_topw[4] = {0.65f, 0.35f, 0.55f, 0.45f};
+                std::vector<float> h_ref(T * D, 0.0f);
+                ink::qwen4_fitq_moe_layer_ref_f32(packed, h_x_f.data(), h_topk, h_topw, T, K_top, h_ref.data());
+
+                auto b_x = g_ctx.buf(h_x_bf.size() * 2u, h_x_bf.data());
+                auto b_topk = g_ctx.buf(sizeof(h_topk), h_topk);
+                auto b_topw = g_ctx.buf(sizeof(h_topw), h_topw);
+                auto b_desc = g_ctx.buf(packed.descs.size() * sizeof(ink::Qwen4FitqExpertDesc), packed.descs.data());
+                auto b_gu_st = g_ctx.buf(packed.gu_streams.size() * 4u, packed.gu_streams.data());
+                auto b_gu_sr = g_ctx.buf(packed.gu_srow.size() * 2u, packed.gu_srow.data());
+                auto b_gu_os = g_ctx.buf(packed.gu_out_signs.size() * 4u, packed.gu_out_signs.data());
+                auto b_gu_is = g_ctx.buf(packed.gu_in_signs.size() * 4u, packed.gu_in_signs.data());
+                auto b_dn_st = g_ctx.buf(packed.dn_streams.size() * 4u, packed.dn_streams.data());
+                auto b_dn_sr = g_ctx.buf(packed.dn_srow.size() * 2u, packed.dn_srow.data());
+                auto b_dn_os = g_ctx.buf(packed.dn_out_signs.size() * 4u, packed.dn_out_signs.data());
+                auto b_dn_is = g_ctx.buf(packed.dn_in_signs.size() * 4u, packed.dn_in_signs.data());
+                auto b_xrot = g_ctx.buf(T * D * 4u);
+                auto b_gu_tilde = g_ctx.buf(T * K_top * 2u * inter * 4u);
+                auto b_act_rot = g_ctx.buf(T * K_top * inter * 4u);
+                auto b_dn_tilde = g_ctx.buf(T * K_top * D * 4u);
+                auto b_out = g_ctx.buf(T * D * 2u);
+
+                id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+                FitqRotParams rp_in{T, D, gu_rot_in, 1u, 0u};
+                [enc setComputePipelineState:p_rot_in];
+                [enc setBuffer:b_x offset:0 atIndex:0];
+                [enc setBuffer:b_gu_is offset:0 atIndex:1];
+                [enc setBuffer:b_xrot offset:0 atIndex:2];
+                [enc setBytes:&rp_in length:sizeof(rp_in) atIndex:3];
+                [enc setThreadgroupMemoryLength:gu_rot_in * sizeof(float) atIndex:0];
+                [enc dispatchThreadgroups:MTLSizeMake(D / gu_rot_in, T, 1u)
+                    threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(gu_rot_in / 2u, 256u), 1u, 1u)];
+
+                FitqMoeGuParams gup{T, K_top, D, 2u * inter};
+                [enc setComputePipelineState:p_moe_gu];
+                [enc setBuffer:b_xrot offset:0 atIndex:0];
+                [enc setBuffer:b_topk offset:0 atIndex:1];
+                [enc setBuffer:b_desc offset:0 atIndex:2];
+                [enc setBuffer:b_gu_st offset:0 atIndex:3];
+                [enc setBuffer:b_gu_sr offset:0 atIndex:4];
+                [enc setBuffer:b_gu_tilde offset:0 atIndex:5];
+                [enc setBytes:&gup length:sizeof(gup) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake((2u * inter) / 16u, T * K_top, 1u)
+                    threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
+
+                FitqMoeMidParams midp{T * K_top, inter, gu_rot_out, dn_rot_in};
+                [enc setComputePipelineState:p_moe_mid];
+                [enc setBuffer:b_gu_tilde offset:0 atIndex:0];
+                [enc setBuffer:b_topk offset:0 atIndex:1];
+                [enc setBuffer:b_desc offset:0 atIndex:2];
+                [enc setBuffer:b_gu_os offset:0 atIndex:3];
+                [enc setBuffer:b_dn_is offset:0 atIndex:4];
+                [enc setBuffer:b_act_rot offset:0 atIndex:5];
+                [enc setBytes:&midp length:sizeof(midp) atIndex:6];
+                [enc setThreadgroupMemoryLength:(2u * inter) * sizeof(float) atIndex:0];
+                [enc dispatchThreadgroups:MTLSizeMake(T * K_top, 1u, 1u)
+                    threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+
+                FitqMoeDnParams dnp{T * K_top, D, inter};
+                [enc setComputePipelineState:p_moe_dn];
+                [enc setBuffer:b_act_rot offset:0 atIndex:0];
+                [enc setBuffer:b_topk offset:0 atIndex:1];
+                [enc setBuffer:b_desc offset:0 atIndex:2];
+                [enc setBuffer:b_dn_st offset:0 atIndex:3];
+                [enc setBuffer:b_dn_sr offset:0 atIndex:4];
+                [enc setBuffer:b_dn_tilde offset:0 atIndex:5];
+                [enc setBytes:&dnp length:sizeof(dnp) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(D / 16u, T * K_top, 1u)
+                    threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
+
+                FitqMoeRedParams redp{T, K_top, D, dn_rot_out};
+                [enc setComputePipelineState:p_moe_red];
+                [enc setBuffer:b_dn_tilde offset:0 atIndex:0];
+                [enc setBuffer:b_topk offset:0 atIndex:1];
+                [enc setBuffer:b_topw offset:0 atIndex:2];
+                [enc setBuffer:b_desc offset:0 atIndex:3];
+                [enc setBuffer:b_dn_os offset:0 atIndex:4];
+                [enc setBuffer:b_out offset:0 atIndex:5];
+                [enc setBytes:&redp length:sizeof(redp) atIndex:6];
+                [enc setThreadgroupMemoryLength:(2u * dn_rot_out) * sizeof(float) atIndex:0];
+                [enc dispatchThreadgroups:MTLSizeMake(D / dn_rot_out, T, 1u)
+                    threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(dn_rot_out, 256u), 1u, 1u)];
+
+                [enc endEncoding];
+                EXPECT_TRUE(g_ctx.run_cb(cb));
+
+                const uint16_t* got = (const uint16_t*)b_out.contents;
+                double num = 0.0, den = 0.0;
+                for (uint32_t i = 0u; i < T * D; ++i) {
+                    uint32_t u = static_cast<uint32_t>(got[i]) << 16u;
+                    float gv = 0.0f;
+                    std::memcpy(&gv, &u, 4u);
+                    double d = static_cast<double>(gv) - static_cast<double>(h_ref[i]);
+                    num += d * d;
+                    den += static_cast<double>(h_ref[i]) * static_cast<double>(h_ref[i]);
+                }
+                EXPECT_TRUE(std::sqrt(num) / std::max(std::sqrt(den), 1e-12) < 1e-2);
+            }
+            (void)p_rot_out;
         });
         printf("Metal kernel tests: %d passed, %d failed\n", g_passed, g_failed);
         return g_failed == 0 ? 0 : 1;

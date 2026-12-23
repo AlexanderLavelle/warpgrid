@@ -150,6 +150,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/safetensors.hpp"
 #include "../src/fitq_format.hpp"
 #include "../src/fitq_loader.hpp"
+#include "../src/models/qwen4/fitq_weights.hpp"
 #include "../src/sampling.hpp"
 #include "../src/dspark_sampled_chain.hpp"
 #include "../src/elastic_decode.hpp"
@@ -17211,6 +17212,9 @@ int main(int argc, char** argv) {
     run_test("test_fitq_synthetic_container_roundtrip_and_negative_security", test_fitq_synthetic_container_roundtrip_and_negative_security);
     run_test("test_fitq_auto_detect_and_ambiguous_dir", test_fitq_auto_detect_and_ambiguous_dir);
     run_test("test_fitq_e2e_tiny_transformer_forward_parity", test_fitq_e2e_tiny_transformer_forward_parity);
+    run_test("test_fitq_qwen4_detection_and_routing", test_fitq_qwen4_detection_and_routing);
+    run_test("test_fitq_qwen4_rot8192_mixed_storage_and_moe_ref", test_fitq_qwen4_rot8192_mixed_storage_and_moe_ref);
+    run_test("test_fitq_tiktoken_loader", test_fitq_tiktoken_loader);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
     run_test("test_safetensors_portable_read_into_and_errors", test_safetensors_portable_read_into_and_errors);
     run_test("test_tokenizer_render_chat_and_tools", test_tokenizer_render_chat_and_tools);

@@ -3,6 +3,8 @@
 #include "expert_offload.hpp"
 #include "expert_pool.hpp"
 #include "models/qwen4/config.hpp"
+#include "models/qwen4/fitq_weights.hpp"
+#include "rocm/kernels_fitq.hpp"
 #include "models/qwen4/rocm/cold_moe_offload.hpp"
 #include "prefix_cache.hpp"
 #include "csa2_paged_pool.hpp"
@@ -60,6 +62,19 @@ struct Qwen4Nvfp4Weight {
     int N = 0;
     int K = 0;
     float global_scale = 1.0f;
+    bool is_fitq_packed = false;
+    bool is_fitq_plain8 = false;
+    const uint32_t* fitq_streams = nullptr;
+    const uint8_t* fitq_u8 = nullptr;
+    const uint16_t* fitq_srow = nullptr;
+    const uint32_t* fitq_in_signs = nullptr;
+    const uint32_t* fitq_out_signs = nullptr;
+    uint32_t fitq_code_id = 0u;
+    uint32_t fitq_W = 0u;
+    uint32_t fitq_rot_in = 1u;
+    uint32_t fitq_rot_out = 1u;
+    float fitq_unit = 0.0f;
+    float fitq_centre = 0.0f;
 };
 
 struct Qwen4Fp8Weight {
@@ -110,6 +125,7 @@ struct Qwen4PLEWeights {
     // bytes into h_staged, and the GPU dequant kernel reads d_staged. When false the
     // original all-resident path above is used unchanged.
     bool nvme_mode = false;
+    bool fitq_mode = false;
     std::vector<std::string> shard_names;   // [split_ngram_parts] safetensors tensor names
     std::vector<const uint8_t*> mapped_shards; // borrowed from st, null for pread
     std::vector<int64_t> h_mult;            // [3]  host copies of the i64 records (locate inputs)
@@ -201,6 +217,20 @@ struct Qwen4LayerWeights {
     // Mirrors lw.moe_cold / lw.cold_experts in the Metal backend.
     bool moe_cold = false;
     bool moe_is_fp8 = false;
+    bool moe_is_fitq = false;
+    uint32_t fitq_gu_rot_in = 1u;
+    uint32_t fitq_gu_rot_out = 1u;
+    uint32_t fitq_dn_rot_in = 1u;
+    uint32_t fitq_dn_rot_out = 1u;
+    Qwen4FitqExpertDesc* fitq_descs = nullptr;
+    uint32_t* fitq_gu_streams = nullptr;
+    uint16_t* fitq_gu_srow = nullptr;
+    uint32_t* fitq_gu_osigns = nullptr;
+    uint32_t* fitq_gu_isigns = nullptr;
+    uint32_t* fitq_dn_streams = nullptr;
+    uint16_t* fitq_dn_srow = nullptr;
+    uint32_t* fitq_dn_osigns = nullptr;
+    uint32_t* fitq_dn_isigns = nullptr;
     std::vector<Qwen4ColdExpertSlices> cold_experts; // [E] disk slices
     int cold_layer_base = 0;  // global expert index base for the RAM tier (layer * E)
 };
@@ -493,6 +523,16 @@ public:
 
     // Weights
     __hip_bfloat16* embed_w = nullptr;
+    FitqFile fitq_file;
+    bool is_fitq_model = false;
+    uint8_t* fitq_embed_u8 = nullptr;
+    uint16_t* fitq_embed_scale = nullptr;
+    float* d_fitq_x_rot = nullptr;
+    float* d_fitq_y_tilde = nullptr;
+    float* d_fitq_moe_gu_tilde = nullptr;
+    float* d_fitq_moe_act_rot = nullptr;
+    float* d_fitq_moe_dn_tilde = nullptr;
+    uint16_t* h_fitq_ple_pin = nullptr;
     __hip_bfloat16* lm_head_w = nullptr;
     Qwen4Nvfp4Weight lm_head_fp4;
     Qwen4Fp8Weight   lm_head_fp8_w;

@@ -350,3 +350,447 @@ kernel void fitq_plain8_gemm_f32(
         y_tilde[m * p.N + row] = ssum[0] * float(s_row[row]);
     }
 }
+
+struct FitqRotOutParams {
+    uint M;
+    uint D;
+    uint block;
+    uint has_signs;
+    uint out_fp32;
+};
+
+struct FitqEmbedParams {
+    uint T;
+    uint D;
+};
+
+struct FitqExpertDesc {
+    ulong gu_streams_off;
+    ulong gu_srow_off;
+    ulong gu_osigns_off;
+    uint  gu_code_id;
+    uint  gu_W;
+    float gu_unit;
+    float gu_centre;
+    ulong dn_streams_off;
+    ulong dn_srow_off;
+    ulong dn_osigns_off;
+    ulong dn_isigns_off;
+    uint  dn_code_id;
+    uint  dn_W;
+    float dn_unit;
+    float dn_centre;
+};
+
+struct FitqMoeGuParams {
+    uint T;
+    uint K_top;
+    uint D;
+    uint inter2;
+};
+
+struct FitqMoeMidParams {
+    uint slots;
+    uint inter;
+    uint gu_rot_out;
+    uint dn_rot_in;
+};
+
+struct FitqMoeDnParams {
+    uint slots;
+    uint D;
+    uint inter;
+};
+
+struct FitqMoeRedParams {
+    uint T;
+    uint K_top;
+    uint D;
+    uint dn_rot_out;
+};
+
+kernel void fitq_fwht_rot_bf16_to_f32(
+    device const bfloat* x [[buffer(0)]],
+    device const uint* sign_bits [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant FitqRotParams& p [[buffer(3)]],
+    threadgroup float* sbuf [[threadgroup(0)]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint2 tid_v [[thread_position_in_threadgroup]],
+    uint2 tpg_v [[threads_per_threadgroup]])
+{
+    uint tid = tid_v.x;
+    uint tpg = tpg_v.x;
+    uint blk_idx = tg_pos.x;
+    uint m = tg_pos.y;
+    uint B = p.block;
+    uint base = blk_idx * B;
+    if (m >= p.M || base >= p.D || B > 8192u) return;
+    device const bfloat* xrow = x + m * p.D + base;
+    device float* yrow = y + m * p.D + base;
+    if (B <= 1u) {
+        if (tid == 0u) {
+            float v = float(xrow[0]);
+            if (p.has_signs != 0u && (((sign_bits[base >> 5u] >> (base & 31u)) & 1u) != 0u)) v = -v;
+            yrow[0] = v;
+        }
+        return;
+    }
+    for (uint i = tid; i < B; i += tpg) {
+        float v = float(xrow[i]);
+        if (p.has_signs != 0u) {
+            uint idx = base + i;
+            if (((sign_bits[idx >> 5u] >> (idx & 31u)) & 1u) != 0u) v = -v;
+        }
+        sbuf[i] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint half_b = B >> 1u;
+    for (uint h = 1u; h < B; h <<= 1u) {
+        for (uint pair = tid; pair < half_b; pair += tpg) {
+            uint grp = pair / h;
+            uint j = grp * (h << 1u) + (pair - grp * h);
+            float a = sbuf[j];
+            float b = sbuf[j + h];
+            sbuf[j] = a + b;
+            sbuf[j + h] = a - b;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float inv_sqrt = rsqrt(float(B));
+    for (uint i = tid; i < B; i += tpg) {
+        yrow[i] = sbuf[i] * inv_sqrt;
+    }
+}
+
+kernel void fitq_fwht_rot_f32_to_bf16(
+    device const float* x [[buffer(0)]],
+    device const uint* sign_bits [[buffer(1)]],
+    device bfloat* y_bf [[buffer(2)]],
+    device float* y_f32 [[buffer(3)]],
+    constant FitqRotOutParams& p [[buffer(4)]],
+    threadgroup float* sbuf [[threadgroup(0)]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint2 tid_v [[thread_position_in_threadgroup]],
+    uint2 tpg_v [[threads_per_threadgroup]])
+{
+    uint tid = tid_v.x;
+    uint tpg = tpg_v.x;
+    uint blk_idx = tg_pos.x;
+    uint m = tg_pos.y;
+    uint B = p.block;
+    uint base = blk_idx * B;
+    if (m >= p.M || base >= p.D || B > 8192u) return;
+    uint off = m * p.D + base;
+    if (B <= 1u) {
+        uint count = p.D - base;
+        for (uint i = tid; i < count; i += tpg) {
+            float v = x[off + i];
+            if (p.has_signs != 0u) {
+                uint idx = base + i;
+                if (((sign_bits[idx >> 5u] >> (idx & 31u)) & 1u) != 0u) v = -v;
+            }
+            if (p.out_fp32 != 0u) y_f32[off + i] = v;
+            else y_bf[off + i] = bfloat(v);
+        }
+        return;
+    }
+    for (uint i = tid; i < B; i += tpg) {
+        sbuf[i] = x[off + i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint half_b = B >> 1u;
+    for (uint h = 1u; h < B; h <<= 1u) {
+        for (uint pair = tid; pair < half_b; pair += tpg) {
+            uint grp = pair / h;
+            uint j = grp * (h << 1u) + (pair - grp * h);
+            float a = sbuf[j];
+            float b = sbuf[j + h];
+            sbuf[j] = a + b;
+            sbuf[j + h] = a - b;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float inv_sqrt = rsqrt(float(B));
+    for (uint i = tid; i < B; i += tpg) {
+        float v = sbuf[i] * inv_sqrt;
+        if (p.has_signs != 0u) {
+            uint idx = base + i;
+            if (((sign_bits[idx >> 5u] >> (idx & 31u)) & 1u) != 0u) v = -v;
+        }
+        if (p.out_fp32 != 0u) y_f32[off + i] = v;
+        else y_bf[off + i] = bfloat(v);
+    }
+}
+
+kernel void fitq_embed_int8row_bf16(
+    device const int* token_ids [[buffer(0)]],
+    device const uchar* u8 [[buffer(1)]],
+    device const half* scale [[buffer(2)]],
+    device bfloat* out_bf [[buffer(3)]],
+    constant FitqEmbedParams& p [[buffer(4)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]])
+{
+    if (tg_id >= p.T) return;
+    int row = token_ids[tg_id];
+    device bfloat* dst = out_bf + ulong(tg_id) * ulong(p.D);
+    if (row < 0) {
+        for (uint c = tid; c < p.D; c += tpg) dst[c] = bfloat(0.0f);
+        return;
+    }
+    float sr = float(scale[uint(row)]);
+    device const uchar* src = u8 + ulong(uint(row)) * ulong(p.D);
+    for (uint c = tid; c < p.D; c += tpg) {
+        dst[c] = bfloat(sr * float(int(src[c]) - 128));
+    }
+}
+
+kernel void fitq_qwen4_moe_gate_up_f32(
+    device const float* x_rot [[buffer(0)]],
+    device const int* topk_ids [[buffer(1)]],
+    device const FitqExpertDesc* descs [[buffer(2)]],
+    device const uint* gu_streams [[buffer(3)]],
+    device const half* gu_srow [[buffer(4)]],
+    device float* y_tilde [[buffer(5)]],
+    constant FitqMoeGuParams& p [[buffer(6)]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint2 tid_v [[thread_position_in_threadgroup]])
+{
+    uint tid = tid_v.x;
+    uint ti = tg_pos.x;
+    uint slot = tg_pos.y;
+    uint nt_n = p.inter2 >> 4u;
+    uint nt_k = p.D >> 4u;
+    if (ti >= nt_n || slot >= p.T * p.K_top || tid >= 64u) return;
+    int eid = topk_ids[slot];
+    uint lr = tid >> 2u;
+    uint lc = (tid & 3u) << 2u;
+    if (eid < 0) {
+        if ((tid & 3u) == 0u) y_tilde[ulong(slot) * ulong(p.inter2) + (ti << 4u) + lr] = 0.0f;
+        return;
+    }
+    FitqExpertDesc d = descs[uint(eid)];
+    uint tok = slot / p.K_top;
+    device const float* xm = x_rot + ulong(tok) * ulong(p.D);
+    device const uint* base_st = gu_streams + d.gu_streams_off;
+    float acc = 0.0f;
+    float c = d.gu_centre;
+    uint tile_base = ti * nt_k;
+    for (uint tj = 0u; tj < nt_k; ++tj) {
+        device const uint* tw = base_st + ulong(tile_base + tj) * ulong(d.gu_W);
+        uint r = fitq_decode_tile_step_u32(tw, d.gu_code_id, tid);
+        uint xoff = (tj << 4u) + lc;
+        acc = fma(float(r & 0xFFu) - c, xm[xoff + 0u], acc);
+        acc = fma(float((r >> 8u) & 0xFFu) - c, xm[xoff + 1u], acc);
+        acc = fma(float((r >> 16u) & 0xFFu) - c, xm[xoff + 2u], acc);
+        acc = fma(float((r >> 24u) & 0xFFu) - c, xm[xoff + 3u], acc);
+    }
+    acc += simd_shuffle_xor(acc, ushort(1));
+    acc += simd_shuffle_xor(acc, ushort(2));
+    if ((tid & 3u) == 0u) {
+        uint row = (ti << 4u) + lr;
+        y_tilde[ulong(slot) * ulong(p.inter2) + row] = acc * d.gu_unit * float(gu_srow[d.gu_srow_off + row]);
+    }
+}
+
+kernel void fitq_qwen4_moe_gu_unrot_swiglu_rot_f32(
+    device const float* gu_tilde [[buffer(0)]],
+    device const int* topk_ids [[buffer(1)]],
+    device const FitqExpertDesc* descs [[buffer(2)]],
+    device const uint* gu_osigns [[buffer(3)]],
+    device const uint* dn_isigns [[buffer(4)]],
+    device float* act_rot [[buffer(5)]],
+    constant FitqMoeMidParams& p [[buffer(6)]],
+    threadgroup float* sbuf [[threadgroup(0)]],
+    uint slot [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]])
+{
+    if (slot >= p.slots) return;
+    uint inter = p.inter;
+    uint inter2 = inter * 2u;
+    int eid = topk_ids[slot];
+    device float* dst = act_rot + ulong(slot) * ulong(inter);
+    if (eid < 0) {
+        for (uint i = tid; i < inter; i += tpg) dst[i] = 0.0f;
+        return;
+    }
+    FitqExpertDesc d = descs[uint(eid)];
+    device const float* src = gu_tilde + ulong(slot) * ulong(inter2);
+    for (uint i = tid; i < inter2; i += tpg) sbuf[i] = src[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint B_out = p.gu_rot_out;
+    if (B_out > 1u) {
+        uint n_blk = inter2 / B_out;
+        uint half_b = B_out >> 1u;
+        float inv_sqrt = rsqrt(float(B_out));
+        for (uint h = 1u; h < B_out; h <<= 1u) {
+            for (uint idx = tid; idx < n_blk * half_b; idx += tpg) {
+                uint b = idx / half_b;
+                uint pair = idx - b * half_b;
+                uint grp = pair / h;
+                uint j = b * B_out + grp * (h << 1u) + (pair - grp * h);
+                float a = sbuf[j];
+                float bval = sbuf[j + h];
+                sbuf[j] = a + bval;
+                sbuf[j + h] = a - bval;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        device const uint* os = gu_osigns + d.gu_osigns_off;
+        for (uint i = tid; i < inter2; i += tpg) {
+            float v = sbuf[i] * inv_sqrt;
+            if (((os[i >> 5u] >> (i & 31u)) & 1u) != 0u) v = -v;
+            sbuf[i] = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    device const uint* is = dn_isigns + d.dn_isigns_off;
+    for (uint i = tid; i < inter; i += tpg) {
+        float g = sbuf[i];
+        float u = sbuf[inter + i];
+        float a = (g / (1.0f + exp(-g))) * u;
+        if (p.dn_rot_in > 1u && (((is[i >> 5u] >> (i & 31u)) & 1u) != 0u)) a = -a;
+        sbuf[i] = a;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint B_in = p.dn_rot_in;
+    if (B_in > 1u) {
+        uint n_blk = inter / B_in;
+        uint half_b = B_in >> 1u;
+        float inv_sqrt = rsqrt(float(B_in));
+        for (uint h = 1u; h < B_in; h <<= 1u) {
+            for (uint idx = tid; idx < n_blk * half_b; idx += tpg) {
+                uint b = idx / half_b;
+                uint pair = idx - b * half_b;
+                uint grp = pair / h;
+                uint j = b * B_in + grp * (h << 1u) + (pair - grp * h);
+                float a = sbuf[j];
+                float bval = sbuf[j + h];
+                sbuf[j] = a + bval;
+                sbuf[j + h] = a - bval;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        for (uint i = tid; i < inter; i += tpg) dst[i] = sbuf[i] * inv_sqrt;
+    } else {
+        for (uint i = tid; i < inter; i += tpg) dst[i] = sbuf[i];
+    }
+}
+
+kernel void fitq_qwen4_moe_down_f32(
+    device const float* act_rot [[buffer(0)]],
+    device const int* topk_ids [[buffer(1)]],
+    device const FitqExpertDesc* descs [[buffer(2)]],
+    device const uint* dn_streams [[buffer(3)]],
+    device const half* dn_srow [[buffer(4)]],
+    device float* dn_tilde [[buffer(5)]],
+    constant FitqMoeDnParams& p [[buffer(6)]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint2 tid_v [[thread_position_in_threadgroup]])
+{
+    uint tid = tid_v.x;
+    uint ti = tg_pos.x;
+    uint slot = tg_pos.y;
+    uint nt_n = p.D >> 4u;
+    uint nt_k = p.inter >> 4u;
+    if (ti >= nt_n || slot >= p.slots || tid >= 64u) return;
+    int eid = topk_ids[slot];
+    uint lr = tid >> 2u;
+    uint lc = (tid & 3u) << 2u;
+    if (eid < 0) {
+        if ((tid & 3u) == 0u) dn_tilde[ulong(slot) * ulong(p.D) + (ti << 4u) + lr] = 0.0f;
+        return;
+    }
+    FitqExpertDesc d = descs[uint(eid)];
+    device const float* xm = act_rot + ulong(slot) * ulong(p.inter);
+    device const uint* base_st = dn_streams + d.dn_streams_off;
+    float acc = 0.0f;
+    float c = d.dn_centre;
+    uint tile_base = ti * nt_k;
+    for (uint tj = 0u; tj < nt_k; ++tj) {
+        device const uint* tw = base_st + ulong(tile_base + tj) * ulong(d.dn_W);
+        uint r = fitq_decode_tile_step_u32(tw, d.dn_code_id, tid);
+        uint xoff = (tj << 4u) + lc;
+        acc = fma(float(r & 0xFFu) - c, xm[xoff + 0u], acc);
+        acc = fma(float((r >> 8u) & 0xFFu) - c, xm[xoff + 1u], acc);
+        acc = fma(float((r >> 16u) & 0xFFu) - c, xm[xoff + 2u], acc);
+        acc = fma(float((r >> 24u) & 0xFFu) - c, xm[xoff + 3u], acc);
+    }
+    acc += simd_shuffle_xor(acc, ushort(1));
+    acc += simd_shuffle_xor(acc, ushort(2));
+    if ((tid & 3u) == 0u) {
+        uint row = (ti << 4u) + lr;
+        dn_tilde[ulong(slot) * ulong(p.D) + row] = acc * d.dn_unit * float(dn_srow[d.dn_srow_off + row]);
+    }
+}
+
+kernel void fitq_qwen4_moe_down_unrot_reduce_bf16(
+    device const float* dn_tilde [[buffer(0)]],
+    device const int* topk_ids [[buffer(1)]],
+    device const float* topk_w [[buffer(2)]],
+    device const FitqExpertDesc* descs [[buffer(3)]],
+    device const uint* dn_osigns [[buffer(4)]],
+    device bfloat* out_bf [[buffer(5)]],
+    constant FitqMoeRedParams& p [[buffer(6)]],
+    threadgroup float* smem [[threadgroup(0)]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint2 tid_v [[thread_position_in_threadgroup]],
+    uint2 tpg_v [[threads_per_threadgroup]])
+{
+    uint tid = tid_v.x;
+    uint tpg = tpg_v.x;
+    uint blk_idx = tg_pos.x;
+    uint tok = tg_pos.y;
+    uint B = p.dn_rot_out;
+    uint base = blk_idx * B;
+    if (tok >= p.T || base >= p.D) return;
+    threadgroup float* sbuf = smem;
+    threadgroup float* acc = smem + B;
+    for (uint i = tid; i < B; i += tpg) acc[i] = 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float inv_sqrt = (B > 1u) ? rsqrt(float(B)) : 1.0f;
+    uint half_b = B >> 1u;
+    for (uint k = 0u; k < p.K_top; ++k) {
+        uint slot = tok * p.K_top + k;
+        int eid = topk_ids[slot];
+        if (eid < 0) continue;
+        float wt = topk_w[slot];
+        FitqExpertDesc d = descs[uint(eid)];
+        device const float* src = dn_tilde + ulong(slot) * ulong(p.D) + base;
+        for (uint i = tid; i < B; i += tpg) sbuf[i] = src[i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint h = 1u; h < B; h <<= 1u) {
+            for (uint pair = tid; pair < half_b; pair += tpg) {
+                uint grp = pair / h;
+                uint j = grp * (h << 1u) + (pair - grp * h);
+                float a = sbuf[j];
+                float bval = sbuf[j + h];
+                sbuf[j] = a + bval;
+                sbuf[j + h] = a - bval;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        device const uint* os = dn_osigns + d.dn_osigns_off;
+        for (uint i = tid; i < B; i += tpg) {
+            float v = sbuf[i] * inv_sqrt;
+            if (B > 1u) {
+                uint gidx = base + i;
+                if (((os[gidx >> 5u] >> (gidx & 31u)) & 1u) != 0u) v = -v;
+            }
+            acc[i] += wt * v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    device bfloat* dst = out_bf + ulong(tok) * ulong(p.D) + base;
+    for (uint i = tid; i < B; i += tpg) {
+        dst[i] = bfloat(acc[i]);
+    }
+}

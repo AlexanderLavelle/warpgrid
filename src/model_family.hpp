@@ -474,6 +474,9 @@ inline ModelFamilyInfo detect_model_family(const std::string& path) {
 
 // Should main.cpp route this model to the portable GenericTransformerModel?
 inline bool routes_to_generic(const ModelFamilyInfo& info) {
+    if (info.source == ModelSource::Fitq && info.family == ModelFamily::Qwen4) {
+        return false;
+    }
     return info.source == ModelSource::Gguf || info.source == ModelSource::Fitq ||
            info.family == ModelFamily::QwenDense || info.family == ModelFamily::DeepSeekDistill ||
            info.family == ModelFamily::LlamaGeneric || info.family == ModelFamily::DeepSeekV2MLA;

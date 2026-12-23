@@ -17,7 +17,7 @@ inline constexpr uint32_t kFitqVersion = 1u;
 inline constexpr size_t kFitqPrefixBytes = 16u;
 inline constexpr size_t kFitqAlignment = 64u;
 inline constexpr uint64_t kFitqMaxHeaderBytes = 256ULL * 1024ULL * 1024ULL;
-inline constexpr uint32_t kFitqMaxRotIn = 4096u;
+inline constexpr uint32_t kFitqMaxRotIn = 8192u;
 inline constexpr uint32_t kFitqMaxRotOut = 128u;
 
 enum class FitqKind : uint8_t {

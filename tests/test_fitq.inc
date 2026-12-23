@@ -1089,3 +1089,199 @@ static void test_fitq_e2e_tiny_transformer_forward_parity() {
 
     fs::remove_all(base, ec);
 }
+
+static void test_fitq_qwen4_detection_and_routing() {
+    using namespace fitq_test;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path base = fs::temp_directory_path(ec) / "warpgrid_fitq_qwen4_detect_test";
+    fs::remove_all(base, ec);
+    fs::create_directories(base, ec);
+
+    const std::string cfg_json =
+        "{\"architectures\":[\"Qwen4MoeForConditionalGeneration\"],"
+        "\"model_type\":\"qwen4_moe\","
+        "\"text_config\":{\"model_type\":\"qwen4_moe_text\",\"hidden_size\":2048,"
+        "\"num_hidden_layers\":40,\"num_experts\":256,\"num_experts_per_tok\":8,"
+        "\"vocab_size\":248320,\"max_position_embeddings\":1048576}}";
+    write_file_bytes(base / "config.json", std::vector<uint8_t>(cfg_json.begin(), cfg_json.end()));
+
+    std::map<std::string, std::map<std::string, std::vector<uint8_t>>> parts;
+    std::map<std::string, std::string> bodies;
+    std::vector<float> dummy(16, 1.0f);
+    parts["dummy"]["data"] = make_f32_vec_bytes(dummy);
+    bodies["dummy"] = "\"dtype\":\"F32\",\"kind\":\"exact\",\"layer\":-1,\"role\":\"norms\",\"shape\":[16]";
+    write_file_bytes(base / "qwen4_test.fitq", build_synthetic_fitq_bytes(parts, bodies));
+
+    const auto info = ink::detect_model_family(base.string());
+    EXPECT_TRUE(info.family == ink::ModelFamily::Qwen4);
+    EXPECT_TRUE(info.source == ink::ModelSource::Fitq);
+    EXPECT_TRUE(!ink::routes_to_generic(info));
+    EXPECT_TRUE(ink::Qwen4Config::is_qwen4_model_dir(base.string()));
+
+    std::string found_fitq;
+    EXPECT_TRUE(ink::qwen4_fitq_detect_dir(base.string(), found_fitq));
+    EXPECT_TRUE(found_fitq.find("qwen4_test.fitq") != std::string::npos);
+
+    fs::remove_all(base, ec);
+}
+
+static void test_fitq_qwen4_rot8192_mixed_storage_and_moe_ref() {
+    using namespace fitq_test;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path base = fs::temp_directory_path(ec) / "warpgrid_fitq_qwen4_storage_test";
+    fs::remove_all(base, ec);
+    fs::create_directories(base, ec);
+
+    std::map<std::string, std::map<std::string, std::vector<uint8_t>>> parts;
+    std::map<std::string, std::string> bodies;
+
+    const size_t N_hc = 16u;
+    const size_t K_hc = 8192u;
+    std::vector<uint32_t> hc_sin(K_hc / 32u, 0xA5A55A5Au);
+    std::vector<uint8_t> hc_sin_bytes(hc_sin.size() * 4u);
+    std::memcpy(hc_sin_bytes.data(), hc_sin.data(), hc_sin_bytes.size());
+    parts["L0.in.hc_down"]["bits"] = hc_sin_bytes;
+    bodies["L0.in.hc_down"] = "\"block\":8192,\"kind\":\"signs\",\"layer\":-1,\"n\":8192,\"role\":\"signs\",\"shape\":[8192]";
+
+    std::vector<uint8_t> hc_u8(N_hc * K_hc);
+    for (size_t i = 0; i < hc_u8.size(); ++i) hc_u8[i] = static_cast<uint8_t>(96u + (i * 13u) % 64u);
+    parts["model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down.weight"]["u8"] = hc_u8;
+    parts["model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down.weight"]["s_row"] =
+        make_f16_scales_bytes(N_hc, f32_to_f16_bits(0.015625f));
+    std::vector<uint32_t> hc_sout(1u, 0x0000A5A5u);
+    std::vector<uint8_t> hc_sout_bytes(4u);
+    std::memcpy(hc_sout_bytes.data(), hc_sout.data(), 4u);
+    parts["model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down.weight"]["out_signs"] = hc_sout_bytes;
+    bodies["model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down.weight"] =
+        "\"kind\":\"plain8\",\"layer\":0,\"role\":\"mixer\",\"rot_in\":8192,\"rot_out\":16,"
+        "\"shape\":[16,8192],\"sign_in\":\"L0.in.hc_down\"";
+
+    std::vector<uint8_t> emb_u8(4u * 16u);
+    for (size_t i = 0; i < emb_u8.size(); ++i) emb_u8[i] = static_cast<uint8_t>(100u + i);
+    parts["model.language_model.embed_tokens.weight"]["u8"] = emb_u8;
+    parts["model.language_model.embed_tokens.weight"]["scale"] =
+        make_f16_scales_bytes(4u, f32_to_f16_bits(0.25f));
+    bodies["model.language_model.embed_tokens.weight"] =
+        "\"kind\":\"int8row\",\"layer\":-1,\"role\":\"embedding\",\"shape\":[4,16]";
+
+    const size_t D = 64u;
+    const size_t I = 32u;
+    const int E = 4;
+    const char* gu_codes[4] = {"t2", "t2p5", "t3p5", "t4"};
+    const char* dn_codes[4] = {"t3", "t4", "t5", "t6"};
+
+    std::vector<uint32_t> gu_sin(D / 32u, 0x13579BDFu);
+    std::vector<uint8_t> gu_sin_bytes(gu_sin.size() * 4u);
+    std::memcpy(gu_sin_bytes.data(), gu_sin.data(), gu_sin_bytes.size());
+    parts["L0.in.mlp.experts.gate_up"]["bits"] = gu_sin_bytes;
+    bodies["L0.in.mlp.experts.gate_up"] = "\"block\":64,\"kind\":\"signs\",\"layer\":-1,\"n\":64,\"role\":\"signs\",\"shape\":[64]";
+
+    for (int e = 0; e < E; ++e) {
+        std::string gu_name, dn_name;
+        ink::qwen4_fitq_resolve_expert_names(0, e, gu_name, dn_name);
+        add_packed_tensor(parts, bodies, gu_name, gu_codes[e], 0, "experts", 2u * I, D, 64u, "L0.in.mlp.experts.gate_up", 32u, 1000u + static_cast<uint32_t>(e) * 17u);
+
+        const std::string dn_sin_name = "L0.in.mlp.experts." + std::to_string(e) + ".down";
+        std::vector<uint32_t> dn_sin(I / 32u, 0x2468ACE0u ^ static_cast<uint32_t>(e * 0x11111111u));
+        std::vector<uint8_t> dn_sin_bytes(dn_sin.size() * 4u);
+        std::memcpy(dn_sin_bytes.data(), dn_sin.data(), dn_sin_bytes.size());
+        parts[dn_sin_name]["bits"] = dn_sin_bytes;
+        bodies[dn_sin_name] = "\"block\":32,\"kind\":\"signs\",\"layer\":-1,\"n\":32,\"role\":\"signs\",\"shape\":[32]";
+
+        add_packed_tensor(parts, bodies, dn_name, dn_codes[e], 0, "experts", D, I, 32u, dn_sin_name, 32u, 2000u + static_cast<uint32_t>(e) * 23u);
+    }
+
+    const fs::path fitq_path = base / "qwen4_mixed.fitq";
+    write_file_bytes(fitq_path, build_synthetic_fitq_bytes(parts, bodies));
+
+    ink::FitqFile ff;
+    ff.open(fitq_path.string());
+    EXPECT_TRUE(ff.has("model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down.weight"));
+    const auto& hc_meta = ff.info("model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down.weight");
+    EXPECT_EQ(hc_meta.rot_in, 8192u);
+    EXPECT_EQ(hc_meta.rot_out, 16u);
+
+    std::vector<float> x_hc(K_hc);
+    for (size_t i = 0; i < K_hc; ++i) x_hc[i] = static_cast<float>((static_cast<int>(i % 19u) - 9)) * 0.05f;
+    std::vector<float> y_hc(N_hc, 0.0f);
+    ff.linear_f32("model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down.weight", x_hc.data(), y_hc.data());
+    for (size_t i = 0; i < N_hc; ++i) EXPECT_TRUE(std::isfinite(y_hc[i]));
+
+    int64_t rows[2] = {3, 1};
+    uint16_t emb_bf16[32] = {};
+    ink::qwen4_fitq_dequant_int8row_rows_to_bf16(ff, "model.language_model.embed_tokens.weight", rows, 2u, emb_bf16);
+    for (size_t r = 0; r < 2u; ++r) {
+        const int64_t src_row = rows[r];
+        for (size_t c = 0; c < 16u; ++c) {
+            const float want = 0.25f * static_cast<float>(static_cast<int>(emb_u8[static_cast<size_t>(src_row) * 16u + c]) - 128);
+            const uint32_t bits = static_cast<uint32_t>(emb_bf16[r * 16u + c]) << 16u;
+            float got = 0.0f;
+            std::memcpy(&got, &bits, sizeof(float));
+            EXPECT_TRUE(std::fabs(got - want) < 1e-2f);
+        }
+    }
+
+    ink::Qwen4FitqPackedLayerExperts packed;
+    ink::qwen4_fitq_pack_layer_experts(ff, 0, E, static_cast<int>(D), static_cast<int>(I), packed);
+    EXPECT_EQ(packed.descs.size(), static_cast<size_t>(E));
+    EXPECT_EQ(packed.gu_rot_in, 64u);
+    EXPECT_EQ(packed.gu_rot_out, 32u);
+    EXPECT_EQ(packed.dn_rot_in, 32u);
+    EXPECT_EQ(packed.dn_rot_out, 32u);
+    EXPECT_EQ(packed.descs[0].gu_code_id, 0u);
+    EXPECT_EQ(packed.descs[1].gu_code_id, 1u);
+    EXPECT_EQ(packed.descs[2].gu_code_id, 3u);
+    EXPECT_EQ(packed.descs[3].gu_code_id, 4u);
+    EXPECT_EQ(packed.descs[3].dn_code_id, 6u);
+
+    std::vector<float> x_moe(2u * D);
+    for (size_t i = 0; i < x_moe.size(); ++i) x_moe[i] = static_cast<float>(static_cast<int>(i % 17u) - 8) * 0.1f;
+    int32_t topk_ids[4] = {0, 3, 2, 1};
+    float topk_w[4] = {0.6f, 0.4f, 0.7f, 0.3f};
+    std::vector<float> y_moe(2u * D, 0.0f);
+    ink::qwen4_fitq_moe_layer_ref_f32(packed, x_moe.data(), topk_ids, topk_w, 2u, 2u, y_moe.data());
+    for (size_t i = 0; i < y_moe.size(); ++i) EXPECT_TRUE(std::isfinite(y_moe[i]));
+
+    fs::remove_all(base, ec);
+}
+
+static void test_fitq_tiktoken_loader() {
+    using namespace fitq_test;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path base = fs::temp_directory_path(ec) / "warpgrid_fitq_tiktoken_test";
+    fs::remove_all(base, ec);
+    fs::create_directories(base, ec);
+
+    std::string tk;
+    const char* b64[7] = {"SA==", "aQ==", "IQ==", "SGk=", "IA==", "dGhlcmU=", "IHRoZXJl"};
+    for (int i = 0; i < 7; ++i) {
+        tk += std::string(b64[i]) + " " + std::to_string(i) + "\n";
+    }
+    write_file_bytes(base / "tiktoken.model", std::vector<uint8_t>(tk.begin(), tk.end()));
+
+    const std::string tcfg =
+        "{\"added_tokens_decoder\":{"
+        "\"248044\":{\"content\":\"<|endoftext|>\",\"special\":true},"
+        "\"248045\":{\"content\":\"<|im_start|>\",\"special\":true},"
+        "\"248046\":{\"content\":\"<|im_end|>\",\"special\":true}"
+        "}}";
+    write_file_bytes(base / "tokenizer_config.json", std::vector<uint8_t>(tcfg.begin(), tcfg.end()));
+
+    ink::Tokenizer tok;
+    tok.load_tiktoken((base / "tiktoken.model").string(), (base / "tokenizer_config.json").string());
+    tok.select_qwen4_chat_template();
+    EXPECT_EQ(tok.eos_id, 248046);
+    EXPECT_EQ(tok.eos_alt_id, 248044);
+    auto ids = tok.encode("<|im_start|>Hi there!<|im_end|>");
+    EXPECT_TRUE(ids.size() >= 4u);
+    EXPECT_EQ(ids.front(), 248045);
+    EXPECT_EQ(ids.back(), 248046);
+    std::string dec;
+    for (int32_t id : ids) dec += tok.decode_token(id);
+    EXPECT_TRUE(dec.find("Hi there!") != std::string::npos);
+
+    fs::remove_all(base, ec);
+}

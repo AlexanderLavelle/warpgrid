@@ -775,6 +775,23 @@ void Qwen4Model::gemm_bf16(int M, int N, int K, const __hip_bfloat16* A, const _
 
 void Qwen4Model::linear_proj(int M, int N, int K, const __hip_bfloat16* A, const __hip_bfloat16* B_bf16,
                              const Qwen4Nvfp4Weight& B_fp4, __hip_bfloat16* C) {
+    if (B_fp4.is_fitq_packed) {
+        rocm_fitq::launch_fitq_packed_linear_bf16(
+            A, B_fp4.fitq_streams, B_fp4.fitq_srow, B_fp4.fitq_in_signs, B_fp4.fitq_out_signs,
+            d_fitq_x_rot, d_fitq_y_tilde, C, nullptr,
+            static_cast<uint32_t>(M), static_cast<uint32_t>(N), static_cast<uint32_t>(K),
+            B_fp4.fitq_code_id, B_fp4.fitq_W, B_fp4.fitq_unit, B_fp4.fitq_centre,
+            B_fp4.fitq_rot_in, B_fp4.fitq_rot_out, stream);
+        return;
+    }
+    if (B_fp4.is_fitq_plain8) {
+        rocm_fitq::launch_fitq_plain8_linear_bf16(
+            A, B_fp4.fitq_u8, B_fp4.fitq_srow, B_fp4.fitq_in_signs, B_fp4.fitq_out_signs,
+            d_fitq_x_rot, d_fitq_y_tilde, C, nullptr,
+            static_cast<uint32_t>(M), static_cast<uint32_t>(N), static_cast<uint32_t>(K),
+            B_fp4.fitq_rot_in, B_fp4.fitq_rot_out, stream);
+        return;
+    }
     const int fp4_max_m = rocm_is_wave64() ? 4 : 8;
     if (fast_fp8 && B_fp4.fp4 && M <= fp4_max_m) {
         launch_nvfp4_gemv(A, B_fp4.fp4, B_fp4.sc, C, M, N, K, stream, nullptr, nullptr, B_fp4.global_scale);
@@ -882,6 +899,204 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
     hipblaslt_ws_bytes = 32ULL * 1024 * 1024;
     d_hipblaslt_ws = gpu_alloc(hipblaslt_ws_bytes);
 
+    const int D = cfg.hidden_size;
+    const int E = cfg.num_experts;
+    const int inter = cfg.moe_intermediate_size;
+    std::string fitq_path;
+    if (qwen4_fitq_detect_dir(model_dir, fitq_path)) {
+        const char* env_sha = std::getenv("WARPGRID_FITQ_VERIFY_SHA");
+        fitq_file.open(fitq_path, env_sha != nullptr && env_sha[0] == '1');
+        is_fitq_model = true;
+        cold_moe_active = false;
+        use_cuda_graph = false;
+        ple_nvme_enabled = true;
+
+        auto upload_fitq_part = [&](const std::string& tname, const std::string& part) -> void* {
+            const auto& m = fitq_file.require_known(tname);
+            const size_t nb = static_cast<size_t>(m.parts.at(part).nbytes);
+            void* dptr = gpu_alloc(std::max<size_t>(nb, 16u));
+            if (nb > 0u) {
+                const uint8_t* ptr = fitq_file.part_ptr(tname, part);
+                if (ptr != nullptr) {
+                    Q4_HIP_CHECK(hipMemcpy(dptr, ptr, nb, hipMemcpyHostToDevice));
+                } else {
+                    std::vector<uint8_t> tmp(nb);
+                    fitq_file.read_part(tname, part, tmp.data(), nb);
+                    Q4_HIP_CHECK(hipMemcpy(dptr, tmp.data(), nb, hipMemcpyHostToDevice));
+                }
+            }
+            return dptr;
+        };
+        auto upload_vec = [&](const void* data, size_t nb) -> void* {
+            void* dptr = gpu_alloc(std::max<size_t>(nb, 16u));
+            if (nb > 0u) Q4_HIP_CHECK(hipMemcpy(dptr, data, nb, hipMemcpyHostToDevice));
+            return dptr;
+        };
+        auto load_fitq_bf16 = [&](const std::string& name) -> __hip_bfloat16* {
+            std::vector<uint16_t> bf16;
+            qwen4_fitq_read_exact_as_bf16(fitq_file, name, bf16);
+            return reinterpret_cast<__hip_bfloat16*>(upload_vec(bf16.data(), bf16.size() * sizeof(uint16_t)));
+        };
+        auto load_fitq_linear = [&](const std::string& name, __hip_bfloat16*& out_bf16, Qwen4Nvfp4Weight& out_fp4) {
+            const auto& m = fitq_file.require_known(name);
+            if (m.kind == FitqKind::Exact) {
+                out_bf16 = load_fitq_bf16(name);
+                return;
+            }
+            out_fp4.N = static_cast<int>(m.shape[0]);
+            out_fp4.K = static_cast<int>(m.shape[1]);
+            out_fp4.fitq_rot_in = m.rot_in;
+            out_fp4.fitq_rot_out = m.rot_out;
+            if (m.has_sign_in) out_fp4.fitq_in_signs = reinterpret_cast<const uint32_t*>(upload_fitq_part(m.sign_in, "bits"));
+            if (m.parts.count("out_signs") > 0u) out_fp4.fitq_out_signs = reinterpret_cast<const uint32_t*>(upload_fitq_part(name, "out_signs"));
+            out_fp4.fitq_srow = reinterpret_cast<const uint16_t*>(upload_fitq_part(name, "s_row"));
+            if (m.kind == FitqKind::Plain8) {
+                out_fp4.is_fitq_plain8 = true;
+                out_fp4.fitq_u8 = reinterpret_cast<const uint8_t*>(upload_fitq_part(name, "u8"));
+                return;
+            }
+            if (m.kind == FitqKind::Packed) {
+                const FitqCodeSpec* spec = fitq_code_spec(m.code);
+                if (!spec) throw std::runtime_error("Unsupported FITQ code in " + name);
+                out_fp4.is_fitq_packed = true;
+                out_fp4.fitq_streams = reinterpret_cast<const uint32_t*>(upload_fitq_part(name, "streams"));
+                out_fp4.fitq_code_id = fitq_code_to_id(m.code);
+                out_fp4.fitq_W = spec->W;
+                out_fp4.fitq_unit = m.unit_f32;
+                out_fp4.fitq_centre = static_cast<float>(static_cast<double>(spec->centre256) / 256.0);
+                return;
+            }
+            throw std::runtime_error("Unsupported FITQ kind for linear weight: " + name);
+        };
+        auto load_fitq_hc = [&](const std::string& prefix, bool with_inject) -> Qwen4HCWeights {
+            Qwen4HCWeights hc;
+            hc.hc_norm = load_fitq_bf16(prefix + ".hc_norm.weight");
+            load_fitq_linear(prefix + ".input_mix_weight_down.weight", hc.input_mix_weight_down, hc.down_fp4);
+            load_fitq_linear(prefix + ".input_mix_weight_up.weight", hc.input_mix_weight_up, hc.up_fp4);
+            if (with_inject) {
+                hc.block_inject_weight = load_fitq_bf16(prefix + ".block_inject_weight.weight");
+            }
+            return hc;
+        };
+
+        const auto& emb_m = fitq_file.require_known("model.language_model.embed_tokens.weight");
+        if (emb_m.kind == FitqKind::Int8Row) {
+            fitq_embed_u8 = reinterpret_cast<uint8_t*>(upload_fitq_part("model.language_model.embed_tokens.weight", "u8"));
+            fitq_embed_scale = reinterpret_cast<uint16_t*>(upload_fitq_part("model.language_model.embed_tokens.weight", "scale"));
+        } else {
+            embed_w = load_fitq_bf16("model.language_model.embed_tokens.weight");
+        }
+        load_fitq_linear("lm_head.weight", lm_head_w, lm_head_fp4);
+        final_hc = load_fitq_hc("model.language_model.hyper_connection_mixer", false);
+
+        int lin_counter = 0;
+        int full_counter = 0;
+        layers.resize(cfg.num_hidden_layers);
+        for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+            auto& lw = layers[l];
+            std::string lp = "model.language_model.layers." + std::to_string(l);
+            lw.is_linear = cfg.is_linear(l);
+            if (lw.is_linear) lw.linear_idx = lin_counter++;
+            else lw.full_idx = full_counter++;
+
+            lw.attn_hc = load_fitq_hc(lp + ".attn_hyper_connection", true);
+            lw.mlp_hc = load_fitq_hc(lp + ".mlp_hyper_connection", true);
+
+            int ple_idx = cfg.ple_index_for_layer(l);
+            if (ple_idx >= 0) {
+                lw.ple.present = true;
+                lw.ple.ple_index = ple_idx;
+                lw.ple.nvme_mode = true;
+                lw.ple.fitq_mode = true;
+                std::string pp = lp + ".ple";
+                lw.ple.conv1d_w = load_fitq_bf16(pp + ".conv1d.weight");
+                load_fitq_linear(pp + ".key_proj.weight", lw.ple.key_proj, lw.ple.key_proj_fp4);
+                load_fitq_linear(pp + ".value_proj.weight", lw.ple.value_proj, lw.ple.value_proj_fp4);
+                lw.ple.norm_conv = load_fitq_bf16(pp + ".norm_conv.weight");
+                lw.ple.norm_key = load_fitq_bf16(pp + ".norm_key.weight");
+                lw.ple.norm_query = load_fitq_bf16(pp + ".norm_query.weight");
+                std::string ep = pp + ".ple_embedding";
+                lw.ple.h_mult.resize(3u);
+                lw.ple.h_head_vs.resize(16u);
+                lw.ple.h_head_off.resize(16u);
+                fitq_file.read_part(ep + ".layer_multipliers", "data", lw.ple.h_mult.data(), 3u * sizeof(int64_t));
+                fitq_file.read_part(ep + ".ngram_heads_vocab_sizes", "data", lw.ple.h_head_vs.data(), 16u * sizeof(int64_t));
+                fitq_file.read_part(ep + ".ngram_heads_offsets", "data", lw.ple.h_head_off.data(), 16u * sizeof(int64_t));
+                lw.ple.shard_names.resize(cfg.split_ngram_parts);
+                for (int s = 0; s < cfg.split_ngram_parts; ++s) {
+                    std::string sname = ep + ".ngram_embedding.shard_" + std::to_string(s) + ".weight";
+                    const auto& sm = fitq_file.require_known(sname);
+                    if (s == 0) lw.ple.rows_per_shard = sm.shape[0];
+                    lw.ple.shard_names[static_cast<size_t>(s)] = std::move(sname);
+                }
+                if (!h_fitq_ple_pin) {
+                    Q4_HIP_CHECK(hipHostMalloc(&h_fitq_ple_pin, static_cast<size_t>(max_batch_tokens) * 2048u * sizeof(uint16_t)));
+                    owned_host_allocs.push_back(h_fitq_ple_pin);
+                }
+            }
+
+            if (lw.is_linear) {
+                std::string ap = lp + ".linear_attn";
+                lw.lin_A_log = load_fitq_bf16(ap + ".A_log");
+                lw.lin_dt_bias = load_fitq_bf16(ap + ".dt_bias");
+                lw.lin_conv1d_w = load_fitq_bf16(ap + ".conv1d.weight");
+                load_fitq_linear(ap + ".in_proj_qkv.weight", lw.lin_in_proj_qkv, lw.lin_qkv_fp4);
+                load_fitq_linear(ap + ".in_proj_z.weight", lw.lin_in_proj_z, lw.lin_z_fp4);
+                lw.lin_in_proj_a = load_fitq_bf16(ap + ".in_proj_a.weight");
+                lw.lin_in_proj_b = load_fitq_bf16(ap + ".in_proj_b.weight");
+                lw.lin_norm_w = load_fitq_bf16(ap + ".norm.weight");
+                load_fitq_linear(ap + ".out_proj.weight", lw.lin_out_proj, lw.lin_out_fp4);
+            } else {
+                std::string ap = lp + ".self_attn";
+                load_fitq_linear(ap + ".q_proj.weight", lw.attn_q_proj, lw.attn_q_fp4);
+                load_fitq_linear(ap + ".k_proj.weight", lw.attn_k_proj, lw.attn_k_fp4);
+                load_fitq_linear(ap + ".v_proj.weight", lw.attn_v_proj, lw.attn_v_fp4);
+                load_fitq_linear(ap + ".o_proj.weight", lw.attn_o_proj, lw.attn_o_fp4);
+                lw.attn_q_norm = load_fitq_bf16(ap + ".q_norm.weight");
+                lw.attn_k_norm = load_fitq_bf16(ap + ".k_norm.weight");
+                load_fitq_linear(ap + ".indexer.index_qk_proj.weight", lw.idx_qk_proj, lw.idx_qk_fp4);
+                lw.idx_q_norm = load_fitq_bf16(ap + ".indexer.q_layernorm.weight");
+                lw.idx_k_norm = load_fitq_bf16(ap + ".indexer.k_layernorm.weight");
+            }
+
+            std::string mp = lp + ".mlp";
+            lw.moe_gate = load_fitq_bf16(mp + ".gate.weight");
+            load_fitq_linear(mp + ".shared_expert.gate_proj.weight", lw.shared_gate_proj, lw.shared_gate_fp4);
+            load_fitq_linear(mp + ".shared_expert.up_proj.weight", lw.shared_up_proj, lw.shared_up_fp4);
+            load_fitq_linear(mp + ".shared_expert.down_proj.weight", lw.shared_down_proj, lw.shared_down_fp4);
+            lw.shared_expert_gate = load_fitq_bf16(mp + ".shared_expert_gate.weight");
+
+            Qwen4FitqPackedLayerExperts packed;
+            qwen4_fitq_pack_layer_experts(fitq_file, l, E, D, inter, packed);
+            lw.moe_is_fitq = true;
+            lw.moe_cold = false;
+            lw.fitq_gu_rot_in = packed.gu_rot_in;
+            lw.fitq_gu_rot_out = packed.gu_rot_out;
+            lw.fitq_dn_rot_in = packed.dn_rot_in;
+            lw.fitq_dn_rot_out = packed.dn_rot_out;
+            lw.fitq_descs = reinterpret_cast<Qwen4FitqExpertDesc*>(upload_vec(packed.descs.data(), packed.descs.size() * sizeof(Qwen4FitqExpertDesc)));
+            lw.fitq_gu_streams = reinterpret_cast<uint32_t*>(upload_vec(packed.gu_streams.data(), packed.gu_streams.size() * sizeof(uint32_t)));
+            lw.fitq_gu_srow = reinterpret_cast<uint16_t*>(upload_vec(packed.gu_srow.data(), packed.gu_srow.size() * sizeof(uint16_t)));
+            if (!packed.gu_out_signs.empty()) lw.fitq_gu_osigns = reinterpret_cast<uint32_t*>(upload_vec(packed.gu_out_signs.data(), packed.gu_out_signs.size() * sizeof(uint32_t)));
+            if (!packed.gu_in_signs.empty()) lw.fitq_gu_isigns = reinterpret_cast<uint32_t*>(upload_vec(packed.gu_in_signs.data(), packed.gu_in_signs.size() * sizeof(uint32_t)));
+            lw.fitq_dn_streams = reinterpret_cast<uint32_t*>(upload_vec(packed.dn_streams.data(), packed.dn_streams.size() * sizeof(uint32_t)));
+            lw.fitq_dn_srow = reinterpret_cast<uint16_t*>(upload_vec(packed.dn_srow.data(), packed.dn_srow.size() * sizeof(uint16_t)));
+            if (!packed.dn_out_signs.empty()) lw.fitq_dn_osigns = reinterpret_cast<uint32_t*>(upload_vec(packed.dn_out_signs.data(), packed.dn_out_signs.size() * sizeof(uint32_t)));
+            if (!packed.dn_in_signs.empty()) lw.fitq_dn_isigns = reinterpret_cast<uint32_t*>(upload_vec(packed.dn_in_signs.data(), packed.dn_in_signs.size() * sizeof(uint32_t)));
+        }
+
+        const size_t max_k_dim = std::max<size_t>(static_cast<size_t>(cfg.hc_count * D), 8192u);
+        const size_t xrot_elems = static_cast<size_t>(max_batch_tokens) * max_k_dim;
+        const size_t ytilde_elems = std::max<size_t>(
+            static_cast<size_t>(max_batch_tokens) * max_k_dim,
+            static_cast<size_t>(std::max(max_slots, 1) * 8) * static_cast<size_t>(cfg.vocab_size));
+        const size_t moe_slots = static_cast<size_t>(max_batch_tokens) * static_cast<size_t>(cfg.num_experts_per_tok);
+        d_fitq_x_rot = reinterpret_cast<float*>(gpu_alloc(xrot_elems * sizeof(float)));
+        d_fitq_y_tilde = reinterpret_cast<float*>(gpu_alloc(ytilde_elems * sizeof(float)));
+        d_fitq_moe_gu_tilde = reinterpret_cast<float*>(gpu_alloc(moe_slots * static_cast<size_t>(inter * 2) * sizeof(float)));
+        d_fitq_moe_act_rot = reinterpret_cast<float*>(gpu_alloc(moe_slots * static_cast<size_t>(inter) * sizeof(float)));
+        d_fitq_moe_dn_tilde = reinterpret_cast<float*>(gpu_alloc(moe_slots * static_cast<size_t>(D) * sizeof(float)));
+    } else {
     st.open(model_dir);
 
     std::vector<uint8_t> scratch;
@@ -1497,6 +1712,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                 cold_pool_slots,
                 (double)(S * cold_stage_layout.raw_bytes) / (1024.0 * 1024.0 * 1024.0),
                 kColdPinRing, int(d_mapped_route != nullptr));
+    }
     }
 
     int n_lin = cfg.num_linear_layers();
@@ -3088,7 +3304,10 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
                 d_hc_down, w.up_fp4.fp4, w.up_fp4.sc, d_hyper_norm, d_mixed,
                 T, hc, D, cfg.hc_lowrank, stream,
                 w.up_fp4.global_scale);
-        } else if (T <= gemv_max_t && !fast_fp8 && (D % 8) == 0 && (cfg.hc_lowrank % 8) == 0) {
+        } else if (T <= gemv_max_t && !fast_fp8 && (D % 8) == 0 && (cfg.hc_lowrank % 8) == 0 &&
+                   w.input_mix_weight_down != nullptr && w.input_mix_weight_up != nullptr &&
+                   !w.down_fp4.is_fitq_packed && !w.down_fp4.is_fitq_plain8 &&
+                   !w.up_fp4.is_fitq_packed && !w.up_fp4.is_fitq_plain8) {
             __hip_bfloat16* next_inj = compute_inject ? (fuse_prev_inject ? alt_hc_inj : cur_hc_inj) : nullptr;
             launch_qwen4_hc_rmsnorm_down_silu_inj(
                 cur_hyper, fuse_prev_inject ? alt_hyper : nullptr,
@@ -3142,13 +3361,30 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
         if (l == 0 || (grouped && lw.ple.present))
             Q4_HIP_CHECK(hipMemcpyAsync(d_tokens, h_tokens, sizeof(int32_t) * T, hipMemcpyHostToDevice, stream));
         if (l == 0) {
-            launch_qwen4_embed(embed_w, d_tokens, d_embed, T, D, stream);
+            if (is_fitq_model && fitq_embed_u8 != nullptr) {
+                rocm_fitq::launch_fitq_embed_int8row_bf16(
+                    d_tokens, fitq_embed_u8, fitq_embed_scale, d_embed,
+                    static_cast<uint32_t>(T), static_cast<uint32_t>(D), stream);
+            } else {
+                launch_qwen4_embed(embed_w, d_tokens, d_embed, T, D, stream);
+            }
             launch_qwen4_repeat_hc(d_embed, cur_hyper, T, hc, D, stream);
         }
 
         if (lw.ple.present) {
             mark_start();
-            if (ple_nvme_enabled) {
+            if (lw.ple.fitq_mode) {
+                int64_t slot_hist[2] = {cfg.eos_token_id, cfg.eos_token_id};
+                Q4_HIP_CHECK(hipMemcpyAsync(slot_hist, sl.ple_tok_hist, sizeof(slot_hist), hipMemcpyDeviceToHost, stream));
+                Q4_HIP_CHECK(hipStreamSynchronize(stream));
+                const int32_t h32[2] = {static_cast<int32_t>(slot_hist[0]), static_cast<int32_t>(slot_hist[1])};
+                qwen4_fitq_ple_lookup_bf16(
+                    fitq_file, lw.ple.shard_names, lw.ple.rows_per_shard,
+                    lw.ple.h_mult.data(), lw.ple.h_head_vs.data(), lw.ple.h_head_off.data(),
+                    cfg.eos_token_id, h32, h_tokens, static_cast<uint32_t>(T), h_fitq_ple_pin);
+                Q4_HIP_CHECK(hipMemcpyAsync(d_ple_emb, h_fitq_ple_pin, (size_t)T * 2048u * sizeof(uint16_t), hipMemcpyHostToDevice, stream));
+                launch_qwen4_ple_update_hist(d_tokens, T, sl.ple_tok_hist, stream);
+            } else if (ple_nvme_enabled) {
                 stage_ple_nvme(lw.ple, h_tokens, T, &slot_id, 1, T);
                 launch_qwen4_ple_dequant_staged(lw.ple.d_staged, T * 16,
                                                 lw.ple.ngram_weight_scale, d_ple_emb, stream);
@@ -3467,6 +3703,28 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
             }
         }
         if (pool_remote_ok) {
+        } else if (lw.moe_is_fitq) {
+            rocm_fitq::launch_fitq_qwen4_moe_bf16(
+                d_mixed, route_ids, d_topk_weights,
+                lw.fitq_descs,
+                lw.fitq_gu_streams, lw.fitq_gu_srow, lw.fitq_gu_osigns, lw.fitq_gu_isigns,
+                lw.fitq_dn_streams, lw.fitq_dn_srow, lw.fitq_dn_osigns, lw.fitq_dn_isigns,
+                d_fitq_x_rot, d_fitq_moe_gu_tilde, d_fitq_moe_act_rot, d_fitq_moe_dn_tilde,
+                d_sub_out,
+                static_cast<uint32_t>(T), static_cast<uint32_t>(K),
+                static_cast<uint32_t>(D), static_cast<uint32_t>(inter),
+                lw.fitq_gu_rot_in, lw.fitq_gu_rot_out, lw.fitq_dn_rot_in, lw.fitq_dn_rot_out, stream);
+            if (!pool_shared_done) {
+                linear_proj(T, sh_inter, D, d_mixed, lw.shared_gate_proj, lw.shared_gate_fp4, d_shared_gate);
+                linear_proj(T, sh_inter, D, d_mixed, lw.shared_up_proj, lw.shared_up_fp4, d_shared_up);
+                launch_qwen4_swiglu(d_shared_gate, d_shared_up, d_shared_gate, T * sh_inter, stream);
+                linear_proj(T, D, sh_inter, d_shared_gate, lw.shared_down_proj, lw.shared_down_fp4, d_shared_out);
+                gemm_bf16(T, 1, D, d_mixed, lw.shared_expert_gate, d_shared_glogit);
+            }
+            launch_qwen4_add_gated_shared(d_sub_out, d_shared_out, d_shared_glogit, T, D, stream);
+            launch_qwen4_hc_inject(cur_hyper, d_sub_out, cur_hc_inj, cur_hyper, T, hc, D, stream);
+            pool_remote_ok = true;
+            sync_mark(prof.moe_ms, ev0, ev1);
         } else if (lw.moe_cold) {
             auto* pool_ids = mapped ? d_mapped_route : d_topk_pool_ids;
             stage_cold_moe(lw, l, T, route_ids, pool_ids);
@@ -4751,6 +5009,19 @@ void Qwen4Model::forward_batch_hidden_gpu(
     int B, int L, bool save_verify_snaps, bool all_dense_attn,
     const int32_t* h_slots, const int32_t* h_positions,
     const int32_t* h_tokens) {
+    if (is_fitq_model && h_slots != nullptr && h_positions != nullptr && h_tokens != nullptr) {
+        const int D = cfg.hidden_size;
+        const size_t seg_bytes = sizeof(__hip_bfloat16) * static_cast<size_t>(L) * static_cast<size_t>(D);
+        for (int b = 0; b < B; ++b) {
+            forward_hidden(h_tokens + static_cast<size_t>(b) * static_cast<size_t>(L),
+                           L, h_positions[b], h_slots[b], save_verify_snaps);
+            Q4_HIP_CHECK(hipMemcpyAsync(
+                d_hyper_alt + static_cast<size_t>(b) * static_cast<size_t>(L) * static_cast<size_t>(D),
+                d_mixed, seg_bytes, hipMemcpyDeviceToDevice, stream));
+        }
+        Q4_HIP_CHECK(hipMemcpyAsync(d_mixed, d_hyper_alt, seg_bytes * static_cast<size_t>(B), hipMemcpyDeviceToDevice, stream));
+        return;
+    }
     const int T = B * L;
     const int D = cfg.hidden_size;
     const int hc = cfg.hc_count;
@@ -4814,7 +5085,10 @@ void Qwen4Model::forward_batch_hidden_gpu(
                 d_hc_down, w.up_fp4.fp4, w.up_fp4.sc, d_hyper_norm, d_mixed,
                 T, hc, D, cfg.hc_lowrank, stream,
                 w.up_fp4.global_scale);
-        } else if (T <= gemv_max_t && !fast_fp8 && (D % 8) == 0 && (cfg.hc_lowrank % 8) == 0) {
+        } else if (T <= gemv_max_t && !fast_fp8 && (D % 8) == 0 && (cfg.hc_lowrank % 8) == 0 &&
+                   w.input_mix_weight_down != nullptr && w.input_mix_weight_up != nullptr &&
+                   !w.down_fp4.is_fitq_packed && !w.down_fp4.is_fitq_plain8 &&
+                   !w.up_fp4.is_fitq_packed && !w.up_fp4.is_fitq_plain8) {
             __hip_bfloat16* next_inj = compute_inject ? (fuse_prev_inject ? alt_hc_inj : cur_hc_inj) : nullptr;
             launch_qwen4_hc_rmsnorm_down_silu_inj(
                 cur_hyper, fuse_prev_inject ? alt_hyper : nullptr,

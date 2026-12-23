@@ -1610,6 +1610,93 @@ public:
                 tekken_bytes_to_rank_.size(), special_tokens_.size(), tekken_num_special_);
     }
 
+    void load_tiktoken(const std::string& tiktoken_path, const std::string& tokenizer_config_path = "") {
+        init_byte_table();
+        vocab_.clear();
+        merges_.clear();
+        special_tokens_.clear();
+        non_special_added_tokens_.clear();
+        special_id_to_str_.clear();
+        added_id_to_str_.clear();
+        tekken_bytes_to_rank_.clear();
+        tekken_id_to_bytes_.clear();
+        is_tekken_ = true;
+        tekken_num_special_ = 0;
+
+        std::ifstream f(tiktoken_path, std::ios::binary);
+        if (!f) throw std::runtime_error("Cannot open tiktoken.model: " + tiktoken_path);
+        int32_t max_id = 0;
+        std::string line;
+        while (std::getline(f, line)) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+            if (line.empty()) continue;
+            const size_t sp = line.find(' ');
+            if (sp == std::string::npos || sp == 0u || sp + 1u >= line.size()) continue;
+            std::string raw = base64_decode(line.substr(0u, sp));
+            int32_t rank = std::stoi(line.substr(sp + 1u));
+            if (rank < 0) continue;
+            if (rank > max_id) max_id = rank;
+            if (!raw.empty() && tekken_bytes_to_rank_.find(raw) == tekken_bytes_to_rank_.end()) {
+                tekken_bytes_to_rank_[raw] = rank;
+            }
+            if (static_cast<size_t>(rank) >= tekken_id_to_bytes_.size()) {
+                tekken_id_to_bytes_.resize(static_cast<size_t>(rank) + 1u);
+            }
+            tekken_id_to_bytes_[static_cast<size_t>(rank)] = std::move(raw);
+        }
+
+        if (!tokenizer_config_path.empty()) {
+            std::ifstream cf(tokenizer_config_path, std::ios::binary);
+            if (cf) {
+                std::stringstream ss;
+                ss << cf.rdbuf();
+                auto root = json::parse(ss.str());
+                if (root.is_object() && root.contains("added_tokens_decoder") && root["added_tokens_decoder"].is_object()) {
+                    for (const auto& kv : root["added_tokens_decoder"].obj) {
+                        if (!kv.second.is_object()) continue;
+                        int32_t id = std::stoi(kv.first);
+                        if (id < 0) continue;
+                        std::string content = kv.second.contains("content") && kv.second["content"].is_string()
+                            ? kv.second["content"].as_str() : "";
+                        bool is_special = kv.second.contains("special") ? kv.second["special"].as_bool(true) : true;
+                        if (!content.empty()) {
+                            special_tokens_.push_back({content, id});
+                            if (is_special) {
+                                special_id_to_str_[id] = content;
+                            } else {
+                                added_id_to_str_[id] = content;
+                                non_special_added_tokens_.push_back({content, id});
+                            }
+                        }
+                        if (id > max_id) max_id = id;
+                    }
+                }
+            }
+        }
+        std::sort(special_tokens_.begin(), special_tokens_.end(),
+                  [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+        std::sort(non_special_added_tokens_.begin(), non_special_added_tokens_.end(),
+                  [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+
+        id_to_token_.resize(static_cast<size_t>(max_id) + 1u);
+        for (size_t id = 0u; id < tekken_id_to_bytes_.size(); ++id) {
+            id_to_token_[id] = tekken_id_to_bytes_[id];
+        }
+        for (const auto& kv : special_id_to_str_) {
+            if (kv.first >= 0 && static_cast<size_t>(kv.first) < id_to_token_.size()) {
+                id_to_token_[static_cast<size_t>(kv.first)] = kv.second;
+            }
+        }
+        for (const auto& kv : added_id_to_str_) {
+            if (kv.first >= 0 && static_cast<size_t>(kv.first) < id_to_token_.size()) {
+                id_to_token_[static_cast<size_t>(kv.first)] = kv.second;
+            }
+        }
+        pre_tokenizer = PreTokenizer::Qwen2;
+        fprintf(stderr, "[warpgrid] Loaded tiktoken tokenizer: %zu vocab, %zu special tokens\n",
+                tekken_bytes_to_rank_.size(), special_tokens_.size());
+    }
+
     // Byte-level BPE from GGUF metadata (tokenizer.ggml.model == "gpt2"): tokens[i] is id i,
     // token_types (llama.cpp: 1 normal, 2 unknown, 3 control, 4 user-defined, 5 unused, 6 byte) marks
     // control/user-defined tokens as specials; merges are "a b" strings in rank order.

@@ -4,6 +4,8 @@
 #include "expert_pool.hpp"
 #include "ngram_suffix_drafter.hpp"
 #include "models/qwen4/config.hpp"
+#include "models/qwen4/fitq_weights.hpp"
+#include "cuda/kernels_fitq.cuh"
 #include "models/qwen4/hicache_policy.hpp"
 #include "models/qwen4/loop_sidecar.hpp"
 #include "models/qwen4/cuda/dflash2.hpp"
@@ -54,6 +56,19 @@ struct Qwen4Nvfp4Weight {
     int N = 0;
     int K = 0;
     bool prequant = false;
+    bool is_fitq_packed = false;
+    bool is_fitq_plain8 = false;
+    const uint32_t* fitq_streams = nullptr;
+    const uint8_t* fitq_u8 = nullptr;
+    const uint16_t* fitq_srow = nullptr;
+    const uint32_t* fitq_in_signs = nullptr;
+    const uint32_t* fitq_out_signs = nullptr;
+    uint32_t fitq_code_id = 0u;
+    uint32_t fitq_W = 0u;
+    uint32_t fitq_rot_in = 1u;
+    uint32_t fitq_rot_out = 1u;
+    float fitq_unit = 0.0f;
+    float fitq_centre = 0.0f;
 };
 
 struct Qwen4Mxfp8Weight {
@@ -98,6 +113,7 @@ struct Qwen4PLEWeights {
 
     // NVMe / Host-RAM PLE mode (0 VRAM for 19.3 GiB FP8 n-gram shards)
     bool nvme_mode = false;
+    bool fitq_mode = false;
     int64_t h_layer_multipliers[3] = {0, 0, 0};
     int64_t h_head_vocab_sizes[16] = {};
     int64_t h_head_offsets[16] = {};
@@ -381,6 +397,20 @@ struct Qwen4LayerWeights {
     uint8_t* w_down = nullptr;    // [256, 2048, 256]
     uint8_t* w_down_sc = nullptr; // [256, 2048, 32]
     float*   w_down_gs = nullptr; // [256]
+    bool moe_is_fitq = false;
+    uint32_t fitq_gu_rot_in = 1u;
+    uint32_t fitq_gu_rot_out = 1u;
+    uint32_t fitq_dn_rot_in = 1u;
+    uint32_t fitq_dn_rot_out = 1u;
+    Qwen4FitqExpertDesc* fitq_descs = nullptr;
+    uint32_t* fitq_gu_streams = nullptr;
+    uint16_t* fitq_gu_srow = nullptr;
+    uint32_t* fitq_gu_osigns = nullptr;
+    uint32_t* fitq_gu_isigns = nullptr;
+    uint32_t* fitq_dn_streams = nullptr;
+    uint16_t* fitq_dn_srow = nullptr;
+    uint32_t* fitq_dn_osigns = nullptr;
+    uint32_t* fitq_dn_isigns = nullptr;
 };
 
 struct Qwen4SlotState {
@@ -604,6 +634,16 @@ public:
 
     // Weights
     __nv_bfloat16* embed_w = nullptr;       // [vocab, D]
+    FitqFile fitq_file;
+    bool is_fitq_model = false;
+    uint8_t* fitq_embed_u8 = nullptr;
+    uint16_t* fitq_embed_scale = nullptr;
+    float* d_fitq_x_rot = nullptr;
+    float* d_fitq_moe_x_rot = nullptr;
+    float* d_fitq_y_tilde = nullptr;
+    float* d_fitq_moe_gu_tilde = nullptr;
+    float* d_fitq_moe_act_rot = nullptr;
+    float* d_fitq_moe_dn_tilde = nullptr;
     __nv_bfloat16* lm_head_w = nullptr;     // [vocab, D] (rank 0)
     Qwen4Nvfp4Weight lm_head_fp4;           // [vocab, D] (rank 0)
     __nv_bfloat16* lm_head_w_loc = nullptr; // [vocab_count_loc, D] (sharded across TP ranks)

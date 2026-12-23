@@ -2657,8 +2657,10 @@ int main(int argc, char** argv) {
                 }
                 if (fitq_count == 1u) {
                     const ink::ModelFamilyInfo fam = ink::detect_model_family(model_dir);
-                    if (tp_size > 1) throw std::runtime_error("--tp-size > 1 is not supported by the generic CPU engine");
-                    return run_generic_model(make_generic_run_opts(), fam);
+                    if (ink::routes_to_generic(fam)) {
+                        if (tp_size > 1) throw std::runtime_error("--tp-size > 1 is not supported by the generic CPU engine");
+                        return run_generic_model(make_generic_run_opts(), fam);
+                    }
                 }
             }
         }
@@ -2925,11 +2927,19 @@ int main(int argc, char** argv) {
         if (ink::Qwen4Config::is_qwen4_model_dir(model_dir)) {
             if (served_name == "Inkling-2-Mini") served_name = "Qwen4-35B-A3B";
             ink::Tokenizer tok;
-            std::string tok_path = model_dir + "/tokenizer.json";
-            if (!std::filesystem::exists(tok_path) && std::filesystem::exists(model_dir + "/tokenizer-compat/tokenizer.json")) {
-                tok_path = model_dir + "/tokenizer-compat/tokenizer.json";
+            std::string tok_path;
+            std::string tk_model_path;
+            std::string tk_cfg_path;
+            if (ink::detail::resolve_safe_child_path(model_dir, "tokenizer.json", tok_path)) {
+                tok.load(tok_path);
+            } else if (std::filesystem::exists(model_dir + "/tokenizer-compat/tokenizer.json")) {
+                tok.load(model_dir + "/tokenizer-compat/tokenizer.json");
+            } else if (ink::detail::resolve_safe_child_path(model_dir, "tiktoken.model", tk_model_path)) {
+                ink::detail::resolve_safe_child_path(model_dir, "tokenizer_config.json", tk_cfg_path);
+                tok.load_tiktoken(tk_model_path, tk_cfg_path);
+            } else {
+                tok.load(model_dir + "/tokenizer.json");
             }
-            tok.load(tok_path);
             tok.select_qwen4_chat_template();
             if (tok.chat_template == ink::Tokenizer::ChatTemplate::ChatML) {
                 fprintf(stderr, "[warpgrid] tokenizer lacks Qwen4 control tokens; using ChatML template\n");
