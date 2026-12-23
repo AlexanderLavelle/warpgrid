@@ -2173,4 +2173,207 @@ struct QuantMoETile16DualCol {
     }
 };
 
+template <typename BlockRowDecoder>
+struct QuantLinearBlockRow {
+    static inline float dot_row_range_simd(
+        device const float* xm,
+        device const uchar* wrow,
+        uint b_start,
+        uint b_end,
+        uint lane)
+    {
+        float acc = 0.0f;
+        device const uchar* bp = wrow + ulong(b_start) * ulong(BlockRowDecoder::kBlockBytes);
+        device const float* xp = xm + ulong(b_start) * ulong(BlockRowDecoder::kBlockElems);
+        for (uint b = b_start; b < b_end; ++b) {
+            acc += BlockRowDecoder::dot_block_simd(bp, xp, lane);
+            bp += BlockRowDecoder::kBlockBytes;
+            xp += BlockRowDecoder::kBlockElems;
+        }
+        return simd_sum(acc);
+    }
+
+    static inline void gemv_f32(
+        device const float* x,
+        device const uchar* weights,
+        device const float* bias,
+        device float* y,
+        uint M,
+        uint N,
+        uint K,
+        uint has_bias,
+        uint2 tg_pos,
+        uint sg_id,
+        uint lane)
+    {
+        uint row = tg_pos.x * 4u + sg_id;
+        uint m = tg_pos.y;
+        if (row >= N || m >= M) return;
+        uint n_blocks = K / BlockRowDecoder::kBlockElems;
+        ulong row_bytes = ulong(n_blocks) * ulong(BlockRowDecoder::kBlockBytes);
+        float sum = dot_row_range_simd(
+            x + ulong(m) * ulong(K),
+            weights + ulong(row) * row_bytes,
+            0u,
+            n_blocks,
+            lane);
+        if (lane == 0u) {
+            y[ulong(m) * ulong(N) + ulong(row)] = sum + (has_bias != 0u ? bias[row] : 0.0f);
+        }
+    }
+
+    static inline void gemv_splitk4_f32(
+        device const float* x,
+        device const uchar* weights,
+        device const float* bias,
+        device float* y,
+        uint M,
+        uint N,
+        uint K,
+        uint has_bias,
+        uint2 tg_pos,
+        uint sg_id,
+        uint lane,
+        threadgroup float* s_part)
+    {
+        uint row = tg_pos.x;
+        uint m = tg_pos.y;
+        if (row >= N || m >= M) return;
+        uint n_blocks = K / BlockRowDecoder::kBlockElems;
+        ulong row_bytes = ulong(n_blocks) * ulong(BlockRowDecoder::kBlockBytes);
+        uint chunk = (n_blocks + 3u) >> 2u;
+        uint b0 = sg_id * chunk;
+        uint b1 = min(b0 + chunk, n_blocks);
+        float partial = (b0 < b1)
+            ? dot_row_range_simd(x + ulong(m) * ulong(K), weights + ulong(row) * row_bytes, b0, b1, lane)
+            : 0.0f;
+        if (lane == 0u) {
+            s_part[sg_id] = partial;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_id == 0u && lane == 0u) {
+            float sum = s_part[0] + s_part[1] + s_part[2] + s_part[3];
+            y[ulong(m) * ulong(N) + ulong(row)] = sum + (has_bias != 0u ? bias[row] : 0.0f);
+        }
+    }
+
+    static inline void gemm_mpp_f32(
+        device const float* x,
+        device const uchar* weights,
+        device const float* bias,
+        device float* y,
+        uint M,
+        uint N,
+        uint K,
+        uint has_bias,
+        uint2 tg_pos,
+        uint tid,
+        uint sg_id,
+        threadgroup half* sA,
+        threadgroup half* sB,
+        threadgroup float* sC)
+    {
+        uint n0 = tg_pos.x * 64u;
+        uint m0 = tg_pos.y * 32u;
+        if (n0 >= N || m0 >= M) return;
+
+        ulong row_bytes = ulong(K / BlockRowDecoder::kBlockElems) * ulong(BlockRowDecoder::kBlockBytes);
+
+#if __METAL_VERSION__ >= 400
+        auto tA = tensor<threadgroup half, extents<int32_t, 32, 32>, tensor_inline>(sA, extents<int32_t, 32, 32>());
+        auto tB = tensor<threadgroup half, extents<int32_t, 64, 32>, tensor_inline>(sB, extents<int32_t, 64, 32>());
+        constexpr auto desc = matmul2d_descriptor(32, 64, 32, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+        matmul2d<desc, execution_simdgroups<4>> op;
+        auto cOut = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+        for (uint i = 0u; i < cOut.get_capacity(); ++i) {
+            if (cOut.is_valid_element(i)) cOut[i] = 0.0f;
+        }
+#else
+        simdgroup_float8x8 acc[2][4];
+        for (uint ri = 0u; ri < 2u; ++ri) {
+            for (uint ci = 0u; ci < 4u; ++ci) {
+                acc[ri][ci] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            }
+        }
+#endif
+
+        uint nr = tid >> 1u;
+        uint kc = (tid & 1u) << 4u;
+        uint gn_b = n0 + nr;
+        device const uchar* wrow_b = (gn_b < N) ? (weights + ulong(gn_b) * row_bytes) : weights;
+
+        for (uint k0 = 0u; k0 < K; k0 += 32u) {
+            for (uint idx = tid; idx < 32u * 8u; idx += 128u) {
+                uint mr = idx >> 3u;
+                uint ka = (idx & 7u) << 2u;
+                uint gm = m0 + mr;
+                uint gk = k0 + ka;
+                threadgroup half4* da = reinterpret_cast<threadgroup half4*>(sA + mr * 32u + ka);
+                if (gm < M && gk < K) {
+                    float4 xv = *reinterpret_cast<device const float4*>(x + ulong(gm) * ulong(K) + ulong(gk));
+                    *da = half4(xv);
+                } else {
+                    *da = half4(0.0h);
+                }
+            }
+
+            if (gn_b < N && k0 + kc + 16u <= K) {
+                BlockRowDecoder::unpack16_to_sB(wrow_b, k0 + kc, sB, kc, nr);
+            } else {
+                for (uint j = 0u; j < 16u; ++j) {
+                    sB[(kc + j) * 64u + nr] = 0.0h;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+#if __METAL_VERSION__ >= 400
+            op.run(tA, tB, cOut);
+#else
+            uint sg_r = (sg_id >> 1u) * 16u;
+            uint sg_c = (sg_id & 1u) * 32u;
+            for (uint ks = 0u; ks < 32u; ks += 8u) {
+                simdgroup_half8x8 a0, a1;
+                simdgroup_load(a0, sA + (sg_r + 0u) * 32u + ks, 32u);
+                simdgroup_load(a1, sA + (sg_r + 8u) * 32u + ks, 32u);
+                for (uint ci = 0u; ci < 4u; ++ci) {
+                    simdgroup_half8x8 b0;
+                    simdgroup_load(b0, sB + ks * 64u + sg_c + ci * 8u, 64u);
+                    simdgroup_multiply_accumulate(acc[0][ci], a0, b0, acc[0][ci]);
+                    simdgroup_multiply_accumulate(acc[1][ci], a1, b0, acc[1][ci]);
+                }
+            }
+#endif
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+#if __METAL_VERSION__ >= 400
+        for (uint i = 0u; i < cOut.get_capacity(); ++i) {
+            if (cOut.is_valid_element(i)) {
+                auto idx = cOut.get_multidimensional_index(i);
+                sC[uint(idx[1]) * 64u + uint(idx[0])] = cOut[i];
+            }
+        }
+#else
+        uint sg_r = (sg_id >> 1u) * 16u;
+        uint sg_c = (sg_id & 1u) * 32u;
+        for (uint ri = 0u; ri < 2u; ++ri) {
+            for (uint ci = 0u; ci < 4u; ++ci) {
+                simdgroup_store(acc[ri][ci], sC + (sg_r + ri * 8u) * 64u + sg_c + ci * 8u, 64u);
+            }
+        }
+#endif
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint i = tid; i < 32u * 64u; i += 128u) {
+            uint mr = i >> 6u;
+            uint nc = i & 63u;
+            uint gm = m0 + mr;
+            uint gn = n0 + nc;
+            if (gm < M && gn < N) {
+                y[ulong(gm) * ulong(N) + ulong(gn)] = sC[i] + (has_bias != 0u ? bias[gn] : 0.0f);
+            }
+        }
+    }
+};
+
 #endif

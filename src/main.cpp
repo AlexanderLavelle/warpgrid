@@ -122,6 +122,7 @@ struct GenericRunOptions {
     int loop_tool_threshold = 3;
     std::string dashboard_cors_origin;
     bool use_vulkan = false;          // --vulkan: offload GGUF projections to a Vulkan device
+    bool use_metal = true;
     std::string vulkan_device;        // --vulkan-device <index|name substring>
     std::string vulkan_devices;       // --vulkan-devices <auto|all|0,1|nvidia,intel>
     bool tp_force = false;            // --tp-force: override anti-straggler guard
@@ -158,6 +159,7 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
     model.cpu_pin = o.cpu_pin;
     model.prewarm_mmap = o.prewarm_mmap;
     model.use_vulkan = o.use_vulkan;
+    model.use_metal = o.use_metal;
     model.vulkan_device = o.vulkan_device;
     model.vulkan_devices = o.vulkan_devices;
     model.tp_force = o.tp_force;
@@ -1560,6 +1562,7 @@ int main(int argc, char** argv) {
     double vram_budget_gb = 0.0;
     double ram_budget_gb = 0.0;
     bool use_vulkan = false;
+    bool use_metal = true;
     std::string vulkan_device;
     std::string vulkan_devices;
     int vk_prefill_min_t = 0;
@@ -2183,7 +2186,7 @@ int main(int argc, char** argv) {
         else if (a == "--backend" && i + 1 < argc) {
             const auto bc = warpgrid::vulkan::parse_backend_choice(argv[++i]);
             if (bc == warpgrid::vulkan::BackendChoice::Vulkan) use_vulkan = true;
-            else if (bc == warpgrid::vulkan::BackendChoice::Cpu) { use_vulkan = false; vulkan_device.clear(); vulkan_devices.clear(); }
+            else if (bc == warpgrid::vulkan::BackendChoice::Cpu) { use_vulkan = false; use_metal = false; vulkan_device.clear(); vulkan_devices.clear(); }
             else if (bc == warpgrid::vulkan::BackendChoice::Invalid) {
                 fprintf(stderr, "Error: unknown --backend '%s' (expected: vulkan, cpu, auto)\n", argv[i]);
                 return 1;
@@ -2639,6 +2642,7 @@ int main(int argc, char** argv) {
             o.dashboard = dashboard;
             o.dashboard_cors_origin = dashboard_cors_origin;
             o.use_vulkan = use_vulkan;
+            o.use_metal = use_metal;
             o.vulkan_device = vulkan_device;
             o.vulkan_devices = vulkan_devices;
             o.vk_prefill_min_t = vk_prefill_min_t;

@@ -35,6 +35,7 @@
 #include "elastic_decode.hpp"
 #include "fitq_loader.hpp"
 #include "gguf_loader.hpp"
+#include "metal/gguf_metal.hpp"
 #include <deque>
 #include "hw_affinity.hpp"
 #include "memory_budget.hpp"
@@ -409,6 +410,7 @@ struct GgufMatrix {
     int64_t N = 0;
     size_t row_bytes = 0;
     const FitqMatrixView* fitq = nullptr;
+    int mtl_id = -1;
     const uint8_t* row(int64_t n) const { return data + (size_t)n * row_bytes; }
 };
 
@@ -834,6 +836,7 @@ public:
     int prewarm_threads = 2;
     // Vulkan projection offload (needs a -DWARPGRID_VULKAN build; load() throws otherwise).
     bool use_vulkan = false;
+    bool use_metal = true;
     std::string vulkan_device;    // --vulkan-device: index or case-insensitive name/vendor substring; "" = auto
     std::string vulkan_devices;   // --vulkan-devices: multi-GPU spec ("auto", "all", "0,1", "nvidia,intel")
     bool tp_force = false;        // --tp-force: override anti-straggler guard (e.g. mix discrete GPU + UMA iGPU)
@@ -977,6 +980,7 @@ public:
         vk_.reset();
         vk_pool_.reset();
 #endif
+        mtl_.reset();
         is_fitq_ = use_fitq;
         fitq_views_.clear();
         if (use_fitq) {
@@ -1069,6 +1073,7 @@ public:
         const uint64_t host_env = compute_host_ram_envelope();
         const int req_max_seq = (max_seq <= 0) ? 4096 : std::min(max_seq, kGenericMaxContext);
         init_vulkan(host_env, req_max_seq, std::max(1, n_slots));
+        init_metal(host_env);
         init_plugin(host_env);
 
         if (max_seq <= 0) max_seq = 4096;
@@ -1147,6 +1152,9 @@ public:
             vk_host_used = vk_pool_->uma_resident_bytes() + (256ull << 20);
         }
 #endif
+        if (mtl_ && mtl_->ready() && mtl_->allocated_bytes() > 0) {
+            vk_host_used += mtl_->allocated_bytes();
+        }
         uint64_t rem = host_env > vk_host_used ? (host_env - vk_host_used) : 0;
         if (kv_budget_gb > 0.0) {
             rem = std::min(rem, static_cast<uint64_t>(kv_budget_gb * 1e9));
@@ -1212,6 +1220,7 @@ public:
             dm->n_threads = n_threads;
             dm->cpu_pin = cpu_pin;
             dm->q8_activations = q8_activations;
+            dm->use_metal = use_metal;
             dm->quiet = true;
             // Partition remaining KV envelope strictly between draft (<= 25%) and target (>= 75%).
             const uint64_t draft_kv_cap = std::max<uint64_t>(rem / 4, 1);
@@ -2938,6 +2947,8 @@ private:
     std::unique_ptr<VkDevicePool> vk_pool_;
     std::string vk_tp_plan_summary_;
 #endif
+    std::unique_ptr<MetalGgufBackend> mtl_;
+    int mtl_min_t_ = 32;
     std::vector<SlotKv> slots_;
     std::vector<std::unique_ptr<uint8_t[]>> pool_blocks_; // [num_kv_blocks] shared blocks, lazily allocated
     std::vector<std::unique_ptr<uint8_t[]>> pool_sinks_;  // INT4: F16 sink rows of a block used as logical block 0
@@ -4864,6 +4875,9 @@ private:
             matmul_fitq(*W.fitq, x, T, y, bias);
             return;
         }
+        if (mtl_ && W.mtl_id >= 0 && T >= mtl_min_t_) {
+            if (mtl_->matmul(W.mtl_id, x, T, y, bias)) return;
+        }
         const int64_t N = W.N, K = W.K;
         CpuThreadPool& active_pool = (T == 1 && use_decode_pool_) ? decode_pool_ : pool_;
         const int nthr = active_pool.size();
@@ -4989,6 +5003,7 @@ private:
 #ifdef WARPGRID_VULKAN
         vk_.reset();
         vk_pool_.reset();
+        mtl_.reset();
         vk_tp_plan_summary_.clear();
         if (!use_vulkan && vulkan_devices.empty()) return;
 
@@ -5447,6 +5462,46 @@ private:
         }
     }
 
+    void init_metal(uint64_t host_env) {
+        mtl_.reset();
+        if (is_fitq_ || !use_metal) return;
+        const char* env = std::getenv("WARPGRID_GGUF_METAL");
+        if (env && std::strcmp(env, "0") == 0) return;
+        const char* min_t_env = std::getenv("WARPGRID_GGUF_METAL_MIN_T");
+        mtl_min_t_ = (min_t_env && std::atoi(min_t_env) > 0) ? std::atoi(min_t_env) : 32;
+        auto m = create_metal_gguf_backend();
+        if (!m || !m->ready()) return;
+        bool attached = false;
+        if (gguf.is_open() && gguf.raw_data() && gguf.file_size() > 0) {
+            attached = m->attach_host_mapping(gguf.raw_data(), gguf.file_size());
+        }
+        const uint64_t copy_cap = attached ? 0ull : (host_env / 4ull);
+        m->set_copy_budget(static_cast<size_t>(std::min<uint64_t>(copy_cap, std::numeric_limits<size_t>::max())));
+        auto reg = [&](GgufMatrix& w) {
+            w.mtl_id = (w.data && !w.fitq) ? m->register_matrix(w.type, w.data, w.K, w.N) : -1;
+        };
+        for (auto& L : layers) {
+            reg(L.wq);
+            reg(L.wk);
+            reg(L.wv);
+            reg(L.wo);
+            reg(L.w_gate);
+            reg(L.w_up);
+            reg(L.w_down);
+            reg(L.ffn_gate_inp);
+            reg(L.inp_gate);
+            reg(L.ple_proj);
+        }
+        reg(output);
+        if (m->registered_matrices() > 0) {
+            if (!quiet) {
+                fprintf(stderr, "[generic-metal] %s | offloaded=%zu matrices (zero-copy=%zu)\n",
+                        m->device_name().c_str(), m->registered_matrices(), m->zero_copy_matrices());
+            }
+            mtl_ = std::move(m);
+        }
+    }
+
     // y = W x for T tokens: on the Vulkan device(s) when W is resident there (vk_id >= 0),
     // else on the optional C99 Accelerator/NPU plugin when enabled for this T, else the CPU matmul.
     void project(const GgufMatrix& W, int vk_id, const float* x, int T, float* y, const std::vector<float>* bias = nullptr,
@@ -5462,6 +5517,9 @@ private:
         }
 #endif
         (void)vk_id;
+        if (mtl_ && W.mtl_id >= 0 && T >= mtl_min_t_) {
+            if (mtl_->matmul(W.mtl_id, x, T, y, bias)) return;
+        }
         if (plugin_ && plugin_id >= 0 && plugin_->should_offload(T)) {
             if (plugin_->matmul(plugin_id, x, T, y, bias)) return;
         }
@@ -5480,6 +5538,17 @@ private:
             return;
         }
 #endif
+        if (mtl_ && n > 0 && n <= 8) {
+            int mids[8];
+            bool all_mtl = true;
+            for (int i = 0; i < n; ++i) {
+                mids[i] = W[i]->mtl_id;
+                if (mids[i] < 0) all_mtl = false;
+            }
+            if (all_mtl && T >= mtl_min_t_) {
+                if (mtl_->matmul_group(mids, n, x, T, y, bias)) return;
+            }
+        }
         bool q8 = false;
         for (int i = 0; i < n; ++i) {
             const bool on_plugin = (plugin_ && plugin_id && plugin_id[i] >= 0 && plugin_->should_offload(T));

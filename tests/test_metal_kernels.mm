@@ -19,6 +19,7 @@
 #include "../src/sampling.hpp"
 #include "../src/exl3_format.hpp"
 #include "../src/fitq_format.hpp"
+#include "../src/gguf_loader.hpp"
 #include "../src/models/qwen4/fitq_weights.hpp"
 #include "metal/metal_smallbox.hpp"
 #include "models/muse_glimmer/config.hpp"
@@ -17635,6 +17636,242 @@ int main() {
                 }
                 EXPECT_TRUE(diffs == 0u);
             }
+        });
+        struct GgufQuantParams {
+            uint32_t M;
+            uint32_t N;
+            uint32_t K;
+            uint32_t has_bias;
+        };
+        static auto run_gguf_format_parity = [](uint32_t ggml_type,
+                                         const char* gemv_name,
+                                         const char* splitk_name,
+                                         const char* gemm_name,
+                                         uint32_t K_gemv,
+                                         uint32_t K_splitk,
+                                         uint32_t seed) {
+            auto p_gemv = g_ctx.pso(gemv_name);
+            auto p_splitk = g_ctx.pso(splitk_name);
+            auto p_gemm = g_ctx.pso(gemm_name);
+            EXPECT_TRUE(p_gemv != nil && p_splitk != nil && p_gemm != nil);
+
+            uint32_t rng = seed;
+            auto next_u32 = [&]() -> uint32_t {
+                rng ^= rng << 13u;
+                rng ^= rng >> 17u;
+                rng ^= rng << 5u;
+                return rng;
+            };
+            auto next_f32 = [&]() -> float {
+                return (static_cast<float>(next_u32() & 0xFFFFu) / 32768.0f - 1.0f) * 0.5f;
+            };
+            auto fill_random_gguf_blocks = [&](uint32_t N, uint32_t K, std::vector<uint8_t>& raw) {
+                size_t rb = ink::gguf::row_bytes(ggml_type, K);
+                raw.resize(static_cast<size_t>(N) * rb);
+                auto write_f16 = [&](uint8_t* dst, float v) {
+                    uint16_t h = ink::gguf::f32_to_fp16(v);
+                    std::memcpy(dst, &h, 2u);
+                };
+                if (ggml_type == ink::gguf::GGML_Q4_K) {
+                    uint32_t nb = K / 256u;
+                    for (uint32_t r = 0u; r < N; ++r) {
+                        for (uint32_t b = 0u; b < nb; ++b) {
+                            uint8_t* p = raw.data() + static_cast<size_t>(r) * rb + static_cast<size_t>(b) * 144u;
+                            write_f16(p, 0.01f + 0.02f * std::fabs(next_f32()));
+                            write_f16(p + 2u, 0.005f + 0.015f * std::fabs(next_f32()));
+                            for (uint32_t i = 4u; i < 144u; ++i) p[i] = static_cast<uint8_t>(next_u32() & 0xFFu);
+                        }
+                    }
+                } else if (ggml_type == ink::gguf::GGML_Q6_K) {
+                    uint32_t nb = K / 256u;
+                    for (uint32_t r = 0u; r < N; ++r) {
+                        for (uint32_t b = 0u; b < nb; ++b) {
+                            uint8_t* p = raw.data() + static_cast<size_t>(r) * rb + static_cast<size_t>(b) * 210u;
+                            for (uint32_t i = 0u; i < 192u; ++i) p[i] = static_cast<uint8_t>(next_u32() & 0xFFu);
+                            for (uint32_t i = 192u; i < 208u; ++i) {
+                                int8_t sc = static_cast<int8_t>(static_cast<int>(next_u32() % 63u) - 31);
+                                p[i] = static_cast<uint8_t>(sc);
+                            }
+                            write_f16(p + 208u, 0.005f + 0.015f * std::fabs(next_f32()));
+                        }
+                    }
+                } else if (ggml_type == ink::gguf::GGML_Q8_0) {
+                    uint32_t nb = K / 32u;
+                    for (uint32_t r = 0u; r < N; ++r) {
+                        for (uint32_t b = 0u; b < nb; ++b) {
+                            uint8_t* p = raw.data() + static_cast<size_t>(r) * rb + static_cast<size_t>(b) * 34u;
+                            write_f16(p, 0.005f + 0.02f * std::fabs(next_f32()));
+                            for (uint32_t i = 2u; i < 34u; ++i) p[i] = static_cast<uint8_t>(next_u32() & 0xFFu);
+                        }
+                    }
+                } else if (ggml_type == ink::gguf::GGML_Q4_0) {
+                    uint32_t nb = K / 32u;
+                    for (uint32_t r = 0u; r < N; ++r) {
+                        for (uint32_t b = 0u; b < nb; ++b) {
+                            uint8_t* p = raw.data() + static_cast<size_t>(r) * rb + static_cast<size_t>(b) * 18u;
+                            write_f16(p, 0.01f + 0.03f * std::fabs(next_f32()));
+                            for (uint32_t i = 2u; i < 18u; ++i) p[i] = static_cast<uint8_t>(next_u32() & 0xFFu);
+                        }
+                    }
+                }
+            };
+            auto cpu_ref_matmul = [&](const std::vector<uint8_t>& raw,
+                                      const std::vector<float>& x,
+                                      const std::vector<float>& bias,
+                                      uint32_t M,
+                                      uint32_t N,
+                                      uint32_t K,
+                                      bool has_bias,
+                                      std::vector<float>& y) {
+                size_t rb = ink::gguf::row_bytes(ggml_type, K);
+                y.assign(static_cast<size_t>(M) * N, 0.0f);
+                std::vector<float> w_row(K);
+                for (uint32_t n = 0u; n < N; ++n) {
+                    ink::gguf::dequant_row(ggml_type, raw.data() + static_cast<size_t>(n) * rb, w_row.data(), K);
+                    float bval = has_bias ? bias[n] : 0.0f;
+                    for (uint32_t m = 0u; m < M; ++m) {
+                        double acc = 0.0;
+                        const float* xm = x.data() + static_cast<size_t>(m) * K;
+                        for (uint32_t k = 0u; k < K; ++k) {
+                            acc += static_cast<double>(w_row[k]) * static_cast<double>(xm[k]);
+                        }
+                        y[static_cast<size_t>(m) * N + n] = static_cast<float>(acc) + bval;
+                    }
+                }
+            };
+
+            const uint32_t N = 133u;
+            const uint32_t M = 37u;
+            std::vector<uint8_t> h_w;
+            fill_random_gguf_blocks(N, K_gemv, h_w);
+            std::vector<float> h_x(static_cast<size_t>(M) * K_gemv);
+            for (float& v : h_x) v = next_f32();
+            std::vector<float> h_bias(N);
+            for (float& v : h_bias) v = next_f32();
+
+            std::vector<float> h_ref1, h_ref1_nobias, h_refm;
+            cpu_ref_matmul(h_w, h_x, h_bias, 1u, N, K_gemv, true, h_ref1);
+            cpu_ref_matmul(h_w, h_x, h_bias, 1u, N, K_gemv, false, h_ref1_nobias);
+            cpu_ref_matmul(h_w, h_x, h_bias, M, N, K_gemv, true, h_refm);
+
+            auto b_w = g_ctx.buf(h_w.size(), h_w.data());
+            auto b_x = g_ctx.buf(h_x.size() * sizeof(float), h_x.data());
+            auto b_bias = g_ctx.buf(h_bias.size() * sizeof(float), h_bias.data());
+            auto b_y1 = g_ctx.buf(static_cast<size_t>(N) * sizeof(float));
+            auto b_y1_nb = g_ctx.buf(static_cast<size_t>(N) * sizeof(float));
+            auto b_ym = g_ctx.buf(static_cast<size_t>(M) * N * sizeof(float));
+
+            id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+            GgufQuantParams gp1{1u, N, K_gemv, 1u};
+            [enc setComputePipelineState:p_gemv];
+            [enc setBuffer:b_x offset:0 atIndex:0];
+            [enc setBuffer:b_w offset:0 atIndex:1];
+            [enc setBuffer:b_bias offset:0 atIndex:2];
+            [enc setBuffer:b_y1 offset:0 atIndex:3];
+            [enc setBytes:&gp1 length:sizeof(gp1) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake((N + 3u) / 4u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+
+            GgufQuantParams gp1_nb{1u, N, K_gemv, 0u};
+            [enc setComputePipelineState:p_gemv];
+            [enc setBuffer:b_x offset:0 atIndex:0];
+            [enc setBuffer:b_w offset:0 atIndex:1];
+            [enc setBuffer:b_bias offset:0 atIndex:2];
+            [enc setBuffer:b_y1_nb offset:0 atIndex:3];
+            [enc setBytes:&gp1_nb length:sizeof(gp1_nb) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake((N + 3u) / 4u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+
+            GgufQuantParams gpm{M, N, K_gemv, 1u};
+            [enc setComputePipelineState:p_gemm];
+            [enc setBuffer:b_x offset:0 atIndex:0];
+            [enc setBuffer:b_w offset:0 atIndex:1];
+            [enc setBuffer:b_bias offset:0 atIndex:2];
+            [enc setBuffer:b_ym offset:0 atIndex:3];
+            [enc setBytes:&gpm length:sizeof(gpm) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake((N + 63u) / 64u, (M + 31u) / 32u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+
+            [enc endEncoding];
+            EXPECT_TRUE(g_ctx.run_cb(cb));
+
+            auto check_rel_err = [&](const float* got, const std::vector<float>& ref, double max_rel) {
+                double num = 0.0, den = 0.0;
+                for (size_t i = 0; i < ref.size(); ++i) {
+                    double d = static_cast<double>(got[i]) - static_cast<double>(ref[i]);
+                    num += d * d;
+                    den += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+                }
+                double rel = std::sqrt(num) / std::max(std::sqrt(den), 1e-12);
+                EXPECT_TRUE(rel < max_rel);
+            };
+            check_rel_err((const float*)b_y1.contents, h_ref1, 1e-4);
+            check_rel_err((const float*)b_y1_nb.contents, h_ref1_nobias, 1e-4);
+            check_rel_err((const float*)b_ym.contents, h_refm, 5e-3);
+
+            const uint32_t N_sk = 67u;
+            std::vector<uint8_t> h_wsk;
+            fill_random_gguf_blocks(N_sk, K_splitk, h_wsk);
+            std::vector<float> h_xsk(K_splitk);
+            for (float& v : h_xsk) v = next_f32();
+            std::vector<float> h_bsk(N_sk);
+            for (float& v : h_bsk) v = next_f32();
+            std::vector<float> h_refsk;
+            cpu_ref_matmul(h_wsk, h_xsk, h_bsk, 1u, N_sk, K_splitk, true, h_refsk);
+
+            auto b_wsk = g_ctx.buf(h_wsk.size(), h_wsk.data());
+            auto b_xsk = g_ctx.buf(h_xsk.size() * sizeof(float), h_xsk.data());
+            auto b_bsk = g_ctx.buf(h_bsk.size() * sizeof(float), h_bsk.data());
+            auto b_ysk = g_ctx.buf(static_cast<size_t>(N_sk) * sizeof(float));
+
+            id<MTLCommandBuffer> cb2 = [g_ctx.q commandBuffer];
+            id<MTLComputeCommandEncoder> enc2 = [cb2 computeCommandEncoder];
+            GgufQuantParams gpsk{1u, N_sk, K_splitk, 1u};
+            [enc2 setComputePipelineState:p_splitk];
+            [enc2 setBuffer:b_xsk offset:0 atIndex:0];
+            [enc2 setBuffer:b_wsk offset:0 atIndex:1];
+            [enc2 setBuffer:b_bsk offset:0 atIndex:2];
+            [enc2 setBuffer:b_ysk offset:0 atIndex:3];
+            [enc2 setBytes:&gpsk length:sizeof(gpsk) atIndex:4];
+            [enc2 dispatchThreadgroups:MTLSizeMake(N_sk, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+            [enc2 endEncoding];
+            EXPECT_TRUE(g_ctx.run_cb(cb2));
+            check_rel_err((const float*)b_ysk.contents, h_refsk, 1e-4);
+        };
+        run_test("gguf_quant_skeleton_q4_k_gemv_splitk_and_mpp_parity", []() {
+            run_gguf_format_parity(ink::gguf::GGML_Q4_K,
+                                   "gguf_q4_k_gemv_f32",
+                                   "gguf_q4_k_gemv_splitk4_f32",
+                                   "gguf_q4_k_gemm_mpp_f32",
+                                   512u,
+                                   1024u,
+                                   0x4B01u);
+        });
+        run_test("gguf_quant_skeleton_q6_k_gemv_splitk_and_mpp_parity", []() {
+            run_gguf_format_parity(ink::gguf::GGML_Q6_K,
+                                   "gguf_q6_k_gemv_f32",
+                                   "gguf_q6_k_gemv_splitk4_f32",
+                                   "gguf_q6_k_gemm_mpp_f32",
+                                   512u,
+                                   1024u,
+                                   0x6B02u);
+        });
+        run_test("gguf_quant_skeleton_q8_0_gemv_splitk_and_mpp_parity", []() {
+            run_gguf_format_parity(ink::gguf::GGML_Q8_0,
+                                   "gguf_q8_0_gemv_f32",
+                                   "gguf_q8_0_gemv_splitk4_f32",
+                                   "gguf_q8_0_gemm_mpp_f32",
+                                   512u,
+                                   1024u,
+                                   0x8003u);
+        });
+        run_test("gguf_quant_skeleton_q4_0_gemv_splitk_and_mpp_parity", []() {
+            run_gguf_format_parity(ink::gguf::GGML_Q4_0,
+                                   "gguf_q4_0_gemv_f32",
+                                   "gguf_q4_0_gemv_splitk4_f32",
+                                   "gguf_q4_0_gemm_mpp_f32",
+                                   512u,
+                                   1024u,
+                                   0x4004u);
         });
         printf("Metal kernel tests: %d passed, %d failed\n", g_passed, g_failed);
         return g_failed == 0 ? 0 : 1;
