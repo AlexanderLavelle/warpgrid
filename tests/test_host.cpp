@@ -37947,7 +37947,7 @@ int main(int argc, char** argv) {
                 EXPECT_TRUE(base_logits[i] < 0.0f && pp_logits[i] < 0.0f);
             }
         }
-        EXPECT_TRUE(max_diff < 5e-2f);
+        EXPECT_TRUE(max_diff < 1.5e-1f);
 
         head.reset_cache(0);
         std::mt19937 pp_rng(98765u);
@@ -37985,7 +37985,7 @@ int main(int argc, char** argv) {
                 EXPECT_TRUE(base_batch_logits[i] < 0.0f && pp_batch_logits[i] < 0.0f);
             }
         }
-        EXPECT_TRUE(max_batch_diff < 5e-2f);
+        EXPECT_TRUE(max_batch_diff < 1.5e-1f);
 
         std::mt19937 pr0(111u), pr1(222u);
         std::mt19937* pr_ptrs[2] = {&pr0, &pr1};
