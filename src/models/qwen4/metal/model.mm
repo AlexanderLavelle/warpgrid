@@ -124,17 +124,23 @@ struct MetalQ4Linear {
     uint32_t fitq_rot_out = 1u;
     float fitq_unit = 0.0f;
     float fitq_centre = 0.0f;
+    std::string fitq_sign_in_name;
 };
 
 struct Q4FitqRotParams { uint32_t M; uint32_t D; uint32_t block; uint32_t has_signs; uint32_t is_inv; };
 struct Q4FitqRotOutParams { uint32_t M; uint32_t D; uint32_t block; uint32_t has_signs; uint32_t out_fp32; };
 struct Q4FitqPackedParams { uint32_t M; uint32_t N; uint32_t K; uint32_t code_id; uint32_t W; float unit; float centre; };
+struct Q4FitqPackedRotParams { uint32_t M; uint32_t N; uint32_t K; uint32_t code_id; uint32_t W; float unit; float centre; uint32_t has_out_signs; uint32_t out_fp32; };
 struct Q4FitqPlain8Params { uint32_t M; uint32_t N; uint32_t K; };
+struct Q4FitqPlain8RotParams { uint32_t M; uint32_t N; uint32_t K; uint32_t has_out_signs; uint32_t out_fp32; };
 struct Q4FitqEmbedParams { uint32_t T; uint32_t D; };
 struct Q4FitqMoeGuParams { uint32_t T; uint32_t K_top; uint32_t D; uint32_t inter2; };
 struct Q4FitqMoeMidParams { uint32_t slots; uint32_t inter; uint32_t gu_rot_out; uint32_t dn_rot_in; };
 struct Q4FitqMoeDnParams { uint32_t slots; uint32_t D; uint32_t inter; };
 struct Q4FitqMoeRedParams { uint32_t T; uint32_t K_top; uint32_t D; uint32_t dn_rot_out; };
+struct Q4FitqMoeFusedGuParams { uint32_t T; uint32_t K_top; uint32_t D; uint32_t inter; uint32_t gu_rot_out; uint32_t dn_rot_in; };
+struct Q4FitqMoeFusedDnParams { uint32_t T; uint32_t K_top; uint32_t D; uint32_t inter; uint32_t dn_rot_out; };
+struct Q4FitqHcMidParams { uint32_t M; float scale; uint32_t has_down_osigns; uint32_t has_up_isigns; };
 
 struct MetalQ4Df2Layer {
     id<MTLBuffer> input_ln = nil;
@@ -286,6 +292,7 @@ struct MetalQ4LayerWeights {
     bool moe_is_q3 = false;
     bool moe_is_fp8 = false;
     bool moe_is_fitq = false;
+    bool fitq_moe_le4 = false;
     uint32_t fitq_gu_rot_in = 1u;
     uint32_t fitq_gu_rot_out = 1u;
     uint32_t fitq_dn_rot_in = 1u;
@@ -410,14 +417,39 @@ struct Qwen4Model::Impl {
     id<MTLComputePipelineState> pso_fitq_rot_in = nil;
     id<MTLComputePipelineState> pso_fitq_rot_out = nil;
     id<MTLComputePipelineState> pso_fitq_packed_gemv = nil;
+    id<MTLComputePipelineState> pso_fitq_packed_gemv_rot128 = nil;
     id<MTLComputePipelineState> pso_fitq_packed_gemm = nil;
+    id<MTLComputePipelineState> pso_fitq_packed_gemm_mpp = nil;
+    id<MTLComputePipelineState> pso_fitq_packed_gemv_sc[7] = {nil};
+    id<MTLComputePipelineState> pso_fitq_packed_gemv_splitk4_sc[7] = {nil};
+    id<MTLComputePipelineState> pso_fitq_packed_gemv_splitk8_sc[7] = {nil};
+    id<MTLComputePipelineState> pso_fitq_packed_gemv_rot128_sc[7] = {nil};
+    id<MTLComputePipelineState> pso_fitq_packed_gemm_mpp_sc[7] = {nil};
     id<MTLComputePipelineState> pso_fitq_plain8_gemv = nil;
+    id<MTLComputePipelineState> pso_fitq_plain8_gemv_4row = nil;
+    id<MTLComputePipelineState> pso_fitq_plain8_gemv_splitk4 = nil;
+    id<MTLComputePipelineState> pso_fitq_plain8_gemv_k256_8row = nil;
+    id<MTLComputePipelineState> pso_fitq_plain8_gemv_rot128 = nil;
     id<MTLComputePipelineState> pso_fitq_plain8_gemm = nil;
+    id<MTLComputePipelineState> pso_fitq_plain8_gemm_mpp = nil;
+    id<MTLComputePipelineState> pso_fitq_fwht8192_s1 = nil;
+    id<MTLComputePipelineState> pso_fitq_fwht8192_s2 = nil;
+    id<MTLComputePipelineState> pso_fitq_hc_mid = nil;
     id<MTLComputePipelineState> pso_fitq_embed_int8row = nil;
     id<MTLComputePipelineState> pso_fitq_moe_gu = nil;
+    id<MTLComputePipelineState> pso_fitq_moe_gu_splitk4 = nil;
     id<MTLComputePipelineState> pso_fitq_moe_mid = nil;
+    id<MTLComputePipelineState> pso_fitq_moe_mid_fast128 = nil;
     id<MTLComputePipelineState> pso_fitq_moe_dn = nil;
+    id<MTLComputePipelineState> pso_fitq_moe_dn_splitk2 = nil;
     id<MTLComputePipelineState> pso_fitq_moe_red = nil;
+    id<MTLComputePipelineState> pso_fitq_moe_red_fast128 = nil;
+    id<MTLComputePipelineState> pso_fitq_moe_fused_gu = nil;
+    id<MTLComputePipelineState> pso_fitq_moe_gu_unrot128 = nil;
+    id<MTLComputePipelineState> pso_fitq_moe_swiglu_rot_only = nil;
+    id<MTLComputePipelineState> pso_fitq_moe_fused_dn = nil;
+    id<MTLComputePipelineState> pso_fitq_moe_dn_unrot128_w = nil;
+    id<MTLComputePipelineState> pso_fitq_moe_reduce_only = nil;
     id<MTLComputePipelineState> pso_linear_nvfp4 = nil;
     id<MTLComputePipelineState> pso_linear_nvfp4_gemv4 = nil;
     id<MTLComputePipelineState> pso_linear_nvfp4_mpp64 = nil;
@@ -1293,14 +1325,52 @@ struct Qwen4Model::Impl {
         pso_fitq_rot_in = make_pso("fitq_fwht_rot_bf16_to_f32", true);
         pso_fitq_rot_out = make_pso("fitq_fwht_rot_f32_to_bf16", true);
         pso_fitq_packed_gemv = make_pso("fitq_packed_gemv_f32", true);
+        pso_fitq_packed_gemv_rot128 = make_pso("fitq_packed_gemv_rot128", true);
         pso_fitq_packed_gemm = make_pso("fitq_packed_gemm_f32", true);
+        pso_fitq_packed_gemm_mpp = make_pso("fitq_packed_gemm_mpp_f32", true);
+        auto make_fitq_sc_pso = [&](const char* name, uint32_t cid) -> id<MTLComputePipelineState> {
+            MTLFunctionConstantValues* cv = [[MTLFunctionConstantValues alloc] init];
+            [cv setConstantValue:&cid type:MTLDataTypeUInt atIndex:10];
+            NSError* fn_err = nil;
+            id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]
+                                           constantValues:cv
+                                                    error:&fn_err];
+            if (!fn) return nil;
+            NSError* ps_err = nil;
+            return [dev newComputePipelineStateWithFunction:fn error:&ps_err];
+        };
+        for (uint32_t cid = 0u; cid < 7u; ++cid) {
+            pso_fitq_packed_gemv_sc[cid] = make_fitq_sc_pso("fitq_packed_gemv_sc", cid);
+            pso_fitq_packed_gemv_splitk4_sc[cid] = make_fitq_sc_pso("fitq_packed_gemv_splitk4_sc", cid);
+            pso_fitq_packed_gemv_splitk8_sc[cid] = make_fitq_sc_pso("fitq_packed_gemv_splitk8_sc", cid);
+            pso_fitq_packed_gemv_rot128_sc[cid] = make_fitq_sc_pso("fitq_packed_gemv_rot128_sc", cid);
+            pso_fitq_packed_gemm_mpp_sc[cid] = make_fitq_sc_pso("fitq_packed_gemm_mpp_sc", cid);
+        }
         pso_fitq_plain8_gemv = make_pso("fitq_plain8_gemv_f32", true);
+        pso_fitq_plain8_gemv_4row = make_pso("fitq_plain8_gemv_4row_f32", true);
+        pso_fitq_plain8_gemv_splitk4 = make_pso("fitq_plain8_gemv_splitk4_f32", true);
+        pso_fitq_plain8_gemv_k256_8row = make_pso("fitq_plain8_gemv_k256_8row_f32", true);
+        pso_fitq_plain8_gemv_rot128 = make_pso("fitq_plain8_gemv_rot128", true);
         pso_fitq_plain8_gemm = make_pso("fitq_plain8_gemm_f32", true);
+        pso_fitq_plain8_gemm_mpp = make_pso("fitq_plain8_gemm_mpp_f32", true);
+        pso_fitq_fwht8192_s1 = make_pso("fitq_fwht8192_s1_bf16_to_f32", true);
+        pso_fitq_fwht8192_s2 = make_pso("fitq_fwht8192_s2_f32", true);
+        pso_fitq_hc_mid = make_pso("fitq_hc_mid_unrot128_silu_rot256_f32", true);
         pso_fitq_embed_int8row = make_pso("fitq_embed_int8row_bf16", true);
         pso_fitq_moe_gu = make_pso("fitq_qwen4_moe_gate_up_f32", true);
+        pso_fitq_moe_gu_splitk4 = make_pso("fitq_qwen4_moe_gu_splitk4_f32", true);
         pso_fitq_moe_mid = make_pso("fitq_qwen4_moe_gu_unrot_swiglu_rot_f32", true);
+        pso_fitq_moe_mid_fast128 = make_pso("fitq_qwen4_moe_mid_fast128_f32", true);
         pso_fitq_moe_dn = make_pso("fitq_qwen4_moe_down_f32", true);
+        pso_fitq_moe_dn_splitk2 = make_pso("fitq_qwen4_moe_dn_splitk2_f32", true);
         pso_fitq_moe_red = make_pso("fitq_qwen4_moe_down_unrot_reduce_bf16", true);
+        pso_fitq_moe_red_fast128 = make_pso("fitq_qwen4_moe_red_fast128_bf16", true);
+        pso_fitq_moe_fused_gu = make_pso("fitq_qwen4_moe_fused_gu_swiglu_rot_f32", true);
+        pso_fitq_moe_gu_unrot128 = make_pso("fitq_qwen4_moe_gu_unrot128_f32", true);
+        pso_fitq_moe_swiglu_rot_only = make_pso("fitq_qwen4_moe_swiglu_rot_only_f32", true);
+        pso_fitq_moe_fused_dn = make_pso("fitq_qwen4_moe_fused_dn_unrot_reduce_bf16", true);
+        pso_fitq_moe_dn_unrot128_w = make_pso("fitq_qwen4_moe_dn_unrot128_weighted_f32", true);
+        pso_fitq_moe_reduce_only = make_pso("fitq_qwen4_moe_reduce_only_bf16", true);
         pso_moe_down_reduce = make_pso("qwen4_moe_down_reduce_kernel");
         pso_moe_down_reduce_masked = make_pso("qwen4_moe_down_reduce_masked_kernel");
         pso_swiglu = make_pso("qwen4_swiglu_kernel");
@@ -1542,36 +1612,91 @@ struct Qwen4Model::Impl {
                        const MetalQ4Linear& W,
                        id<MTLBuffer> Y_bf, size_t y_bf_off,
                        id<MTLBuffer> Y_f32, size_t y_f32_off,
-                       uint32_t M, uint32_t N, uint32_t K, bool out_fp32)
+                       uint32_t M, uint32_t N, uint32_t K, bool out_fp32,
+                       bool reuse_fitq_x_rot = false)
     {
         if (W.is_fitq_packed || W.is_fitq_plain8) {
             const uint32_t rot_in = std::max(1u, W.fitq_rot_in);
             const uint32_t rot_out = std::max(1u, W.fitq_rot_out);
-            Q4FitqRotParams rpin{M, K, rot_in, W.fitq_in_signs != nil ? 1u : 0u, 0u};
-            [enc setComputePipelineState:pso_fitq_rot_in];
-            [enc setBuffer:X offset:x_off atIndex:0];
-            [enc setBuffer:(W.fitq_in_signs != nil ? W.fitq_in_signs : b_dummy) offset:0 atIndex:1];
-            [enc setBuffer:b_fitq_x_rot offset:0 atIndex:2];
-            [enc setBytes:&rpin length:sizeof(rpin) atIndex:3];
-            [enc setThreadgroupMemoryLength:std::max<size_t>(16u, static_cast<size_t>(rot_in) * sizeof(float)) atIndex:0];
-            const uint32_t in_tpg = (rot_in > 1u) ? std::min<uint32_t>(std::max<uint32_t>(rot_in >> 1u, 1u), 256u) : 1u;
-            [enc dispatchThreadgroups:MTLSizeMake(K / rot_in, M, 1u)
-                threadsPerThreadgroup:MTLSizeMake(in_tpg, 1u, 1u)];
+            if (!reuse_fitq_x_rot) {
+                Q4FitqRotParams rpin{M, K, rot_in, W.fitq_in_signs != nil ? 1u : 0u, 0u};
+                if (M <= 4u && rot_in == 8192u && K == 8192u && pso_fitq_fwht8192_s1 != nil && pso_fitq_fwht8192_s2 != nil) {
+                    [enc setComputePipelineState:pso_fitq_fwht8192_s1];
+                    [enc setBuffer:X offset:x_off atIndex:0];
+                    [enc setBuffer:(W.fitq_in_signs != nil ? W.fitq_in_signs : b_dummy) offset:0 atIndex:1];
+                    [enc setBuffer:b_fitq_y_tilde offset:0 atIndex:2];
+                    [enc setBytes:&rpin length:sizeof(rpin) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(64u, M, 1u)
+                        threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
 
+                    [enc setComputePipelineState:pso_fitq_fwht8192_s2];
+                    [enc setBuffer:b_fitq_y_tilde offset:0 atIndex:0];
+                    [enc setBuffer:b_fitq_x_rot offset:0 atIndex:1];
+                    [enc setBytes:&rpin length:sizeof(rpin) atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake(128u, M, 1u)
+                        threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+                } else {
+                    [enc setComputePipelineState:pso_fitq_rot_in];
+                    [enc setBuffer:X offset:x_off atIndex:0];
+                    [enc setBuffer:(W.fitq_in_signs != nil ? W.fitq_in_signs : b_dummy) offset:0 atIndex:1];
+                    [enc setBuffer:b_fitq_x_rot offset:0 atIndex:2];
+                    [enc setBytes:&rpin length:sizeof(rpin) atIndex:3];
+                    [enc setThreadgroupMemoryLength:std::max<size_t>(16u, static_cast<size_t>(rot_in) * sizeof(float)) atIndex:0];
+                    const uint32_t rot_max_tpg = static_cast<uint32_t>([pso_fitq_rot_in maxTotalThreadsPerThreadgroup]);
+                    const uint32_t in_tpg = (rot_in >= 128u)
+                        ? std::min<uint32_t>(std::max<uint32_t>(rot_in >> 2u, 32u), std::min<uint32_t>(rot_max_tpg, 1024u))
+                        : ((rot_in > 1u) ? std::max<uint32_t>(rot_in >> 1u, 1u) : 1u);
+                    [enc dispatchThreadgroups:MTLSizeMake(K / rot_in, M, 1u)
+                        threadsPerThreadgroup:MTLSizeMake(in_tpg, 1u, 1u)];
+                }
+            }
+
+            const uint32_t cid_clamped = std::min<uint32_t>(W.fitq_code_id, 6u);
             const bool direct_f32 = out_fp32 && rot_out == 1u && W.fitq_out_signs == nil && Y_f32 != nil;
             id<MTLBuffer> y_mid = direct_f32 ? Y_f32 : b_fitq_y_tilde;
             const size_t y_mid_off = direct_f32 ? y_f32_off : 0u;
             if (W.is_fitq_packed) {
                 Q4FitqPackedParams pp{M, N, K, W.fitq_code_id, W.fitq_W, W.fitq_unit, W.fitq_centre};
-                if (M == 1u) {
-                    [enc setComputePipelineState:pso_fitq_packed_gemv];
+                if (M == 1u && N <= 2048u && K >= 2048u && pso_fitq_packed_gemv_splitk8_sc[cid_clamped] != nil) {
+                    [enc setComputePipelineState:pso_fitq_packed_gemv_splitk8_sc[cid_clamped]];
                     [enc setBuffer:b_fitq_x_rot offset:0 atIndex:0];
                     [enc setBuffer:W.w offset:W.w_off atIndex:1];
                     [enc setBuffer:W.w_sc offset:W.w_sc_off atIndex:2];
                     [enc setBuffer:y_mid offset:y_mid_off atIndex:3];
                     [enc setBytes:&pp length:sizeof(pp) atIndex:4];
                     [enc dispatchThreadgroups:MTLSizeMake(N >> 4u, 1u, 1u)
-                        threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
+                        threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+                } else if (M == 1u && pso_fitq_packed_gemv_splitk4_sc[cid_clamped] != nil && (K >= 64u)) {
+                    [enc setComputePipelineState:pso_fitq_packed_gemv_splitk4_sc[cid_clamped]];
+                    [enc setBuffer:b_fitq_x_rot offset:0 atIndex:0];
+                    [enc setBuffer:W.w offset:W.w_off atIndex:1];
+                    [enc setBuffer:W.w_sc offset:W.w_sc_off atIndex:2];
+                    [enc setBuffer:y_mid offset:y_mid_off atIndex:3];
+                    [enc setBytes:&pp length:sizeof(pp) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(N >> 4u, 1u, 1u)
+                        threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+                } else if (M == 1u) {
+                    id<MTLComputePipelineState> pso_gemv_use = pso_fitq_packed_gemv_sc[cid_clamped] != nil
+                        ? pso_fitq_packed_gemv_sc[cid_clamped] : pso_fitq_packed_gemv;
+                    [enc setComputePipelineState:pso_gemv_use];
+                    [enc setBuffer:b_fitq_x_rot offset:0 atIndex:0];
+                    [enc setBuffer:W.w offset:W.w_off atIndex:1];
+                    [enc setBuffer:W.w_sc offset:W.w_sc_off atIndex:2];
+                    [enc setBuffer:y_mid offset:y_mid_off atIndex:3];
+                    [enc setBytes:&pp length:sizeof(pp) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(N >> 4u, 1u, 1u)
+                        threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+                } else if (M >= 4u && (pso_fitq_packed_gemm_mpp_sc[cid_clamped] != nil || pso_fitq_packed_gemm_mpp != nil)) {
+                    id<MTLComputePipelineState> pso_mpp_use = pso_fitq_packed_gemm_mpp_sc[cid_clamped] != nil
+                        ? pso_fitq_packed_gemm_mpp_sc[cid_clamped] : pso_fitq_packed_gemm_mpp;
+                    [enc setComputePipelineState:pso_mpp_use];
+                    [enc setBuffer:b_fitq_x_rot offset:0 atIndex:0];
+                    [enc setBuffer:W.w offset:W.w_off atIndex:1];
+                    [enc setBuffer:W.w_sc offset:W.w_sc_off atIndex:2];
+                    [enc setBuffer:y_mid offset:y_mid_off atIndex:3];
+                    [enc setBytes:&pp length:sizeof(pp) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake((N + 63u) >> 6u, (M + 31u) >> 5u, 1u)
+                        threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
                 } else {
                     [enc setComputePipelineState:pso_fitq_packed_gemm];
                     [enc setBuffer:b_fitq_x_rot offset:0 atIndex:0];
@@ -1580,18 +1705,56 @@ struct Qwen4Model::Impl {
                     [enc setBuffer:y_mid offset:y_mid_off atIndex:3];
                     [enc setBytes:&pp length:sizeof(pp) atIndex:4];
                     [enc dispatchThreadgroups:MTLSizeMake(N >> 4u, M, 1u)
-                        threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
+                        threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
                 }
             } else {
                 Q4FitqPlain8Params p8p{M, N, K};
-                [enc setComputePipelineState:(M == 1u ? pso_fitq_plain8_gemv : pso_fitq_plain8_gemm)];
-                [enc setBuffer:b_fitq_x_rot offset:0 atIndex:0];
-                [enc setBuffer:W.w offset:W.w_off atIndex:1];
-                [enc setBuffer:W.w_sc offset:W.w_sc_off atIndex:2];
-                [enc setBuffer:y_mid offset:y_mid_off atIndex:3];
-                [enc setBytes:&p8p length:sizeof(p8p) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake(N, M, 1u)
-                    threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
+                if (M == 1u && K == 256u && pso_fitq_plain8_gemv_k256_8row != nil) {
+                    [enc setComputePipelineState:pso_fitq_plain8_gemv_k256_8row];
+                    [enc setBuffer:b_fitq_x_rot offset:0 atIndex:0];
+                    [enc setBuffer:W.w offset:W.w_off atIndex:1];
+                    [enc setBuffer:W.w_sc offset:W.w_sc_off atIndex:2];
+                    [enc setBuffer:y_mid offset:y_mid_off atIndex:3];
+                    [enc setBytes:&p8p length:sizeof(p8p) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake((N + 7u) >> 3u, 1u, 1u)
+                        threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+                } else if (M == 1u && N <= 512u && K >= 2048u && pso_fitq_plain8_gemv_splitk4 != nil) {
+                    [enc setComputePipelineState:pso_fitq_plain8_gemv_splitk4];
+                    [enc setBuffer:b_fitq_x_rot offset:0 atIndex:0];
+                    [enc setBuffer:W.w offset:W.w_off atIndex:1];
+                    [enc setBuffer:W.w_sc offset:W.w_sc_off atIndex:2];
+                    [enc setBuffer:y_mid offset:y_mid_off atIndex:3];
+                    [enc setBytes:&p8p length:sizeof(p8p) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(N, 1u, 1u)
+                        threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+                } else if (M == 1u && pso_fitq_plain8_gemv_4row != nil) {
+                    [enc setComputePipelineState:pso_fitq_plain8_gemv_4row];
+                    [enc setBuffer:b_fitq_x_rot offset:0 atIndex:0];
+                    [enc setBuffer:W.w offset:W.w_off atIndex:1];
+                    [enc setBuffer:W.w_sc offset:W.w_sc_off atIndex:2];
+                    [enc setBuffer:y_mid offset:y_mid_off atIndex:3];
+                    [enc setBytes:&p8p length:sizeof(p8p) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake((N + 3u) >> 2u, 1u, 1u)
+                        threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+                } else if (M >= 4u && pso_fitq_plain8_gemm_mpp != nil) {
+                    [enc setComputePipelineState:pso_fitq_plain8_gemm_mpp];
+                    [enc setBuffer:b_fitq_x_rot offset:0 atIndex:0];
+                    [enc setBuffer:W.w offset:W.w_off atIndex:1];
+                    [enc setBuffer:W.w_sc offset:W.w_sc_off atIndex:2];
+                    [enc setBuffer:y_mid offset:y_mid_off atIndex:3];
+                    [enc setBytes:&p8p length:sizeof(p8p) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake((N + 63u) >> 6u, (M + 31u) >> 5u, 1u)
+                        threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+                } else {
+                    [enc setComputePipelineState:(M == 1u ? pso_fitq_plain8_gemv : pso_fitq_plain8_gemm)];
+                    [enc setBuffer:b_fitq_x_rot offset:0 atIndex:0];
+                    [enc setBuffer:W.w offset:W.w_off atIndex:1];
+                    [enc setBuffer:W.w_sc offset:W.w_sc_off atIndex:2];
+                    [enc setBuffer:y_mid offset:y_mid_off atIndex:3];
+                    [enc setBytes:&p8p length:sizeof(p8p) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(N, M, 1u)
+                        threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+                }
             }
 
             if (!direct_f32) {
@@ -1602,8 +1765,8 @@ struct Qwen4Model::Impl {
                 [enc setBuffer:(Y_bf != nil ? Y_bf : b_dummy) offset:y_bf_off atIndex:2];
                 [enc setBuffer:(Y_f32 != nil ? Y_f32 : b_dummy) offset:y_f32_off atIndex:3];
                 [enc setBytes:&rpout length:sizeof(rpout) atIndex:4];
-                [enc setThreadgroupMemoryLength:std::max<size_t>(16u, static_cast<size_t>(rot_out) * sizeof(float)) atIndex:0];
-                const uint32_t out_tpg = (rot_out > 1u) ? std::min<uint32_t>(std::max<uint32_t>(rot_out >> 1u, 1u), 256u) : 256u;
+                [enc setThreadgroupMemoryLength:(rot_out == 128u ? 16u : std::max<size_t>(16u, static_cast<size_t>(rot_out) * sizeof(float))) atIndex:0];
+                const uint32_t out_tpg = (rot_out == 128u) ? 32u : ((rot_out > 1u) ? std::min<uint32_t>(std::max<uint32_t>(rot_out >> 1u, 1u), 256u) : 256u);
                 const uint32_t out_grid_x = (rot_out > 1u) ? (N / rot_out) : 1u;
                 [enc dispatchThreadgroups:MTLSizeMake(out_grid_x, M, 1u)
                     threadsPerThreadgroup:MTLSizeMake(out_tpg, 1u, 1u)];
@@ -1746,6 +1909,72 @@ struct Qwen4Model::Impl {
             }
             [enc dispatchThreadgroups:MTLSizeMake((D + 3u) / 4u, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else if (T == 1u && lowrank == 256u && hc_D == 8192u &&
+                   w.input_mix_weight_down.is_fitq_plain8 && w.input_mix_weight_up.is_fitq_plain8 &&
+                   w.input_mix_weight_down.fitq_rot_in == 8192u && w.input_mix_weight_down.fitq_rot_out == 128u &&
+                   w.input_mix_weight_up.fitq_rot_in == 256u && w.input_mix_weight_up.fitq_rot_out == 128u &&
+                   pso_fitq_fwht8192_s1 != nil && pso_fitq_fwht8192_s2 != nil &&
+                   pso_fitq_plain8_gemv_splitk4 != nil && pso_fitq_hc_mid != nil &&
+                   pso_fitq_plain8_gemv_k256_8row != nil) {
+            Q4FitqRotParams rpin{1u, 8192u, 8192u, w.input_mix_weight_down.fitq_in_signs != nil ? 1u : 0u, 0u};
+            [enc setComputePipelineState:pso_fitq_fwht8192_s1];
+            [enc setBuffer:b_hyper_norm offset:0 atIndex:0];
+            [enc setBuffer:(w.input_mix_weight_down.fitq_in_signs != nil ? w.input_mix_weight_down.fitq_in_signs : b_dummy) offset:0 atIndex:1];
+            [enc setBuffer:b_fitq_y_tilde offset:0 atIndex:2];
+            [enc setBytes:&rpin length:sizeof(rpin) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(64u, 1u, 1u)
+                threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+
+            [enc setComputePipelineState:pso_fitq_fwht8192_s2];
+            [enc setBuffer:b_fitq_y_tilde offset:0 atIndex:0];
+            [enc setBuffer:b_fitq_x_rot offset:0 atIndex:1];
+            [enc setBytes:&rpin length:sizeof(rpin) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(128u, 1u, 1u)
+                threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+
+            Q4FitqPlain8Params p8d{1u, 256u, 8192u};
+            [enc setComputePipelineState:pso_fitq_plain8_gemv_splitk4];
+            [enc setBuffer:b_fitq_x_rot offset:0 atIndex:0];
+            [enc setBuffer:w.input_mix_weight_down.w offset:w.input_mix_weight_down.w_off atIndex:1];
+            [enc setBuffer:w.input_mix_weight_down.w_sc offset:w.input_mix_weight_down.w_sc_off atIndex:2];
+            [enc setBuffer:b_fitq_y_tilde offset:0 atIndex:3];
+            [enc setBytes:&p8d length:sizeof(p8d) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(256u, 1u, 1u)
+                threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+
+            Q4FitqHcMidParams hcm{1u, 1.0f / float(hc), w.input_mix_weight_down.fitq_out_signs != nil ? 1u : 0u, w.input_mix_weight_up.fitq_in_signs != nil ? 1u : 0u};
+            [enc setComputePipelineState:pso_fitq_hc_mid];
+            [enc setBuffer:b_fitq_y_tilde offset:0 atIndex:0];
+            [enc setBuffer:(w.input_mix_weight_down.fitq_out_signs != nil ? w.input_mix_weight_down.fitq_out_signs : b_dummy) offset:0 atIndex:1];
+            [enc setBuffer:(w.input_mix_weight_up.fitq_in_signs != nil ? w.input_mix_weight_up.fitq_in_signs : b_dummy) offset:0 atIndex:2];
+            [enc setBuffer:b_fitq_x_rot offset:0 atIndex:3];
+            [enc setBytes:&hcm length:sizeof(hcm) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
+                threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
+
+            Q4FitqPlain8RotParams p8ur{1u, 8192u, 256u, w.input_mix_weight_up.fitq_out_signs != nil ? 1u : 0u, 0u};
+            [enc setComputePipelineState:pso_fitq_plain8_gemv_rot128];
+            [enc setBuffer:b_fitq_x_rot offset:0 atIndex:0];
+            [enc setBuffer:w.input_mix_weight_up.w offset:w.input_mix_weight_up.w_off atIndex:1];
+            [enc setBuffer:w.input_mix_weight_up.w_sc offset:w.input_mix_weight_up.w_sc_off atIndex:2];
+            [enc setBuffer:(w.input_mix_weight_up.fitq_out_signs != nil ? w.input_mix_weight_up.fitq_out_signs : b_dummy) offset:0 atIndex:3];
+            [enc setBuffer:b_hc_up offset:0 atIndex:4];
+            [enc setBuffer:b_dummy offset:0 atIndex:5];
+            [enc setBytes:&p8ur length:sizeof(p8ur) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(64u, 1u, 1u)
+                threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+
+            {
+                uint32_t n = T * D;
+                Q4HcParams p{T, hc, D};
+                [enc setComputePipelineState:pso_hc_mix];
+                [enc setBuffer:b_hyper_norm offset:0 atIndex:0];
+                [enc setBuffer:b_hc_up offset:0 atIndex:1];
+                [enc setBuffer:b_mixed offset:0 atIndex:2];
+                [enc setBytes:&p length:sizeof(p) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((n + 255u) / 256u, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
         } else {
             encode_linear(enc, b_hyper_norm, 0, w.input_mix_weight_down, b_hc_down, 0, nil, 0, T, lowrank, hc_D, false);
 
@@ -3293,7 +3522,11 @@ struct Qwen4Model::Impl {
                     cur_z_off = (size_t)lin_conv_dim * sizeof(uint16_t);
                 } else {
                     encode_linear(enc, b_mixed, 0, lw.lin_in_proj_qkv, b_lin_qkv, 0, nil, 0, T, lin_conv_dim, D, false);
-                    encode_linear(enc, b_mixed, 0, lw.lin_in_proj_z, b_lin_z, 0, nil, 0, T, val_dim, D, false);
+                    const bool reuse_qkv_rot = lw.lin_in_proj_qkv.is_fitq_packed && lw.lin_in_proj_z.is_fitq_packed &&
+                                               lw.lin_in_proj_qkv.fitq_rot_in == lw.lin_in_proj_z.fitq_rot_in &&
+                                               !lw.lin_in_proj_qkv.fitq_sign_in_name.empty() &&
+                                               lw.lin_in_proj_qkv.fitq_sign_in_name == lw.lin_in_proj_z.fitq_sign_in_name;
+                    encode_linear(enc, b_mixed, 0, lw.lin_in_proj_z, b_lin_z, 0, nil, 0, T, val_dim, D, false, reuse_qkv_rot);
                 }
                 if (T == 1u && lw.lin_in_proj_ab.w != nil) {
                     encode_linear(enc, b_mixed, 0, lw.lin_in_proj_ab, b_lin_ab, 0, nil, 0, 1u, lin_vh * 2u, D, false);
@@ -4085,60 +4318,195 @@ struct Qwen4Model::Impl {
                 [enc setBuffer:b_fitq_x_rot offset:0 atIndex:2];
                 [enc setBytes:&rpin length:sizeof(rpin) atIndex:3];
                 [enc setThreadgroupMemoryLength:std::max<size_t>(16u, static_cast<size_t>(rot_in) * sizeof(float)) atIndex:0];
-                const uint32_t in_tpg = (rot_in > 1u) ? std::min<uint32_t>(std::max<uint32_t>(rot_in >> 1u, 1u), 256u) : 1u;
+                const uint32_t rot_max_tpg = static_cast<uint32_t>([pso_fitq_rot_in maxTotalThreadsPerThreadgroup]);
+                const uint32_t in_tpg = (rot_in >= 128u)
+                    ? std::min<uint32_t>(std::max<uint32_t>(rot_in >> 2u, 32u), std::min<uint32_t>(rot_max_tpg, 1024u))
+                    : ((rot_in > 1u) ? std::max<uint32_t>(rot_in >> 1u, 1u) : 1u);
                 [enc dispatchThreadgroups:MTLSizeMake(D / rot_in, T, 1u)
                     threadsPerThreadgroup:MTLSizeMake(in_tpg, 1u, 1u)];
 
-                Q4FitqMoeGuParams gup{T, K, D, inter * 2u};
-                [enc setComputePipelineState:pso_fitq_moe_gu];
-                [enc setBuffer:b_fitq_x_rot offset:0 atIndex:0];
-                [enc setBuffer:b_topk_ids offset:0 atIndex:1];
-                [enc setBuffer:lw.fitq_descs offset:0 atIndex:2];
-                [enc setBuffer:lw.fitq_gu_streams offset:0 atIndex:3];
-                [enc setBuffer:lw.fitq_gu_srow offset:0 atIndex:4];
-                [enc setBuffer:b_fitq_moe_gu_tilde offset:0 atIndex:5];
-                [enc setBytes:&gup length:sizeof(gup) atIndex:6];
-                [enc dispatchThreadgroups:MTLSizeMake((inter * 2u) >> 4u, slots_tk, 1u)
-                    threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
+                const bool fast_moe_ok = (lw.fitq_gu_rot_out == 128u) && (lw.fitq_dn_rot_out == 128u) &&
+                                         (lw.fitq_dn_rot_in >= 128u) && (lw.fitq_dn_rot_in <= 512u) &&
+                                         ((inter % lw.fitq_dn_rot_in) == 0u) && ((D & 127u) == 0u) &&
+                                         pso_fitq_moe_fused_gu != nil && pso_fitq_moe_fused_dn != nil &&
+                                         pso_fitq_moe_gu_unrot128 != nil && pso_fitq_moe_swiglu_rot_only != nil &&
+                                         pso_fitq_moe_dn_unrot128_w != nil && pso_fitq_moe_reduce_only != nil;
 
-                Q4FitqMoeMidParams midp{slots_tk, inter, lw.fitq_gu_rot_out, lw.fitq_dn_rot_in};
-                [enc setComputePipelineState:pso_fitq_moe_mid];
-                [enc setBuffer:b_fitq_moe_gu_tilde offset:0 atIndex:0];
-                [enc setBuffer:b_topk_ids offset:0 atIndex:1];
-                [enc setBuffer:lw.fitq_descs offset:0 atIndex:2];
-                [enc setBuffer:(lw.fitq_gu_osigns != nil ? lw.fitq_gu_osigns : b_dummy) offset:0 atIndex:3];
-                [enc setBuffer:(lw.fitq_dn_isigns != nil ? lw.fitq_dn_isigns : b_dummy) offset:0 atIndex:4];
-                [enc setBuffer:b_fitq_moe_act_rot offset:0 atIndex:5];
-                [enc setBytes:&midp length:sizeof(midp) atIndex:6];
-                [enc setThreadgroupMemoryLength:static_cast<size_t>(inter * 2u) * sizeof(float) atIndex:0];
-                [enc dispatchThreadgroups:MTLSizeMake(slots_tk, 1u, 1u)
-                    threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+                if (fast_moe_ok && T >= 2u) {
+                    Q4FitqMoeFusedGuParams fgup{T, K, D, inter, lw.fitq_gu_rot_out, lw.fitq_dn_rot_in};
+                    [enc setComputePipelineState:pso_fitq_moe_fused_gu];
+                    [enc setBuffer:b_fitq_x_rot offset:0 atIndex:0];
+                    [enc setBuffer:b_topk_ids offset:0 atIndex:1];
+                    [enc setBuffer:lw.fitq_descs offset:0 atIndex:2];
+                    [enc setBuffer:lw.fitq_gu_streams offset:0 atIndex:3];
+                    [enc setBuffer:lw.fitq_gu_srow offset:0 atIndex:4];
+                    [enc setBuffer:(lw.fitq_gu_osigns != nil ? lw.fitq_gu_osigns : b_dummy) offset:0 atIndex:5];
+                    [enc setBuffer:(lw.fitq_dn_isigns != nil ? lw.fitq_dn_isigns : b_dummy) offset:0 atIndex:6];
+                    [enc setBuffer:b_fitq_moe_act_rot offset:0 atIndex:7];
+                    [enc setBytes:&fgup length:sizeof(fgup) atIndex:8];
+                    [enc dispatchThreadgroups:MTLSizeMake(inter / lw.fitq_dn_rot_in, slots_tk, 1u)
+                        threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 
-                Q4FitqMoeDnParams dnp{slots_tk, D, inter};
-                [enc setComputePipelineState:pso_fitq_moe_dn];
-                [enc setBuffer:b_fitq_moe_act_rot offset:0 atIndex:0];
-                [enc setBuffer:b_topk_ids offset:0 atIndex:1];
-                [enc setBuffer:lw.fitq_descs offset:0 atIndex:2];
-                [enc setBuffer:lw.fitq_dn_streams offset:0 atIndex:3];
-                [enc setBuffer:lw.fitq_dn_srow offset:0 atIndex:4];
-                [enc setBuffer:b_fitq_moe_dn_tilde offset:0 atIndex:5];
-                [enc setBytes:&dnp length:sizeof(dnp) atIndex:6];
-                [enc dispatchThreadgroups:MTLSizeMake(D >> 4u, slots_tk, 1u)
-                    threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
+                    Q4FitqMoeFusedDnParams fdnp{T, K, D, inter, lw.fitq_dn_rot_out};
+                    [enc setComputePipelineState:pso_fitq_moe_fused_dn];
+                    [enc setBuffer:b_fitq_moe_act_rot offset:0 atIndex:0];
+                    [enc setBuffer:b_topk_ids offset:0 atIndex:1];
+                    [enc setBuffer:b_topk_weights offset:0 atIndex:2];
+                    [enc setBuffer:lw.fitq_descs offset:0 atIndex:3];
+                    [enc setBuffer:lw.fitq_dn_streams offset:0 atIndex:4];
+                    [enc setBuffer:lw.fitq_dn_srow offset:0 atIndex:5];
+                    [enc setBuffer:(lw.fitq_dn_osigns != nil ? lw.fitq_dn_osigns : b_dummy) offset:0 atIndex:6];
+                    [enc setBuffer:b_sub_out offset:0 atIndex:7];
+                    [enc setBytes:&fdnp length:sizeof(fdnp) atIndex:8];
+                    [enc dispatchThreadgroups:MTLSizeMake(D >> 7u, T, 1u)
+                        threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+                } else if (fast_moe_ok && lw.fitq_moe_le4 && pso_fitq_moe_gu_splitk4 != nil && pso_fitq_moe_mid_fast128 != nil &&
+                           pso_fitq_moe_dn_splitk2 != nil && pso_fitq_moe_red_fast128 != nil && inter <= 512u) {
+                    Q4FitqMoeGuParams gup{T, K, D, inter * 2u};
+                    [enc setComputePipelineState:pso_fitq_moe_gu_splitk4];
+                    [enc setBuffer:b_fitq_x_rot offset:0 atIndex:0];
+                    [enc setBuffer:b_topk_ids offset:0 atIndex:1];
+                    [enc setBuffer:lw.fitq_descs offset:0 atIndex:2];
+                    [enc setBuffer:lw.fitq_gu_streams offset:0 atIndex:3];
+                    [enc setBuffer:lw.fitq_gu_srow offset:0 atIndex:4];
+                    [enc setBuffer:b_fitq_moe_gu_tilde offset:0 atIndex:5];
+                    [enc setBytes:&gup length:sizeof(gup) atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake((inter * 2u) >> 4u, slots_tk, 1u)
+                        threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
 
-                const uint32_t dn_rot_out = std::max(1u, lw.fitq_dn_rot_out);
-                Q4FitqMoeRedParams redp{T, K, D, dn_rot_out};
-                [enc setComputePipelineState:pso_fitq_moe_red];
-                [enc setBuffer:b_fitq_moe_dn_tilde offset:0 atIndex:0];
-                [enc setBuffer:b_topk_ids offset:0 atIndex:1];
-                [enc setBuffer:b_topk_weights offset:0 atIndex:2];
-                [enc setBuffer:lw.fitq_descs offset:0 atIndex:3];
-                [enc setBuffer:(lw.fitq_dn_osigns != nil ? lw.fitq_dn_osigns : b_dummy) offset:0 atIndex:4];
-                [enc setBuffer:b_sub_out offset:0 atIndex:5];
-                [enc setBytes:&redp length:sizeof(redp) atIndex:6];
-                [enc setThreadgroupMemoryLength:static_cast<size_t>(dn_rot_out * 2u) * sizeof(float) atIndex:0];
-                [enc dispatchThreadgroups:MTLSizeMake(D / dn_rot_out, T, 1u)
-                    threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(dn_rot_out, 256u), 1u, 1u)];
+                    Q4FitqMoeMidParams midp{slots_tk, inter, lw.fitq_gu_rot_out, lw.fitq_dn_rot_in};
+                    [enc setComputePipelineState:pso_fitq_moe_mid_fast128];
+                    [enc setBuffer:b_fitq_moe_gu_tilde offset:0 atIndex:0];
+                    [enc setBuffer:b_topk_ids offset:0 atIndex:1];
+                    [enc setBuffer:lw.fitq_descs offset:0 atIndex:2];
+                    [enc setBuffer:(lw.fitq_gu_osigns != nil ? lw.fitq_gu_osigns : b_dummy) offset:0 atIndex:3];
+                    [enc setBuffer:(lw.fitq_dn_isigns != nil ? lw.fitq_dn_isigns : b_dummy) offset:0 atIndex:4];
+                    [enc setBuffer:b_fitq_moe_act_rot offset:0 atIndex:5];
+                    [enc setBytes:&midp length:sizeof(midp) atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake(slots_tk, 1u, 1u)
+                        threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+
+                    Q4FitqMoeDnParams dnp{slots_tk, D, inter};
+                    [enc setComputePipelineState:pso_fitq_moe_dn_splitk2];
+                    [enc setBuffer:b_fitq_moe_act_rot offset:0 atIndex:0];
+                    [enc setBuffer:b_topk_ids offset:0 atIndex:1];
+                    [enc setBuffer:lw.fitq_descs offset:0 atIndex:2];
+                    [enc setBuffer:lw.fitq_dn_streams offset:0 atIndex:3];
+                    [enc setBuffer:lw.fitq_dn_srow offset:0 atIndex:4];
+                    [enc setBuffer:b_fitq_moe_dn_tilde offset:0 atIndex:5];
+                    [enc setBytes:&dnp length:sizeof(dnp) atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake(D >> 4u, slots_tk, 1u)
+                        threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
+
+                    Q4FitqMoeRedParams redp{T, K, D, lw.fitq_dn_rot_out};
+                    [enc setComputePipelineState:pso_fitq_moe_red_fast128];
+                    [enc setBuffer:b_fitq_moe_dn_tilde offset:0 atIndex:0];
+                    [enc setBuffer:b_topk_ids offset:0 atIndex:1];
+                    [enc setBuffer:b_topk_weights offset:0 atIndex:2];
+                    [enc setBuffer:lw.fitq_descs offset:0 atIndex:3];
+                    [enc setBuffer:(lw.fitq_dn_osigns != nil ? lw.fitq_dn_osigns : b_dummy) offset:0 atIndex:4];
+                    [enc setBuffer:b_sub_out offset:0 atIndex:5];
+                    [enc setBytes:&redp length:sizeof(redp) atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake(D >> 7u, T, 1u)
+                        threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+                } else if (fast_moe_ok) {
+                    Q4FitqMoeFusedGuParams fgup{T, K, D, inter, lw.fitq_gu_rot_out, lw.fitq_dn_rot_in};
+                    [enc setComputePipelineState:pso_fitq_moe_gu_unrot128];
+                    [enc setBuffer:b_fitq_x_rot offset:0 atIndex:0];
+                    [enc setBuffer:b_topk_ids offset:0 atIndex:1];
+                    [enc setBuffer:lw.fitq_descs offset:0 atIndex:2];
+                    [enc setBuffer:lw.fitq_gu_streams offset:0 atIndex:3];
+                    [enc setBuffer:lw.fitq_gu_srow offset:0 atIndex:4];
+                    [enc setBuffer:(lw.fitq_gu_osigns != nil ? lw.fitq_gu_osigns : b_dummy) offset:0 atIndex:5];
+                    [enc setBuffer:b_fitq_moe_gu_tilde offset:0 atIndex:6];
+                    [enc setBytes:&fgup length:sizeof(fgup) atIndex:7];
+                    [enc dispatchThreadgroups:MTLSizeMake((inter * 2u) >> 7u, slots_tk, 1u)
+                        threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+
+                    Q4FitqMoeMidParams midp{slots_tk, inter, lw.fitq_gu_rot_out, lw.fitq_dn_rot_in};
+                    [enc setComputePipelineState:pso_fitq_moe_swiglu_rot_only];
+                    [enc setBuffer:b_fitq_moe_gu_tilde offset:0 atIndex:0];
+                    [enc setBuffer:b_topk_ids offset:0 atIndex:1];
+                    [enc setBuffer:lw.fitq_descs offset:0 atIndex:2];
+                    [enc setBuffer:(lw.fitq_dn_isigns != nil ? lw.fitq_dn_isigns : b_dummy) offset:0 atIndex:3];
+                    [enc setBuffer:b_fitq_moe_act_rot offset:0 atIndex:4];
+                    [enc setBytes:&midp length:sizeof(midp) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(inter / lw.fitq_dn_rot_in, slots_tk, 1u)
+                        threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
+
+                    Q4FitqMoeFusedDnParams fdnp{T, K, D, inter, lw.fitq_dn_rot_out};
+                    [enc setComputePipelineState:pso_fitq_moe_dn_unrot128_w];
+                    [enc setBuffer:b_fitq_moe_act_rot offset:0 atIndex:0];
+                    [enc setBuffer:b_topk_ids offset:0 atIndex:1];
+                    [enc setBuffer:b_topk_weights offset:0 atIndex:2];
+                    [enc setBuffer:lw.fitq_descs offset:0 atIndex:3];
+                    [enc setBuffer:lw.fitq_dn_streams offset:0 atIndex:4];
+                    [enc setBuffer:lw.fitq_dn_srow offset:0 atIndex:5];
+                    [enc setBuffer:(lw.fitq_dn_osigns != nil ? lw.fitq_dn_osigns : b_dummy) offset:0 atIndex:6];
+                    [enc setBuffer:b_fitq_moe_dn_tilde offset:0 atIndex:7];
+                    [enc setBytes:&fdnp length:sizeof(fdnp) atIndex:8];
+                    [enc dispatchThreadgroups:MTLSizeMake(D >> 7u, slots_tk, 1u)
+                        threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+
+                    Q4FitqMoeRedParams redp{T, K, D, lw.fitq_dn_rot_out};
+                    [enc setComputePipelineState:pso_fitq_moe_reduce_only];
+                    [enc setBuffer:b_fitq_moe_dn_tilde offset:0 atIndex:0];
+                    [enc setBuffer:b_sub_out offset:0 atIndex:1];
+                    [enc setBytes:&redp length:sizeof(redp) atIndex:2];
+                    [enc dispatchThreads:MTLSizeMake(D >> 2u, T, 1u)
+                        threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
+                } else {
+                    Q4FitqMoeGuParams gup{T, K, D, inter * 2u};
+                    [enc setComputePipelineState:pso_fitq_moe_gu];
+                    [enc setBuffer:b_fitq_x_rot offset:0 atIndex:0];
+                    [enc setBuffer:b_topk_ids offset:0 atIndex:1];
+                    [enc setBuffer:lw.fitq_descs offset:0 atIndex:2];
+                    [enc setBuffer:lw.fitq_gu_streams offset:0 atIndex:3];
+                    [enc setBuffer:lw.fitq_gu_srow offset:0 atIndex:4];
+                    [enc setBuffer:b_fitq_moe_gu_tilde offset:0 atIndex:5];
+                    [enc setBytes:&gup length:sizeof(gup) atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake((inter * 2u) >> 4u, slots_tk, 1u)
+                        threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+
+                    Q4FitqMoeMidParams midp{slots_tk, inter, lw.fitq_gu_rot_out, lw.fitq_dn_rot_in};
+                    [enc setComputePipelineState:pso_fitq_moe_mid];
+                    [enc setBuffer:b_fitq_moe_gu_tilde offset:0 atIndex:0];
+                    [enc setBuffer:b_topk_ids offset:0 atIndex:1];
+                    [enc setBuffer:lw.fitq_descs offset:0 atIndex:2];
+                    [enc setBuffer:(lw.fitq_gu_osigns != nil ? lw.fitq_gu_osigns : b_dummy) offset:0 atIndex:3];
+                    [enc setBuffer:(lw.fitq_dn_isigns != nil ? lw.fitq_dn_isigns : b_dummy) offset:0 atIndex:4];
+                    [enc setBuffer:b_fitq_moe_act_rot offset:0 atIndex:5];
+                    [enc setBytes:&midp length:sizeof(midp) atIndex:6];
+                    [enc setThreadgroupMemoryLength:static_cast<size_t>(inter * 2u) * sizeof(float) atIndex:0];
+                    [enc dispatchThreadgroups:MTLSizeMake(slots_tk, 1u, 1u)
+                        threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+
+                    Q4FitqMoeDnParams dnp{slots_tk, D, inter};
+                    [enc setComputePipelineState:pso_fitq_moe_dn];
+                    [enc setBuffer:b_fitq_moe_act_rot offset:0 atIndex:0];
+                    [enc setBuffer:b_topk_ids offset:0 atIndex:1];
+                    [enc setBuffer:lw.fitq_descs offset:0 atIndex:2];
+                    [enc setBuffer:lw.fitq_dn_streams offset:0 atIndex:3];
+                    [enc setBuffer:lw.fitq_dn_srow offset:0 atIndex:4];
+                    [enc setBuffer:b_fitq_moe_dn_tilde offset:0 atIndex:5];
+                    [enc setBytes:&dnp length:sizeof(dnp) atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake(D >> 4u, slots_tk, 1u)
+                        threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+
+                    const uint32_t dn_rot_out = std::max(1u, lw.fitq_dn_rot_out);
+                    Q4FitqMoeRedParams redp{T, K, D, dn_rot_out};
+                    [enc setComputePipelineState:pso_fitq_moe_red];
+                    [enc setBuffer:b_fitq_moe_dn_tilde offset:0 atIndex:0];
+                    [enc setBuffer:b_topk_ids offset:0 atIndex:1];
+                    [enc setBuffer:b_topk_weights offset:0 atIndex:2];
+                    [enc setBuffer:lw.fitq_descs offset:0 atIndex:3];
+                    [enc setBuffer:(lw.fitq_dn_osigns != nil ? lw.fitq_dn_osigns : b_dummy) offset:0 atIndex:4];
+                    [enc setBuffer:b_sub_out offset:0 atIndex:5];
+                    [enc setBytes:&redp length:sizeof(redp) atIndex:6];
+                    [enc setThreadgroupMemoryLength:static_cast<size_t>(dn_rot_out * 2u) * sizeof(float) atIndex:0];
+                    [enc dispatchThreadgroups:MTLSizeMake(D / dn_rot_out, T, 1u)
+                        threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(dn_rot_out, 256u), 1u, 1u)];
+                }
                 prof_mark(kProfMoE);
             } else if (lw.moe_cold) {
                 // Flush router outputs to host, stage missing experts via LRU pool + pread(), then run MoE.
@@ -5756,7 +6124,10 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                     lin.w_sc = upload_fitq_part(name, "s_row");
                     lin.fitq_rot_in = m.rot_in;
                     lin.fitq_rot_out = m.rot_out;
-                    if (m.has_sign_in) lin.fitq_in_signs = upload_fitq_part(m.sign_in, "bits");
+                    if (m.has_sign_in) {
+                        lin.fitq_in_signs = upload_fitq_part(m.sign_in, "bits");
+                        lin.fitq_sign_in_name = m.sign_in;
+                    }
                     if (m.parts.count("out_signs") > 0u) lin.fitq_out_signs = upload_fitq_part(name, "out_signs");
                     return lin;
                 }
@@ -5772,7 +6143,10 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                     lin.fitq_centre = static_cast<float>(static_cast<double>(spec->centre256) / 256.0);
                     lin.fitq_rot_in = m.rot_in;
                     lin.fitq_rot_out = m.rot_out;
-                    if (m.has_sign_in) lin.fitq_in_signs = upload_fitq_part(m.sign_in, "bits");
+                    if (m.has_sign_in) {
+                        lin.fitq_in_signs = upload_fitq_part(m.sign_in, "bits");
+                        lin.fitq_sign_in_name = m.sign_in;
+                    }
                     if (m.parts.count("out_signs") > 0u) lin.fitq_out_signs = upload_fitq_part(name, "out_signs");
                     return lin;
                 }
@@ -5884,6 +6258,13 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                 Qwen4FitqPackedLayerExperts packed;
                 qwen4_fitq_pack_layer_experts(ff, l, E, D, inter, packed);
                 lw.moe_is_fitq = true;
+                lw.fitq_moe_le4 = true;
+                for (const auto& ed : packed.descs) {
+                    if (ed.gu_code_id > 4u || ed.dn_code_id > 4u) {
+                        lw.fitq_moe_le4 = false;
+                        break;
+                    }
+                }
                 lw.moe_cold = false;
                 lw.fitq_gu_rot_in = packed.gu_rot_in;
                 lw.fitq_gu_rot_out = packed.gu_rot_out;
