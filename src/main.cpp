@@ -41,6 +41,7 @@ struct ExpertPoolTransportOptions {
     ink::EpWireQuantMode wire_quant_mode = ink::EpWireQuantMode::None;
     bool udp_fec_enabled = false;
     int udp_port_offset = ink::kEpUdpFecDefaultPortOffset;
+    bool ws_enabled = false;
     std::vector<std::string> hedge_peers;
 };
 #include "lifecycle.hpp"
@@ -1195,6 +1196,7 @@ int run_expert_bank_standby_server(
     scfg.wire_quant_mode = ep_transport.wire_quant_mode;
     scfg.udp_fec_enabled = ep_transport.udp_fec_enabled;
     scfg.udp_port_offset = ep_transport.udp_port_offset;
+    scfg.ws_enabled = ep_transport.ws_enabled;
     scfg.gpu_mem_sampler = [](uint64_t& used, uint64_t& total) {
         ink::GpuMemoryInfo gm{};
         if (ink::read_gpu_memory_info(gm) && gm.available) {
@@ -1290,6 +1292,7 @@ int run_expert_bank_server(
     scfg.wire_quant_mode = ep_transport.wire_quant_mode;
     scfg.udp_fec_enabled = ep_transport.udp_fec_enabled;
     scfg.udp_port_offset = ep_transport.udp_port_offset;
+    scfg.ws_enabled = ep_transport.ws_enabled;
     scfg.gpu_mem_sampler = [](uint64_t& used, uint64_t& total) {
         ink::GpuMemoryInfo gm{};
         if (ink::read_gpu_memory_info(gm) && gm.available) {
@@ -1399,6 +1402,7 @@ ExpertPoolGuard<ModelT> connect_and_plan_expert_peers(
     ccfg.wire_quant_mode = ep_transport.wire_quant_mode;
     ccfg.udp_fec_enabled = ep_transport.udp_fec_enabled;
     ccfg.udp_port_offset = ep_transport.udp_port_offset;
+    ccfg.ws_enabled = ep_transport.ws_enabled;
     ccfg.hedge_peers = ep_transport.hedge_peers;
     guard.client = std::make_unique<ink::ExpertPoolClient>(ccfg);
     int connected_peers = 0;
@@ -1476,6 +1480,7 @@ ExpertPoolGuard<ModelT> attach_expert_peers(
     ccfg.wire_quant_mode = ep_transport.wire_quant_mode;
     ccfg.udp_fec_enabled = ep_transport.udp_fec_enabled;
     ccfg.udp_port_offset = ep_transport.udp_port_offset;
+    ccfg.ws_enabled = ep_transport.ws_enabled;
     ccfg.hedge_peers = ep_transport.hedge_peers;
     guard.client = std::make_unique<ink::ExpertPoolClient>(ccfg);
     for (const auto& peer_addr : resolved_peers) {
@@ -1923,6 +1928,9 @@ int main(int argc, char** argv) {
         else if (a == "--pp-udp-fec") {
             pp_cfg.udp_fec_enabled = true;
         }
+        else if (a == "--pp-ws") {
+            pp_cfg.ws_enabled = true;
+        }
         else if (a == "--pp-udp-port-offset") {
             if (i + 1 >= argc) {
                 fprintf(stderr, "Error: --pp-udp-port-offset requires an integer\n");
@@ -2010,6 +2018,9 @@ int main(int argc, char** argv) {
         else if (a == "--ep-udp-fec") {
             ep_transport.udp_fec_enabled = true;
         }
+        else if (a == "--ep-ws") {
+            ep_transport.ws_enabled = true;
+        }
         else if (a == "--ep-udp-port-offset") {
             if (i + 1 >= argc) {
                 fprintf(stderr, "Error: --ep-udp-port-offset requires an integer\n");
@@ -2042,6 +2053,10 @@ int main(int argc, char** argv) {
         else if (a == "--warplink-udp-fec") {
             pp_cfg.udp_fec_enabled = true;
             ep_transport.udp_fec_enabled = true;
+        }
+        else if (a == "--warplink-ws") {
+            pp_cfg.ws_enabled = true;
+            ep_transport.ws_enabled = true;
         }
         else if (a == "--warplink-udp-port-offset") {
             if (i + 1 >= argc) {
@@ -2263,10 +2278,12 @@ int main(int argc, char** argv) {
                     "  --ep-udp-fec           Enable UDP + 1 XOR FEC parity fast path for small Expert Pool payloads (<= 32 KiB)\n"
                     "  --ep-udp-port-offset N UDP port offset relative to TCP port for --ep-udp-fec (default: 100)\n"
                     "  --ep-hedge-peers <L>   Comma-separated backup Expert Bank endpoints for multi-path hedged dispatch\n"
+                    "  --ep-ws                Enable RFC 6455 binary WebSocket framing for Expert Pool TCP connections (L7 proxy traversal)\n"
                     "  --warplink-wire-quant <M>  Unified WarpLink wire quantization (sets both --pp-wire-quant and --ep-wire-quant)\n"
                     "  --warplink-udp-fec     Unified WarpLink UDP+XOR-FEC fast path (enables both --pp-udp-fec and --ep-udp-fec)\n"
                     "  --warplink-udp-port-offset N Unified WarpLink UDP port offset (sets both --pp-udp-port-offset and --ep-udp-port-offset)\n"
                     "  --warplink-hedge-peers <L> Unified WarpLink multi-path hedge peers (sets both --pp-hedge-peers and --ep-hedge-peers)\n"
+                    "  --warplink-ws          Unified WarpLink RFC 6455 binary WebSocket framing (enables both --pp-ws and --ep-ws)\n"
                     "  --discover             Enable zero-config LAN UDP multicast announcement/discovery (239.255.77.71:9199)\n"
                     "  --seed <host:port>     Register with or discover peers from a TCP cluster seed registry\n"
                     "  --seed-serve <port>    Run standalone lightweight TCP cluster seed registry server on <port>\n"
@@ -2282,6 +2299,7 @@ int main(int argc, char** argv) {
                     "  --pp-hedge-peers <L>   Comma-separated backup PP endpoints for multi-path hedged sends\n"
                     "  --pp-udp-fec           Enable UDP + 1 XOR FEC parity fast path for small PP activations\n"
                     "  --pp-udp-port-offset N UDP port offset relative to TCP port for --pp-udp-fec (default: 100)\n"
+                    "  --pp-ws                Enable RFC 6455 binary WebSocket framing for PP TCP connections (L7 proxy traversal)\n"
                     "  --proxy                Run CPU-only stateless OpenAI-compatible HA failover & SSE stream-splicing proxy\n"
                     "  --proxy-backends <list> Comma-separated cluster Head candidates (<host:port,host:port,...>)\n"
                     "  --proxy-failover-timeout-ms <N> Max time to wait for backup Head mid-stream (default: 15000, 500..120000)\n"

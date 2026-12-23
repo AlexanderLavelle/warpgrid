@@ -115,6 +115,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/auto_optimize.hpp"
 #include "../src/host_test_filter.hpp"
 #include "../src/ha_proxy.hpp"
+#include "../src/warplink_ws.hpp"
 #include "../src/pp_comm.hpp"
 #include "../src/pp_wan_scheduler.hpp"
 #include "../src/bf16x.hpp"
@@ -40907,6 +40908,336 @@ int main(int argc, char** argv) {
         EXPECT_EQ(client2.peer_reconnect_attempts(addr2), attempts_at_refusal);
         client2.stop();
         server2.stop();
+    });
+    run_test("warplink_ws_rfc6455_accept_key_and_handshake", []() {
+        EXPECT_EQ(ink::ws::compute_accept_key("dGhlIHNhbXBsZSBub25jZQ=="), std::string("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+        EXPECT_EQ(ink::ws::compute_accept_key("  dGhlIHNhbXBsZSBub25jZQ== \t "), std::string("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+
+        const std::string key = "dGhlIHNhbXBsZSBub25jZQ==";
+        const std::string req = ink::ws::build_client_upgrade_request("127.0.0.1", 8080, "/warplink/pp", key);
+        std::string parsed_key;
+        EXPECT_TRUE(ink::ws::parse_client_upgrade_request(req, parsed_key));
+        EXPECT_EQ(parsed_key, key);
+
+        const std::string resp = ink::ws::build_server_upgrade_response(parsed_key);
+        EXPECT_TRUE(ink::ws::validate_server_upgrade_response(resp, key));
+        EXPECT_TRUE(!ink::ws::validate_server_upgrade_response(resp, "AAAAAAAAAAAAAAAAAAAAAA=="));
+
+        std::string bad_key;
+        EXPECT_TRUE(!ink::ws::parse_client_upgrade_request("POST / HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: abc\r\nSec-WebSocket-Version: 13\r\n\r\n", bad_key));
+        EXPECT_TRUE(!ink::ws::parse_client_upgrade_request("GET / HTTP/1.1\r\nConnection: Upgrade\r\nSec-WebSocket-Key: abc\r\nSec-WebSocket-Version: 13\r\n\r\n", bad_key));
+        EXPECT_TRUE(!ink::ws::parse_client_upgrade_request("GET / HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: abc\r\nSec-WebSocket-Version: 8\r\n\r\n", bad_key));
+        EXPECT_TRUE(!ink::ws::validate_server_upgrade_response("HTTP/1.1 200 OK\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n", key));
+    });
+    run_test("warplink_ws_binary_frame_roundtrip_masking_and_partial_reads", []() {
+        const std::vector<size_t> sizes = {0u, 1u, 125u, 126u, 1024u, 65535u, 65536u, 100000u};
+        for (size_t sz : sizes) {
+            std::vector<uint8_t> payload(sz);
+            for (size_t i = 0; i < sz; ++i) {
+                payload[i] = static_cast<uint8_t>((i * 31u + 17u) & 0xFFu);
+            }
+            for (bool masked : {true, false}) {
+                std::vector<uint8_t> wire;
+                const uint32_t mask_key = 0xA55A1234u;
+                ink::ws::encode_frame(ink::ws::kOpBinary, payload.data(), payload.size(), masked, mask_key, wire, true);
+
+                if (masked && sz >= 4u) {
+                    EXPECT_TRUE(std::memcmp(wire.data() + (wire.size() - sz), payload.data(), 4u) != 0);
+                }
+
+                if (wire.size() > 1u) {
+                    ink::ws::DecodedFrame partial_frame{};
+                    size_t consumed = 0u;
+                    EXPECT_TRUE(ink::ws::try_decode_frame(wire.data(), 1u, masked, partial_frame, consumed) == ink::ws::DecodeStatus::Incomplete);
+                    EXPECT_TRUE(ink::ws::try_decode_frame(wire.data(), wire.size() - 1u, masked, partial_frame, consumed) == ink::ws::DecodeStatus::Incomplete);
+                }
+
+                ink::ws::DecodedFrame decoded{};
+                size_t consumed = 0u;
+                EXPECT_TRUE(ink::ws::try_decode_frame(wire.data(), wire.size(), masked, decoded, consumed) == ink::ws::DecodeStatus::Ok);
+                EXPECT_EQ(consumed, wire.size());
+                EXPECT_TRUE(decoded.fin);
+                EXPECT_EQ(decoded.opcode, ink::ws::kOpBinary);
+                EXPECT_EQ(decoded.masked, masked);
+                EXPECT_EQ(decoded.payload, payload);
+
+                ink::ws::DecodedFrame wrong_mask{};
+                size_t wrong_consumed = 0u;
+                EXPECT_TRUE(ink::ws::try_decode_frame(wire.data(), wire.size(), !masked, wrong_mask, wrong_consumed) == ink::ws::DecodeStatus::Error);
+            }
+        }
+
+        std::vector<uint8_t> stream;
+        std::vector<uint8_t> frag1 = {1, 2, 3, 4, 5};
+        std::vector<uint8_t> ping_payload = {'h', 'i'};
+        std::vector<uint8_t> frag2 = {6, 7, 8, 9, 10, 11};
+        std::vector<uint8_t> second_msg = {12, 13, 14};
+        ink::ws::encode_frame(ink::ws::kOpBinary, frag1.data(), frag1.size(), true, 0x11223344u, stream, false);
+        ink::ws::encode_frame(ink::ws::kOpPing, ping_payload.data(), ping_payload.size(), true, 0x55667788u, stream, true);
+        ink::ws::encode_frame(ink::ws::kOpContinuation, frag2.data(), frag2.size(), true, 0x99AABBCCu, stream, true);
+        ink::ws::encode_frame(ink::ws::kOpBinary, second_msg.data(), second_msg.size(), true, 0xDDEEFF00u, stream, true);
+
+        size_t rd_pos = 0u;
+        std::vector<uint8_t> tx_captured;
+        auto recv_fn = [&](void* buf, size_t n) -> bool {
+            if (rd_pos + n > stream.size()) return false;
+            std::memcpy(buf, stream.data() + rd_pos, n);
+            rd_pos += n;
+            return true;
+        };
+        auto send_fn = [&](const void* buf, size_t n) -> bool {
+            const auto* p = static_cast<const uint8_t*>(buf);
+            tx_captured.insert(tx_captured.end(), p, p + n);
+            return true;
+        };
+
+        ink::ws::WsConnState server_state{};
+        server_state.is_client = false;
+        std::vector<uint8_t> part_a(7u);
+        std::vector<uint8_t> part_b(7u);
+        EXPECT_TRUE(ink::ws::recv_binary_bytes(send_fn, recv_fn, part_a.data(), part_a.size(), server_state));
+        EXPECT_TRUE(ink::ws::recv_binary_bytes(send_fn, recv_fn, part_b.data(), part_b.size(), server_state));
+        std::vector<uint8_t> expected_a = {1, 2, 3, 4, 5, 6, 7};
+        std::vector<uint8_t> expected_b = {8, 9, 10, 11, 12, 13, 14};
+        EXPECT_EQ(part_a, expected_a);
+        EXPECT_EQ(part_b, expected_b);
+
+        ink::ws::DecodedFrame pong{};
+        size_t pong_consumed = 0u;
+        EXPECT_TRUE(ink::ws::try_decode_frame(tx_captured.data(), tx_captured.size(), false, pong, pong_consumed) == ink::ws::DecodeStatus::Ok);
+        EXPECT_EQ(pong.opcode, ink::ws::kOpPong);
+        EXPECT_EQ(pong.payload, ping_payload);
+    });
+    run_test("warplink_ws_pp_loopback_activation_roundtrip", []() {
+        ink::PpConfig tail_cfg{};
+        tail_cfg.role = ink::PpRole::Tail;
+        tail_cfg.layer_start = 4;
+        tail_cfg.layer_end = 7;
+        tail_cfg.listen_host = "127.0.0.1";
+        tail_cfg.listen_port = 0;
+        tail_cfg.timeout_ms = 5000;
+        tail_cfg.ws_enabled = true;
+
+        ink::PpComm tail_comm(tail_cfg);
+        const int port = tail_comm.bind_listener();
+        EXPECT_TRUE(port > 0);
+
+        ink::PpHandshakeInfo tail_hs{};
+        tail_hs.stage_rank = 1;
+        tail_hs.world_size = 2;
+        tail_hs.num_streams = 1;
+        tail_hs.layer_start = 4;
+        tail_hs.layer_end = 7;
+        tail_hs.num_hidden_layers = 8;
+        tail_hs.hidden_dim = 64;
+        tail_hs.vocab_size = 32;
+        tail_hs.model_digest_u64 = 0xCAFEBABE12345678ull;
+
+        bool tail_ok = false;
+        std::vector<uint16_t> rx_small;
+        std::vector<uint16_t> rx_large;
+        std::thread tail_thr([&]() {
+            try {
+                tail_comm.accept_upstream(tail_hs);
+                ink::PpMsgType mt{};
+                ink::PpActivationHeader ah{};
+                if (!tail_comm.recv_next_upstream_message(mt, &ah, &rx_small, nullptr, nullptr, nullptr, nullptr, 5000)) return;
+                if (mt != ink::PpMsgType::PP_MSG_ACTIVATIONS) return;
+                if (!tail_comm.send_token_return(ah.req_seq, ah.slot_id, 101, 1)) return;
+
+                if (!tail_comm.recv_next_upstream_message(mt, &ah, &rx_large, nullptr, nullptr, nullptr, nullptr, 5000)) return;
+                if (mt != ink::PpMsgType::PP_MSG_ACTIVATIONS) return;
+                if (!tail_comm.send_token_return(ah.req_seq, ah.slot_id, 202, 1)) return;
+
+                tail_ok = true;
+            } catch (...) {
+                tail_ok = false;
+            }
+        });
+
+        ink::PpConfig head_cfg{};
+        head_cfg.role = ink::PpRole::Head;
+        head_cfg.layer_start = 0;
+        head_cfg.layer_end = 3;
+        head_cfg.next_host = "127.0.0.1";
+        head_cfg.next_port = port;
+        head_cfg.timeout_ms = 5000;
+        head_cfg.ws_enabled = true;
+
+        ink::PpComm head_comm(head_cfg);
+        ink::PpHandshakeInfo head_hs = tail_hs;
+        head_hs.stage_rank = 0;
+        head_hs.layer_start = 0;
+        head_hs.layer_end = 3;
+        head_comm.connect_downstream(head_hs);
+
+        std::vector<uint16_t> tx_small(64u);
+        for (size_t i = 0; i < tx_small.size(); ++i) tx_small[i] = static_cast<uint16_t>(0x3F80u + i);
+        EXPECT_TRUE(head_comm.send_activations(1ull, 0, 0, 1, 0u, tx_small.data()));
+        ink::PpTokenReturnMsg tr{};
+        EXPECT_TRUE(head_comm.recv_token_return(tr));
+        EXPECT_EQ(tr.token_id, 101);
+
+        std::vector<uint16_t> tx_large(64u * 600u);
+        for (size_t i = 0; i < tx_large.size(); ++i) tx_large[i] = static_cast<uint16_t>((i * 13u) & 0xFFFFu);
+        EXPECT_TRUE(head_comm.send_activations(2ull, 0, 1, 600, 0u, tx_large.data()));
+        EXPECT_TRUE(head_comm.recv_token_return(tr));
+        EXPECT_EQ(tr.token_id, 202);
+
+        head_comm.close_all();
+        tail_thr.join();
+        tail_comm.close_all();
+
+        EXPECT_TRUE(tail_ok);
+        EXPECT_EQ(rx_small, tx_small);
+        EXPECT_EQ(rx_large, tx_large);
+    });
+    run_test("warplink_ws_expert_pool_loopback_rpc_roundtrip", []() {
+        constexpr uint32_t kHidden = 64u;
+        constexpr uint32_t kExperts = 8u;
+        constexpr uint64_t kDigest = 0x1122334455667788ull;
+
+        ink::ExpertPoolServerConfig scfg{};
+        scfg.bind_host = "127.0.0.1";
+        scfg.port = 0;
+        scfg.weight_digest_u64 = kDigest;
+        scfg.hidden_dim = kHidden;
+        scfg.num_experts = kExperts;
+        scfg.layer_start = 0;
+        scfg.layer_end = 3;
+        scfg.quant_format = "exl3";
+        scfg.ws_enabled = true;
+
+        ink::ExpertPoolServer srv(scfg, [](int, int T, int, const uint16_t* act, const int32_t*, const float*, uint16_t* out) -> bool {
+            const size_t n = static_cast<size_t>(T) * kHidden;
+            for (size_t i = 0; i < n; ++i) {
+                out[i] = static_cast<uint16_t>(act[i] ^ 0x0055u);
+            }
+            return true;
+        });
+        EXPECT_TRUE(srv.start());
+        const uint16_t port = srv.bound_port();
+        EXPECT_TRUE(port > 0u);
+
+        ink::ExpertPoolClientConfig ccfg{};
+        ccfg.weight_digest_u64 = kDigest;
+        ccfg.hidden_dim = kHidden;
+        ccfg.num_experts = kExperts;
+        ccfg.quant_format = "exl3";
+        ccfg.default_deadline_ms = 5000;
+        ccfg.connect_timeout_ms = 5000;
+        ccfg.ws_enabled = true;
+
+        ink::ExpertPoolClient cli(ccfg);
+        EXPECT_TRUE(cli.add_peer("127.0.0.1:" + std::to_string(port)));
+
+        std::vector<uint16_t> act_small(kHidden, 0x3F80u);
+        std::vector<int32_t> ids_small = {0, 1};
+        std::vector<float> wts_small = {0.6f, 0.4f};
+        std::vector<uint16_t> out_small(kHidden, 0u);
+        uint64_t seq1 = cli.submit_async(1, 1, 2, act_small.data(), ids_small.data(), wts_small.data());
+        EXPECT_TRUE(cli.await_or_fallback(seq1, out_small.data(), 5000));
+        for (size_t i = 0; i < kHidden; ++i) {
+            EXPECT_EQ(out_small[i], static_cast<uint16_t>(0x3F80u ^ 0x0055u));
+        }
+
+        const int T_large = 600;
+        std::vector<uint16_t> act_large(static_cast<size_t>(T_large) * kHidden);
+        for (size_t i = 0; i < act_large.size(); ++i) act_large[i] = static_cast<uint16_t>((i * 7u + 3u) & 0xFFFFu);
+        std::vector<int32_t> ids_large(static_cast<size_t>(T_large) * 2u, 3);
+        std::vector<float> wts_large(static_cast<size_t>(T_large) * 2u, 0.5f);
+        std::vector<uint16_t> out_large(act_large.size(), 0u);
+        uint64_t seq2 = cli.submit_async(2, T_large, 2, act_large.data(), ids_large.data(), wts_large.data());
+        EXPECT_TRUE(cli.await_or_fallback(seq2, out_large.data(), 5000));
+        for (size_t i = 0; i < act_large.size(); ++i) {
+            EXPECT_EQ(out_large[i], static_cast<uint16_t>(act_large[i] ^ 0x0055u));
+        }
+
+        cli.stop();
+        srv.stop();
+    });
+    run_test("warplink_ws_fragment_split_and_control_pump", []() {
+        std::vector<uint8_t> big(1000u);
+        for (size_t i = 0; i < big.size(); ++i) big[i] = static_cast<uint8_t>((i * 29u + 5u) & 0xFFu);
+
+        std::vector<uint8_t> wire;
+        auto capture_send = [&](const void* buf, size_t n) -> bool {
+            const auto* p = static_cast<const uint8_t*>(buf);
+            wire.insert(wire.end(), p, p + n);
+            return true;
+        };
+        ink::ws::WsConnState tx_state{};
+        tx_state.is_client = true;
+        EXPECT_TRUE(ink::ws::send_binary_frame(capture_send, big.data(), big.size(), tx_state, 300u));
+
+        size_t pos = 0u;
+        int frame_count = 0;
+        while (pos < wire.size()) {
+            ink::ws::DecodedFrame f{};
+            size_t consumed = 0u;
+            EXPECT_TRUE(ink::ws::try_decode_frame(wire.data() + pos, wire.size() - pos, true, f, consumed) == ink::ws::DecodeStatus::Ok);
+            if (frame_count == 0) {
+                EXPECT_EQ(f.opcode, ink::ws::kOpBinary);
+                EXPECT_TRUE(!f.fin);
+                EXPECT_EQ(f.payload.size(), 300u);
+            } else if (frame_count < 3) {
+                EXPECT_EQ(f.opcode, ink::ws::kOpContinuation);
+                EXPECT_TRUE(!f.fin);
+                EXPECT_EQ(f.payload.size(), 300u);
+            } else {
+                EXPECT_EQ(f.opcode, ink::ws::kOpContinuation);
+                EXPECT_TRUE(f.fin);
+                EXPECT_EQ(f.payload.size(), 100u);
+            }
+            pos += consumed;
+            ++frame_count;
+        }
+        EXPECT_EQ(frame_count, 4);
+
+        size_t rd = 0u;
+        auto read_wire = [&](void* buf, size_t n) -> bool {
+            if (rd + n > wire.size()) return false;
+            std::memcpy(buf, wire.data() + rd, n);
+            rd += n;
+            return true;
+        };
+        std::vector<uint8_t> noop_tx;
+        auto noop_send = [&](const void* buf, size_t n) -> bool {
+            const auto* p = static_cast<const uint8_t*>(buf);
+            noop_tx.insert(noop_tx.end(), p, p + n);
+            return true;
+        };
+        ink::ws::WsConnState rx_state{};
+        rx_state.is_client = false;
+        std::vector<uint8_t> reassembled(big.size(), 0u);
+        EXPECT_TRUE(ink::ws::recv_binary_bytes(noop_send, read_wire, reassembled.data(), reassembled.size(), rx_state));
+        EXPECT_EQ(reassembled, big);
+
+        std::vector<uint8_t> ctrl_stream;
+        std::vector<uint8_t> ping_body = {'o', 'k'};
+        ink::ws::encode_frame(ink::ws::kOpPing, ping_body.data(), ping_body.size(), true, 0x12345678u, ctrl_stream, true);
+        size_t crd = 0u;
+        auto read_ctrl = [&](void* buf, size_t n) -> bool {
+            if (crd + n > ctrl_stream.size()) return false;
+            std::memcpy(buf, ctrl_stream.data() + crd, n);
+            crd += n;
+            return true;
+        };
+        std::vector<uint8_t> pong_wire;
+        auto send_pong = [&](const void* buf, size_t n) -> bool {
+            const auto* p = static_cast<const uint8_t*>(buf);
+            pong_wire.insert(pong_wire.end(), p, p + n);
+            return true;
+        };
+        ink::ws::WsConnState pump_state{};
+        pump_state.is_client = false;
+        EXPECT_TRUE(ink::ws::pump_one_frame(send_pong, read_ctrl, pump_state) == ink::ws::PumpResult::ControlOnly);
+        EXPECT_EQ(pump_state.buffered_bytes(), 0u);
+        ink::ws::DecodedFrame pong{};
+        size_t pong_used = 0u;
+        EXPECT_TRUE(ink::ws::try_decode_frame(pong_wire.data(), pong_wire.size(), false, pong, pong_used) == ink::ws::DecodeStatus::Ok);
+        EXPECT_EQ(pong.opcode, ink::ws::kOpPong);
+        EXPECT_EQ(pong.payload, ping_body);
     });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());

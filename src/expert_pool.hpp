@@ -1,4 +1,5 @@
 #pragma once
+#include "warplink_ws.hpp"
 #include "win32_compat.hpp"
 #include <algorithm>
 #include <atomic>
@@ -1004,6 +1005,7 @@ struct ExpertPoolServerConfig {
     bool udp_fec_enabled = false;
     int udp_port_offset = kEpUdpFecDefaultPortOffset;
     uint32_t udp_fec_max_payload_bytes = kEpUdpFecDefaultMaxPayloadBytes;
+    bool ws_enabled = false;
     ExpertPoolAssignFn assign_layers_fn;
     std::function<void(uint64_t& used_bytes, uint64_t& total_bytes)> gpu_mem_sampler;
 };
@@ -1024,6 +1026,7 @@ struct ExpertPoolClientConfig {
     uint32_t udp_fec_max_payload_bytes = kEpUdpFecDefaultMaxPayloadBytes;
     int udp_fec_timeout_ms = 8;
     int udp_fec_drop_shard_mask_for_test = 0;
+    bool ws_enabled = false;
     std::vector<std::string> hedge_peers;
 };
 
@@ -1220,15 +1223,16 @@ inline bool parse_host_port(const std::string& host_port, std::string& host_out,
     }
 }
 
-inline bool send_all_poll_dynamic(
+inline bool raw_send_all_poll_dynamic(
     socket_t fd,
     const void* buf,
     size_t n,
     const std::atomic<bool>* stop_flag,
-    const std::atomic<int>* dynamic_timeout_ms) {
+    const std::atomic<int>* dynamic_timeout_ms,
+    const std::chrono::steady_clock::time_point* start_override = nullptr) {
     const auto* p = static_cast<const uint8_t*>(buf);
     size_t sent = 0;
-    const auto t0 = std::chrono::steady_clock::now();
+    const auto t0 = start_override ? *start_override : std::chrono::steady_clock::now();
 #ifdef MSG_NOSIGNAL
     const int flags = MSG_NOSIGNAL;
 #else
@@ -1279,19 +1283,42 @@ inline bool send_all_poll_dynamic(
     return true;
 }
 
-inline bool send_all(socket_t fd, const void* buf, size_t n, const std::atomic<bool>* stop_flag = nullptr) {
-    return send_all_poll_dynamic(fd, buf, n, stop_flag, nullptr);
+inline bool send_all_poll_dynamic(
+    socket_t fd,
+    const void* buf,
+    size_t n,
+    const std::atomic<bool>* stop_flag,
+    const std::atomic<int>* dynamic_timeout_ms,
+    ink::ws::WsConnState* ws = nullptr) {
+    if (!ws) {
+        return raw_send_all_poll_dynamic(fd, buf, n, stop_flag, dynamic_timeout_ms);
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    auto send_fn = [&](const void* p, size_t len) {
+        return raw_send_all_poll_dynamic(fd, p, len, stop_flag, dynamic_timeout_ms, &t0);
+    };
+    return ink::ws::send_binary_frame(send_fn, buf, n, *ws);
 }
 
-inline bool recv_all_poll_dynamic(
+inline bool send_all(
+    socket_t fd,
+    const void* buf,
+    size_t n,
+    const std::atomic<bool>* stop_flag = nullptr,
+    ink::ws::WsConnState* ws = nullptr) {
+    return send_all_poll_dynamic(fd, buf, n, stop_flag, nullptr, ws);
+}
+
+inline bool raw_recv_all_poll_dynamic(
     socket_t fd,
     void* buf,
     size_t n,
     const std::atomic<bool>* stop_flag,
-    const std::atomic<int>* dynamic_timeout_ms) {
+    const std::atomic<int>* dynamic_timeout_ms,
+    const std::chrono::steady_clock::time_point* start_override = nullptr) {
     auto* p = static_cast<uint8_t*>(buf);
     size_t got = 0;
-    const auto t0 = std::chrono::steady_clock::now();
+    const auto t0 = start_override ? *start_override : std::chrono::steady_clock::now();
     while (got < n) {
         if (stop_flag && stop_flag->load(std::memory_order_relaxed)) return false;
         int wait_ms = 25;
@@ -1337,17 +1364,103 @@ inline bool recv_all_poll_dynamic(
     return true;
 }
 
+inline bool recv_all_poll_dynamic(
+    socket_t fd,
+    void* buf,
+    size_t n,
+    const std::atomic<bool>* stop_flag,
+    const std::atomic<int>* dynamic_timeout_ms,
+    ink::ws::WsConnState* ws = nullptr) {
+    if (!ws) {
+        return raw_recv_all_poll_dynamic(fd, buf, n, stop_flag, dynamic_timeout_ms);
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    auto send_fn = [&](const void* p, size_t len) {
+        return raw_send_all_poll_dynamic(fd, p, len, stop_flag, dynamic_timeout_ms, &t0);
+    };
+    auto recv_fn = [&](void* p, size_t len) {
+        return raw_recv_all_poll_dynamic(fd, p, len, stop_flag, dynamic_timeout_ms, &t0);
+    };
+    return ink::ws::recv_binary_bytes(send_fn, recv_fn, buf, n, *ws);
+}
+
 inline bool recv_all_poll(
     socket_t fd,
     void* buf,
     size_t n,
     const std::atomic<bool>* stop_flag,
-    int total_timeout_ms = -1) {
+    int total_timeout_ms = -1,
+    ink::ws::WsConnState* ws = nullptr) {
     if (total_timeout_ms < 0) {
-        return recv_all_poll_dynamic(fd, buf, n, stop_flag, nullptr);
+        return recv_all_poll_dynamic(fd, buf, n, stop_flag, nullptr, ws);
     }
     std::atomic<int> fixed_timeout{total_timeout_ms};
-    return recv_all_poll_dynamic(fd, buf, n, stop_flag, &fixed_timeout);
+    return recv_all_poll_dynamic(fd, buf, n, stop_flag, &fixed_timeout, ws);
+}
+
+inline bool ws_client_handshake_poll(
+    socket_t fd,
+    const std::string& host,
+    uint16_t port,
+    int timeout_ms,
+    const std::atomic<bool>* stop_flag) {
+    const auto t0 = std::chrono::steady_clock::now();
+    std::atomic<int> fixed_timeout{timeout_ms};
+    const std::atomic<int>* tmo = (timeout_ms >= 0) ? &fixed_timeout : nullptr;
+    auto send_fn = [&](const void* p, size_t len) {
+        return raw_send_all_poll_dynamic(fd, p, len, stop_flag, tmo, &t0);
+    };
+    auto recv_fn = [&](void* p, size_t len) {
+        return raw_recv_all_poll_dynamic(fd, p, len, stop_flag, tmo, &t0);
+    };
+    return ink::ws::client_handshake(send_fn, recv_fn, host, static_cast<int>(port), "/warplink/ep");
+}
+
+inline bool ws_server_handshake_poll(
+    socket_t fd,
+    int timeout_ms,
+    const std::atomic<bool>* stop_flag) {
+    const auto t0 = std::chrono::steady_clock::now();
+    std::atomic<int> fixed_timeout{timeout_ms};
+    const std::atomic<int>* tmo = (timeout_ms >= 0) ? &fixed_timeout : nullptr;
+    auto send_fn = [&](const void* p, size_t len) {
+        return raw_send_all_poll_dynamic(fd, p, len, stop_flag, tmo, &t0);
+    };
+    auto recv_fn = [&](void* p, size_t len) {
+        return raw_recv_all_poll_dynamic(fd, p, len, stop_flag, tmo, &t0);
+    };
+    return ink::ws::server_handshake(send_fn, recv_fn);
+}
+
+inline ink::ws::PumpResult ws_pump_one_frame_poll(
+    socket_t fd,
+    ink::ws::WsConnState* ws,
+    int timeout_ms,
+    const std::atomic<bool>* stop_flag) {
+    if (!ws) return ink::ws::PumpResult::Closed;
+    const auto t0 = std::chrono::steady_clock::now();
+    std::atomic<int> fixed_timeout{timeout_ms};
+    const std::atomic<int>* tmo = (timeout_ms >= 0) ? &fixed_timeout : nullptr;
+    auto send_fn = [&](const void* p, size_t len) {
+        return raw_send_all_poll_dynamic(fd, p, len, stop_flag, tmo, &t0);
+    };
+    auto recv_fn = [&](void* p, size_t len) {
+        return raw_recv_all_poll_dynamic(fd, p, len, stop_flag, tmo, &t0);
+    };
+    return ink::ws::pump_one_frame(send_fn, recv_fn, *ws);
+}
+
+inline bool socket_has_readable_data_nonblocking(socket_t fd) {
+    if (fd == kInvalidSocket) return false;
+    pollfd pfd{};
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+#ifdef _WIN32
+    int pr = ::WSAPoll(&pfd, 1, 0);
+#else
+    int pr = ::poll(&pfd, 1, 0);
+#endif
+    return pr > 0 && ((pfd.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0);
 }
 
 inline socket_t connect_tcp_with_timeout(
@@ -2151,7 +2264,18 @@ private:
         hs.bw_gbps = cfg_.bw_gbps;
         hs.max_chunk = cfg_.max_chunk;
 
-        if (!expert_pool_detail::send_all(cfd, &hs, sizeof(hs), &stop_flag_)) {
+        ink::ws::WsConnState ws_state{};
+        ws_state.is_client = false;
+        ink::ws::WsConnState* ws_ptr = cfg_.ws_enabled ? &ws_state : nullptr;
+        if (cfg_.ws_enabled) {
+            if (!expert_pool_detail::ws_server_handshake_poll(cfd, 5000, &stop_flag_)) {
+                remove_client_fd(cfd);
+                expert_pool_detail::shutdown_and_close(cfd);
+                return;
+            }
+        }
+
+        if (!expert_pool_detail::send_all(cfd, &hs, sizeof(hs), &stop_flag_, ws_ptr)) {
             remove_client_fd(cfd);
             expert_pool_detail::shutdown_and_close(cfd);
             return;
@@ -2166,12 +2290,12 @@ private:
 
         while (!stop_flag_.load(std::memory_order_acquire)) {
             ExpertPoolRpcRequestHeader req{};
-            if (!expert_pool_detail::recv_all_poll(cfd, &req, sizeof(req), &stop_flag_)) break;
+            if (!expert_pool_detail::recv_all_poll(cfd, &req, sizeof(req), &stop_flag_, -1, ws_ptr)) break;
 
             const uint32_t base_op = req.opcode & kExpertPoolRpcOpcodeMask;
             if (base_op == kExpertPoolRpcOpAssignLayers) {
                 ExpertPoolAssignLayersPayload payload{};
-                if (!expert_pool_detail::recv_all_poll(cfd, &payload, sizeof(payload), &stop_flag_)) break;
+                if (!expert_pool_detail::recv_all_poll(cfd, &payload, sizeof(payload), &stop_flag_, -1, ws_ptr)) break;
 
                 ExpertPoolRpcResponseHeader resp{};
                 resp.request_seq = req.request_seq;
@@ -2180,7 +2304,7 @@ private:
 
                 if (req.weight_digest_tag != cfg_.weight_digest_u64) {
                     resp.status = static_cast<uint32_t>(ExpertPoolStatus::DigestMismatch);
-                    if (!expert_pool_detail::send_all(cfd, &resp, sizeof(resp), &stop_flag_)) break;
+                    if (!expert_pool_detail::send_all(cfd, &resp, sizeof(resp), &stop_flag_, ws_ptr)) break;
                     continue;
                 }
                 bool ok = false;
@@ -2188,7 +2312,7 @@ private:
                     std::lock_guard<std::mutex> alk(assign_mu_);
                     if (!cfg_.assign_layers_fn) {
                         resp.status = static_cast<uint32_t>(ExpertPoolStatus::InvalidRequest);
-                        if (!expert_pool_detail::send_all(cfd, &resp, sizeof(resp), &stop_flag_)) break;
+                        if (!expert_pool_detail::send_all(cfd, &resp, sizeof(resp), &stop_flag_, ws_ptr)) break;
                         continue;
                     }
                     ok = cfg_.assign_layers_fn(payload.layer_start, payload.layer_end);
@@ -2199,7 +2323,7 @@ private:
                     }
                 }
                 resp.status = static_cast<uint32_t>(ok ? ExpertPoolStatus::Ok : ExpertPoolStatus::BackendError);
-                if (!expert_pool_detail::send_all(cfd, &resp, sizeof(resp), &stop_flag_)) break;
+                if (!expert_pool_detail::send_all(cfd, &resp, sizeof(resp), &stop_flag_, ws_ptr)) break;
                 continue;
             }
 
@@ -2219,16 +2343,16 @@ private:
             wts_buf.resize(route_elems);
 
             if (req_qmode == EpWireQuantMode::None) {
-                if (!expert_pool_detail::recv_all_poll(cfd, act_buf.data(), act_elems * sizeof(uint16_t), &stop_flag_)) break;
+                if (!expert_pool_detail::recv_all_poll(cfd, act_buf.data(), act_elems * sizeof(uint16_t), &stop_flag_, -1, ws_ptr)) break;
             } else {
                 act_wire_buf.resize(act_wire_bytes);
-                if (!expert_pool_detail::recv_all_poll(cfd, act_wire_buf.data(), act_wire_bytes, &stop_flag_)) break;
+                if (!expert_pool_detail::recv_all_poll(cfd, act_wire_buf.data(), act_wire_bytes, &stop_flag_, -1, ws_ptr)) break;
                 if (!ep_dequantize_rows_bf16(act_wire_buf.data(), act_wire_bytes, req.T, cfg_.hidden_dim, req_qmode, act_buf.data())) {
                     break;
                 }
             }
-            if (!expert_pool_detail::recv_all_poll(cfd, ids_buf.data(), route_elems * sizeof(int32_t), &stop_flag_)) break;
-            if (!expert_pool_detail::recv_all_poll(cfd, wts_buf.data(), route_elems * sizeof(float), &stop_flag_)) break;
+            if (!expert_pool_detail::recv_all_poll(cfd, ids_buf.data(), route_elems * sizeof(int32_t), &stop_flag_, -1, ws_ptr)) break;
+            if (!expert_pool_detail::recv_all_poll(cfd, wts_buf.data(), route_elems * sizeof(float), &stop_flag_, -1, ws_ptr)) break;
 
             const ExpertPoolStatus st = run_eval_with_dedup(peer_ip, req, act_buf, ids_buf, wts_buf, out_buf);
 
@@ -2239,14 +2363,14 @@ private:
             resp.hidden_dim = cfg_.hidden_dim;
             resp.reserved = (st == ExpertPoolStatus::Ok) ? ep_resp_flags_for_wire_quant(req_qmode) : 0u;
 
-            if (!expert_pool_detail::send_all(cfd, &resp, sizeof(resp), &stop_flag_)) break;
+            if (!expert_pool_detail::send_all(cfd, &resp, sizeof(resp), &stop_flag_, ws_ptr)) break;
             if (st != ExpertPoolStatus::Ok) continue;
 
             if (req_qmode == EpWireQuantMode::None) {
-                if (!expert_pool_detail::send_all(cfd, out_buf.data(), act_elems * sizeof(uint16_t), &stop_flag_)) break;
+                if (!expert_pool_detail::send_all(cfd, out_buf.data(), act_elems * sizeof(uint16_t), &stop_flag_, ws_ptr)) break;
             } else {
                 ep_quantize_rows_bf16(out_buf.data(), req.T, cfg_.hidden_dim, req_qmode, out_wire_buf);
-                if (!expert_pool_detail::send_all(cfd, out_wire_buf.data(), out_wire_buf.size(), &stop_flag_)) break;
+                if (!expert_pool_detail::send_all(cfd, out_wire_buf.data(), out_wire_buf.size(), &stop_flag_, ws_ptr)) break;
             }
         }
 
@@ -2307,8 +2431,22 @@ private:
             return false;
         }
 
+        auto peer = std::make_unique<PeerState>();
+        peer->host = host;
+        peer->port = port;
+        peer->address = host_port;
+        peer->is_hedge = is_hedge;
+        peer->fd = fd;
+        peer->ws_state.is_client = true;
+        ink::ws::WsConnState* init_ws_ptr = cfg_.ws_enabled ? &peer->ws_state : nullptr;
+        if (cfg_.ws_enabled &&
+            !expert_pool_detail::ws_client_handshake_poll(fd, host, port, cfg_.connect_timeout_ms, &stop_flag_)) {
+            expert_pool_detail::shutdown_and_close(fd);
+            return false;
+        }
+
         ExpertPoolHandshake hs{};
-        const ExpertPoolHandshakeResult hres = read_and_validate_handshake(fd, hs, host_port);
+        const ExpertPoolHandshakeResult hres = read_and_validate_handshake(fd, hs, host_port, init_ws_ptr);
         if (hres != ExpertPoolHandshakeResult::Ok) {
             expert_pool_detail::shutdown_and_close(fd);
             if (hres == ExpertPoolHandshakeResult::Incompatible) {
@@ -2317,13 +2455,6 @@ private:
             }
             return false;
         }
-
-        auto peer = std::make_unique<PeerState>();
-        peer->host = host;
-        peer->port = port;
-        peer->address = host_port;
-        peer->is_hedge = is_hedge;
-        peer->fd = fd;
         apply_handshake_to_peer_locked(peer.get(), hs);
         peer->connected.store(true, std::memory_order_release);
         peer->degraded.store(false, std::memory_order_release);
@@ -2927,6 +3058,7 @@ private:
         sockaddr_in udp_peer_addr{};
         EpUdpFecReassembler udp_reassembler{16u};
         socket_t fd = kInvalidSocket;
+        ink::ws::WsConnState ws_state{};
         std::atomic<bool> connected{false};
         std::atomic<bool> degraded{false};
         std::atomic<bool> incompatible{false};
@@ -3103,8 +3235,11 @@ private:
     };
 
     ExpertPoolHandshakeResult read_and_validate_handshake(
-        socket_t fd, ExpertPoolHandshake& hs, const std::string& peer_addr) {
-        if (!expert_pool_detail::recv_all_poll(fd, &hs, sizeof(hs), &stop_flag_, cfg_.connect_timeout_ms)) {
+        socket_t fd,
+        ExpertPoolHandshake& hs,
+        const std::string& peer_addr,
+        ink::ws::WsConnState* ws = nullptr) {
+        if (!expert_pool_detail::recv_all_poll(fd, &hs, sizeof(hs), &stop_flag_, cfg_.connect_timeout_ms, ws)) {
             return ExpertPoolHandshakeResult::IoError;
         }
         hs.quant_format[sizeof(hs.quant_format) - 1] = '\0';
@@ -3250,8 +3385,16 @@ private:
                 socket_t nfd = expert_pool_detail::connect_tcp_with_timeout(
                     peer->host, peer->port, cfg_.connect_timeout_ms, &stop_flag_);
                 if (nfd != kInvalidSocket) {
+                    peer->ws_state.reset();
+                    peer->ws_state.is_client = true;
+                    ink::ws::WsConnState* ws_ptr = cfg_.ws_enabled ? &peer->ws_state : nullptr;
+                    const bool ws_ok = !cfg_.ws_enabled ||
+                        expert_pool_detail::ws_client_handshake_poll(
+                            nfd, peer->host, peer->port, cfg_.connect_timeout_ms, &stop_flag_);
                     ExpertPoolHandshake hs{};
-                    const ExpertPoolHandshakeResult hres = read_and_validate_handshake(nfd, hs, peer->address);
+                    const ExpertPoolHandshakeResult hres = ws_ok
+                        ? read_and_validate_handshake(nfd, hs, peer->address, ws_ptr)
+                        : ExpertPoolHandshakeResult::IoError;
                     if (hres == ExpertPoolHandshakeResult::Ok) {
                         {
                             std::lock_guard<std::mutex> plk(peers_mu_);
@@ -3290,7 +3433,28 @@ private:
                     return stop_flag_.load(std::memory_order_acquire) || !peer->queue.empty();
                 });
                 if (stop_flag_.load(std::memory_order_acquire)) break;
-                if (peer->queue.empty()) continue;
+                if (peer->queue.empty()) {
+                    if (cfg_.ws_enabled) {
+                        socket_t idle_fd = peer->fd;
+                        lk.unlock();
+                        if (idle_fd != kInvalidSocket &&
+                            expert_pool_detail::socket_has_readable_data_nonblocking(idle_fd)) {
+                            const auto pr = expert_pool_detail::ws_pump_one_frame_poll(
+                                idle_fd, &peer->ws_state, 2000, &stop_flag_);
+                            if (pr == ink::ws::PumpResult::Closed) {
+                                peer->connected.store(false, std::memory_order_release);
+                                peer->degraded.store(true, std::memory_order_release);
+                                peer->consecutive_timeouts.store(0u, std::memory_order_release);
+                                std::lock_guard<std::mutex> flk(peer->mu);
+                                if (peer->fd != kInvalidSocket) {
+                                    expert_pool_detail::shutdown_and_close(peer->fd);
+                                    peer->fd = kInvalidSocket;
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
                 job = std::move(peer->queue.front());
                 peer->queue.pop_front();
             }
@@ -3301,6 +3465,7 @@ private:
                 fd = peer->fd;
             }
 
+            ink::ws::WsConnState* ws_ptr = cfg_.ws_enabled ? &peer->ws_state : nullptr;
             const std::atomic<int>* dyn_timeout = job.pending ? &job.pending->recv_timeout_ms : nullptr;
             if (job.opcode == kExpertPoolRpcOpAssignLayers) {
                 ExpertPoolRpcRequestHeader req{};
@@ -3314,11 +3479,11 @@ private:
                 payload.layer_start = job.assign_start;
                 payload.layer_end = job.assign_end;
                 bool io_ok = (fd != kInvalidSocket) &&
-                             expert_pool_detail::send_all_poll_dynamic(fd, &req, sizeof(req), &stop_flag_, dyn_timeout) &&
-                             expert_pool_detail::send_all_poll_dynamic(fd, &payload, sizeof(payload), &stop_flag_, dyn_timeout);
+                             expert_pool_detail::send_all_poll_dynamic(fd, &req, sizeof(req), &stop_flag_, dyn_timeout, ws_ptr) &&
+                             expert_pool_detail::send_all_poll_dynamic(fd, &payload, sizeof(payload), &stop_flag_, dyn_timeout, ws_ptr);
                 ExpertPoolRpcResponseHeader resp{};
                 if (io_ok) {
-                    io_ok = expert_pool_detail::recv_all_poll_dynamic(fd, &resp, sizeof(resp), &stop_flag_, dyn_timeout);
+                    io_ok = expert_pool_detail::recv_all_poll_dynamic(fd, &resp, sizeof(resp), &stop_flag_, dyn_timeout, ws_ptr);
                 }
                 if (io_ok && resp.request_seq == job.seq) {
                     complete_rpc(job.seq, resp.status == static_cast<uint32_t>(ExpertPoolStatus::Ok), {});
@@ -3493,15 +3658,15 @@ private:
             }
 
             bool io_ok = (fd != kInvalidSocket) &&
-                         expert_pool_detail::send_all_poll_dynamic(fd, &req, sizeof(req), &stop_flag_, dyn_timeout) &&
-                         expert_pool_detail::send_all_poll_dynamic(fd, act_send_ptr, act_send_bytes, &stop_flag_, dyn_timeout) &&
-                         expert_pool_detail::send_all_poll_dynamic(fd, job.ids.data(), job.ids.size() * sizeof(int32_t), &stop_flag_, dyn_timeout) &&
-                         expert_pool_detail::send_all_poll_dynamic(fd, job.weights.data(), job.weights.size() * sizeof(float), &stop_flag_, dyn_timeout);
+                         expert_pool_detail::send_all_poll_dynamic(fd, &req, sizeof(req), &stop_flag_, dyn_timeout, ws_ptr) &&
+                         expert_pool_detail::send_all_poll_dynamic(fd, act_send_ptr, act_send_bytes, &stop_flag_, dyn_timeout, ws_ptr) &&
+                         expert_pool_detail::send_all_poll_dynamic(fd, job.ids.data(), job.ids.size() * sizeof(int32_t), &stop_flag_, dyn_timeout, ws_ptr) &&
+                         expert_pool_detail::send_all_poll_dynamic(fd, job.weights.data(), job.weights.size() * sizeof(float), &stop_flag_, dyn_timeout, ws_ptr);
 
             ExpertPoolRpcResponseHeader resp{};
             std::vector<uint16_t> out_buf;
             if (io_ok) {
-                io_ok = expert_pool_detail::recv_all_poll_dynamic(fd, &resp, sizeof(resp), &stop_flag_, dyn_timeout);
+                io_ok = expert_pool_detail::recv_all_poll_dynamic(fd, &resp, sizeof(resp), &stop_flag_, dyn_timeout, ws_ptr);
             }
             if (io_ok) {
                 if (resp.request_seq != job.seq) {
@@ -3516,7 +3681,7 @@ private:
                         out_buf.resize(out_elems);
                         if (resp_qmode == EpWireQuantMode::None) {
                             io_ok = expert_pool_detail::recv_all_poll_dynamic(
-                                fd, out_buf.data(), out_raw_bytes, &stop_flag_, dyn_timeout);
+                                fd, out_buf.data(), out_raw_bytes, &stop_flag_, dyn_timeout, ws_ptr);
                             if (io_ok) {
                                 wire_bytes_raw_.fetch_add(out_raw_bytes, std::memory_order_relaxed);
                                 wire_bytes_sent_.fetch_add(out_raw_bytes, std::memory_order_relaxed);
@@ -3525,7 +3690,7 @@ private:
                             const size_t out_wire_bytes = static_cast<size_t>(resp.T) * ep_wire_quant_row_bytes(resp.hidden_dim, resp_qmode);
                             std::vector<uint8_t> out_wire(out_wire_bytes);
                             io_ok = expert_pool_detail::recv_all_poll_dynamic(
-                                fd, out_wire.data(), out_wire_bytes, &stop_flag_, dyn_timeout) &&
+                                fd, out_wire.data(), out_wire_bytes, &stop_flag_, dyn_timeout, ws_ptr) &&
                                 ep_dequantize_rows_bf16(out_wire.data(), out_wire_bytes, resp.T, resp.hidden_dim, resp_qmode, out_buf.data());
                             if (io_ok) {
                                 wire_bytes_raw_.fetch_add(out_raw_bytes, std::memory_order_relaxed);

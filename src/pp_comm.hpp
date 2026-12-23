@@ -1,5 +1,6 @@
 #pragma once
 #include "sampling.hpp"
+#include "warplink_ws.hpp"
 #include "win32_compat.hpp"
 #include <algorithm>
 #include <atomic>
@@ -10,11 +11,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <numeric>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 #ifndef _WIN32
@@ -907,6 +910,7 @@ struct PpConfig {
     bool udp_fec_enabled = false;
     int udp_port_offset = 100;
     uint32_t udp_fec_max_payload_bytes = kPpUdpFecDefaultMaxPayloadBytes;
+    bool ws_enabled = false;
 
     bool enabled() const { return role != PpRole::Disabled; }
 };
@@ -2371,10 +2375,11 @@ public:
     }
 
     void close_all() {
-        auto shutdown_and_close = [](socket_t& fd) {
+        auto shutdown_and_close = [this](socket_t& fd) {
             if (fd != kInvalidSocket) {
                 socket_t s = fd;
                 fd = kInvalidSocket;
+                ws_unregister(s);
 #ifdef _WIN32
                 ::shutdown(s, SD_BOTH);
 #else
@@ -2507,6 +2512,11 @@ public:
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
         set_socket_opts(fd);
+        if (cfg_.ws_enabled && !ws_client_upgrade(fd, cfg_.next_host, cfg_.next_port, boot_tmo)) {
+            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+            ink::win32::close_socket(fd);
+            throw std::runtime_error("PpComm: WebSocket client handshake failed");
+        }
         downstream_fd_ = fd;
         shutdown_sent_ = false;
 
@@ -3941,6 +3951,12 @@ private:
                 return false;
             }
             set_socket_opts(fd);
+            if (cfg_.ws_enabled && !ws_server_upgrade(fd, effective_boot_timeout_ms())) {
+                telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+                ink::win32::close_socket(fd);
+                err_out = "PpComm: WebSocket server handshake failed";
+                return false;
+            }
             upstream_fd_ = fd;
             break;
         }
@@ -4107,6 +4123,11 @@ private:
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
         set_socket_opts(fd);
+        if (cfg_.ws_enabled && !ws_client_upgrade(fd, host, port, cfg_.timeout_ms)) {
+            telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
+            ink::win32::close_socket(fd);
+            return false;
+        }
         downstream_fd_ = fd;
         shutdown_sent_ = false;
 
@@ -4261,6 +4282,110 @@ private:
     sockaddr_in udp_peer_addr_{};
     PpUdpFecReassembler udp_reassembler_{16u};
     PpSeqDedupRing act_dedup_{1024u};
+    mutable std::mutex ws_states_mu_;
+    std::unordered_map<socket_t, std::shared_ptr<ink::ws::WsConnState>> ws_states_;
+
+    void ws_register(socket_t fd, bool is_client) {
+        auto st = std::make_shared<ink::ws::WsConnState>();
+        st->is_client = is_client;
+        std::lock_guard<std::mutex> lk(ws_states_mu_);
+        ws_states_[fd] = std::move(st);
+    }
+
+    void ws_unregister(socket_t fd) {
+        std::lock_guard<std::mutex> lk(ws_states_mu_);
+        ws_states_.erase(fd);
+    }
+
+    std::shared_ptr<ink::ws::WsConnState> ws_get(socket_t fd) const {
+        std::lock_guard<std::mutex> lk(ws_states_mu_);
+        auto it = ws_states_.find(fd);
+        return (it != ws_states_.end()) ? it->second : nullptr;
+    }
+
+    bool ws_has_buffered_data(socket_t fd) const {
+        if (!cfg_.ws_enabled || fd == kInvalidSocket) return false;
+        auto st = ws_get(fd);
+        return st && st->buffered_bytes() > 0u;
+    }
+
+    bool ws_client_upgrade(socket_t fd, const std::string& host, int port, int timeout_ms) {
+        const bool has_deadline = (timeout_ms > 0);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, timeout_ms));
+        auto send_fn = [&](const void* buf, size_t n) {
+            int rem = has_deadline ? remaining_ms(deadline) : -1;
+            if (has_deadline && rem <= 0) return false;
+            return raw_send_exact_timeout(fd, buf, n, rem);
+        };
+        auto recv_fn = [&](void* buf, size_t n) {
+            int rem = has_deadline ? remaining_ms(deadline) : -1;
+            if (has_deadline && rem <= 0) return false;
+            return raw_recv_exact_timeout(fd, buf, n, rem);
+        };
+        if (!ink::ws::client_handshake(send_fn, recv_fn, host, port, "/warplink/pp")) {
+            return false;
+        }
+        ws_register(fd, true);
+        return true;
+    }
+
+    bool ws_server_upgrade(socket_t fd, int timeout_ms) {
+        const bool has_deadline = (timeout_ms > 0);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, timeout_ms));
+        auto send_fn = [&](const void* buf, size_t n) {
+            int rem = has_deadline ? remaining_ms(deadline) : -1;
+            if (has_deadline && rem <= 0) return false;
+            return raw_send_exact_timeout(fd, buf, n, rem);
+        };
+        auto recv_fn = [&](void* buf, size_t n) {
+            int rem = has_deadline ? remaining_ms(deadline) : -1;
+            if (has_deadline && rem <= 0) return false;
+            return raw_recv_exact_timeout(fd, buf, n, rem);
+        };
+        if (!ink::ws::server_handshake(send_fn, recv_fn)) {
+            return false;
+        }
+        ws_register(fd, false);
+        return true;
+    }
+
+    ink::ws::PumpResult ws_pump_one_frame(socket_t fd, int timeout_ms) {
+        auto st = ws_get(fd);
+        if (!st) return ink::ws::PumpResult::Closed;
+        const bool has_deadline = (timeout_ms > 0);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, timeout_ms));
+        auto send_fn = [&](const void* p, size_t len) {
+            int rem = has_deadline ? remaining_ms(deadline) : -1;
+            if (has_deadline && rem <= 0) return false;
+            return raw_send_exact_timeout(fd, p, len, rem);
+        };
+        auto recv_fn = [&](void* p, size_t len) {
+            int rem = has_deadline ? remaining_ms(deadline) : -1;
+            if (has_deadline && rem <= 0) return false;
+            return raw_recv_exact_timeout(fd, p, len, rem);
+        };
+        return ink::ws::pump_one_frame(send_fn, recv_fn, *st);
+    }
+
+    bool ws_primary_has_pending_control_frame(bool& closed_out) {
+        closed_out = false;
+        if (upstream_fd_ == kInvalidSocket) return false;
+        auto st = ws_get(upstream_fd_);
+        if (!st) return false;
+        while (st->buffered_bytes() < sizeof(PpFrameHeader) && wait_fd(upstream_fd_, false, 0)) {
+            const auto pr = ws_pump_one_frame(upstream_fd_, cfg_.timeout_ms);
+            if (pr == ink::ws::PumpResult::Closed) {
+                closed_out = true;
+                return false;
+            }
+        }
+        if (st->buffered_bytes() < sizeof(PpFrameHeader)) return false;
+        PpFrameHeader peek_fh{};
+        std::memcpy(&peek_fh, st->buffered_data(), sizeof(peek_fh));
+        if (peek_fh.magic != kPpMagic || peek_fh.version != kPpProtocolVersion) return false;
+        return peek_fh.msg_type != static_cast<uint16_t>(PpMsgType::PP_MSG_ACTIVATIONS) &&
+               peek_fh.msg_type != static_cast<uint16_t>(PpMsgType::PP_MSG_BATCH_ACTIVATIONS);
+    }
 
     bool dedup_active() const {
         return !hedge_upstream_fds_.empty() || udp_rx_fd_ != kInvalidSocket;
@@ -4460,6 +4585,7 @@ private:
     bool promote_hedge_upstream_on_primary_eof() {
         if (hedge_upstream_fds_.empty()) return false;
         if (upstream_fd_ != kInvalidSocket) {
+            ws_unregister(upstream_fd_);
             ink::win32::close_socket(upstream_fd_);
         }
         upstream_fd_ = hedge_upstream_fds_.front();
@@ -4474,7 +4600,10 @@ private:
 
     void connect_hedge_peers_best_effort(uint32_t local_cap, int connect_tmo_ms) {
         for (auto& hfd : hedge_downstream_fds_) {
-            if (hfd != kInvalidSocket) ink::win32::close_socket(hfd);
+            if (hfd != kInvalidSocket) {
+                ws_unregister(hfd);
+                ink::win32::close_socket(hfd);
+            }
         }
         hedge_downstream_fds_.clear();
         const int tmo = std::max(50, connect_tmo_ms);
@@ -4483,6 +4612,10 @@ private:
             socket_t fd = try_connect_once(ep.host, ep.port);
             if (fd == kInvalidSocket) continue;
             set_socket_opts(fd);
+            if (cfg_.ws_enabled && !ws_client_upgrade(fd, ep.host, ep.port, tmo)) {
+                ink::win32::close_socket(fd);
+                continue;
+            }
             const uint32_t hcap = local_cap | kPpFrameCapHedgePath;
             PpFrameHeader fh{};
             PpHandshakeAck ack{};
@@ -4493,6 +4626,7 @@ private:
                 fh.payload_bytes < sizeof(PpHandshakeAck) ||
                 !recv_exact_timeout(fd, &ack, sizeof(ack), tmo) ||
                 ack.status != static_cast<uint32_t>(PpHandshakeStatus::Ok)) {
+                ws_unregister(fd);
                 ink::win32::close_socket(fd);
                 continue;
             }
@@ -4500,6 +4634,7 @@ private:
             if (extra > 0u) {
                 std::vector<uint8_t> drain(extra);
                 if (!recv_exact_timeout(fd, drain.data(), extra, tmo)) {
+                    ws_unregister(fd);
                     ink::win32::close_socket(fd);
                     continue;
                 }
@@ -4513,6 +4648,10 @@ private:
         socket_t fd = ::accept(listen_fd_, nullptr, nullptr);
         if (fd == kInvalidSocket) return;
         set_socket_opts(fd);
+        if (cfg_.ws_enabled && !ws_server_upgrade(fd, cfg_.timeout_ms)) {
+            ink::win32::close_socket(fd);
+            return;
+        }
         PpFrameHeader fh{};
         PpHandshakeInfo up_hs{};
         if (!recv_exact_timeout(fd, &fh, sizeof(fh), cfg_.timeout_ms) ||
@@ -4521,6 +4660,7 @@ private:
             fh.payload_bytes != sizeof(PpHandshakeInfo) ||
             (fh.reserved & kPpFrameCapHedgePath) == 0u ||
             !recv_exact_timeout(fd, &up_hs, sizeof(up_hs), cfg_.timeout_ms)) {
+            ws_unregister(fd);
             ink::win32::close_socket(fd);
             return;
         }
@@ -4541,6 +4681,7 @@ private:
         const uint32_t ack_cap = static_cast<uint32_t>(upstream_wire_quant_.load(std::memory_order_acquire)) & kPpFrameCapWireQuantMask;
         if (!send_frame_with_reserved(fd, PpMsgType::PP_MSG_HANDSHAKE_ACK, &ack, sizeof(ack), cfg_.timeout_ms, ack_cap) ||
             st != PpHandshakeStatus::Ok) {
+            ws_unregister(fd);
             ink::win32::close_socket(fd);
             return;
         }
@@ -4550,6 +4691,7 @@ private:
     void remove_hedge_upstream_fd(socket_t fd) {
         for (auto it = hedge_upstream_fds_.begin(); it != hedge_upstream_fds_.end(); ++it) {
             if (*it == fd) {
+                ws_unregister(*it);
                 ink::win32::close_socket(*it);
                 hedge_upstream_fds_.erase(it);
                 return;
@@ -4572,68 +4714,106 @@ private:
         from_hedge = false;
         from_udp = false;
         from_listen = false;
-        if (tcp_has_pending_control_frame(upstream_fd_)) {
-            ready_fd = upstream_fd_;
+        const bool has_deadline = (timeout_ms >= 0);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(0, timeout_ms));
+
+        for (;;) {
+            if (cfg_.ws_enabled) {
+                bool primary_closed = false;
+                if (ws_primary_has_pending_control_frame(primary_closed) || primary_closed) {
+                    ready_fd = upstream_fd_;
+                    return true;
+                }
+                for (socket_t hfd : hedge_upstream_fds_) {
+                    if (ws_has_buffered_data(hfd)) {
+                        ready_fd = hfd;
+                        from_hedge = true;
+                        return true;
+                    }
+                }
+                if (ws_has_buffered_data(upstream_fd_)) {
+                    ready_fd = upstream_fd_;
+                    return true;
+                }
+            } else if (tcp_has_pending_control_frame(upstream_fd_)) {
+                ready_fd = upstream_fd_;
+                return true;
+            }
+
+            struct PollEntry {
+                socket_t fd;
+                int kind;
+            };
+            std::vector<PollEntry> entries;
+            entries.reserve(3u + hedge_upstream_fds_.size());
+            if (udp_rx_fd_ != kInvalidSocket) entries.push_back({udp_rx_fd_, 2});
+            for (socket_t hfd : hedge_upstream_fds_) {
+                if (hfd != kInvalidSocket) entries.push_back({hfd, 1});
+            }
+            if (upstream_fd_ != kInvalidSocket) entries.push_back({upstream_fd_, 0});
+            if (listen_fd_ != kInvalidSocket) entries.push_back({listen_fd_, 3});
+            if (entries.empty()) return false;
+
+            int wait_ms = -1;
+            if (has_deadline) {
+                wait_ms = (timeout_ms == 0) ? 0 : remaining_ms(deadline);
+                if (timeout_ms > 0 && wait_ms <= 0) return false;
+            }
+
+            socket_t cand_fd = kInvalidSocket;
+            int cand_kind = -1;
+#ifdef _WIN32
+            std::vector<WSAPOLLFD> pfds(entries.size());
+            for (size_t i = 0; i < entries.size(); ++i) {
+                pfds[i].fd = entries[i].fd;
+                pfds[i].events = POLLRDNORM;
+                pfds[i].revents = 0;
+            }
+            int r = ::WSAPoll(pfds.data(), static_cast<ULONG>(pfds.size()), wait_ms);
+            if (r <= 0) return false;
+            for (size_t i = 0; i < entries.size(); ++i) {
+                if ((pfds[i].revents & (POLLRDNORM | POLLHUP | POLLERR)) != 0) {
+                    cand_fd = entries[i].fd;
+                    cand_kind = entries[i].kind;
+                    break;
+                }
+            }
+#else
+            std::vector<pollfd> pfds(entries.size());
+            for (size_t i = 0; i < entries.size(); ++i) {
+                pfds[i].fd = entries[i].fd;
+                pfds[i].events = POLLIN;
+                pfds[i].revents = 0;
+            }
+            int r = 0;
+            for (;;) {
+                r = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), wait_ms);
+                if (r < 0 && errno == EINTR) continue;
+                break;
+            }
+            if (r <= 0) return false;
+            for (size_t i = 0; i < entries.size(); ++i) {
+                if ((pfds[i].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0) {
+                    cand_fd = entries[i].fd;
+                    cand_kind = entries[i].kind;
+                    break;
+                }
+            }
+#endif
+            if (cand_fd == kInvalidSocket) return false;
+            if (cfg_.ws_enabled && (cand_kind == 0 || cand_kind == 1)) {
+                const auto pr = ws_pump_one_frame(cand_fd, cfg_.timeout_ms);
+                if (pr == ink::ws::PumpResult::ControlOnly) {
+                    if (timeout_ms == 0) return false;
+                    continue;
+                }
+            }
+            ready_fd = cand_fd;
+            from_hedge = (cand_kind == 1);
+            from_udp = (cand_kind == 2);
+            from_listen = (cand_kind == 3);
             return true;
         }
-        struct PollEntry {
-            socket_t fd;
-            int kind;
-        };
-        std::vector<PollEntry> entries;
-        entries.reserve(3u + hedge_upstream_fds_.size());
-        if (udp_rx_fd_ != kInvalidSocket) entries.push_back({udp_rx_fd_, 2});
-        for (socket_t hfd : hedge_upstream_fds_) {
-            if (hfd != kInvalidSocket) entries.push_back({hfd, 1});
-        }
-        if (upstream_fd_ != kInvalidSocket) entries.push_back({upstream_fd_, 0});
-        if (listen_fd_ != kInvalidSocket) entries.push_back({listen_fd_, 3});
-        if (entries.empty()) return false;
-
-#ifdef _WIN32
-        std::vector<WSAPOLLFD> pfds(entries.size());
-        for (size_t i = 0; i < entries.size(); ++i) {
-            pfds[i].fd = entries[i].fd;
-            pfds[i].events = POLLRDNORM;
-            pfds[i].revents = 0;
-        }
-        int r = ::WSAPoll(pfds.data(), static_cast<ULONG>(pfds.size()), timeout_ms);
-        if (r <= 0) return false;
-        for (size_t i = 0; i < entries.size(); ++i) {
-            if ((pfds[i].revents & (POLLRDNORM | POLLHUP | POLLERR)) != 0) {
-                ready_fd = entries[i].fd;
-                from_hedge = (entries[i].kind == 1);
-                from_udp = (entries[i].kind == 2);
-                from_listen = (entries[i].kind == 3);
-                return true;
-            }
-        }
-        return false;
-#else
-        std::vector<pollfd> pfds(entries.size());
-        for (size_t i = 0; i < entries.size(); ++i) {
-            pfds[i].fd = entries[i].fd;
-            pfds[i].events = POLLIN;
-            pfds[i].revents = 0;
-        }
-        int r = 0;
-        for (;;) {
-            r = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), timeout_ms);
-            if (r < 0 && errno == EINTR) continue;
-            break;
-        }
-        if (r <= 0) return false;
-        for (size_t i = 0; i < entries.size(); ++i) {
-            if ((pfds[i].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0) {
-                ready_fd = entries[i].fd;
-                from_hedge = (entries[i].kind == 1);
-                from_udp = (entries[i].kind == 2);
-                from_listen = (entries[i].kind == 3);
-                return true;
-            }
-        }
-        return false;
-#endif
     }
 
     uint64_t peer_downstream_free_mem_ = 0;
@@ -4686,6 +4866,7 @@ private:
 
     void close_upstream() {
         if (upstream_fd_ != kInvalidSocket) {
+            ws_unregister(upstream_fd_);
             ink::win32::close_socket(upstream_fd_);
             upstream_fd_ = kInvalidSocket;
         }
@@ -4693,6 +4874,7 @@ private:
 
     void close_downstream() {
         if (downstream_fd_ != kInvalidSocket) {
+            ws_unregister(downstream_fd_);
             ink::win32::close_socket(downstream_fd_);
             downstream_fd_ = kInvalidSocket;
         }
@@ -4766,7 +4948,7 @@ private:
         return fd;
     }
 
-    bool send_exact_timeout(socket_t fd, const void* buf, size_t n, int timeout_ms) {
+    bool raw_send_exact_timeout(socket_t fd, const void* buf, size_t n, int timeout_ms) {
         const auto* p = static_cast<const uint8_t*>(buf);
         size_t sent = 0;
         const bool has_deadline = (timeout_ms > 0);
@@ -4810,7 +4992,7 @@ private:
         return true;
     }
 
-    bool recv_exact_timeout(socket_t fd, void* buf, size_t n, int timeout_ms) {
+    bool raw_recv_exact_timeout(socket_t fd, void* buf, size_t n, int timeout_ms) {
         auto* p = static_cast<uint8_t*>(buf);
         size_t got = 0;
         const bool has_deadline = (timeout_ms > 0);
@@ -4848,6 +5030,43 @@ private:
             telemetry_.bytes_recv.fetch_add((uint64_t)r, std::memory_order_relaxed);
         }
         return true;
+    }
+
+    bool send_exact_timeout(socket_t fd, const void* buf, size_t n, int timeout_ms) {
+        if (!cfg_.ws_enabled) {
+            return raw_send_exact_timeout(fd, buf, n, timeout_ms);
+        }
+        auto st = ws_get(fd);
+        if (!st) return false;
+        const bool has_deadline = (timeout_ms > 0);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, timeout_ms));
+        auto send_fn = [&](const void* p, size_t len) {
+            int rem = has_deadline ? remaining_ms(deadline) : -1;
+            if (has_deadline && rem <= 0) return false;
+            return raw_send_exact_timeout(fd, p, len, rem);
+        };
+        return ink::ws::send_binary_frame(send_fn, buf, n, *st);
+    }
+
+    bool recv_exact_timeout(socket_t fd, void* buf, size_t n, int timeout_ms) {
+        if (!cfg_.ws_enabled) {
+            return raw_recv_exact_timeout(fd, buf, n, timeout_ms);
+        }
+        auto st = ws_get(fd);
+        if (!st) return false;
+        const bool has_deadline = (timeout_ms > 0);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, timeout_ms));
+        auto send_fn = [&](const void* p, size_t len) {
+            int rem = has_deadline ? remaining_ms(deadline) : -1;
+            if (has_deadline && rem <= 0) return false;
+            return raw_send_exact_timeout(fd, p, len, rem);
+        };
+        auto recv_fn = [&](void* p, size_t len) {
+            int rem = has_deadline ? remaining_ms(deadline) : -1;
+            if (has_deadline && rem <= 0) return false;
+            return raw_recv_exact_timeout(fd, p, len, rem);
+        };
+        return ink::ws::recv_binary_bytes(send_fn, recv_fn, buf, n, *st);
     }
 
     bool send_frame_with_reserved(socket_t fd, PpMsgType type, const void* payload, uint32_t payload_bytes, int timeout_ms, uint32_t reserved) {
