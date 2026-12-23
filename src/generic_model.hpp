@@ -40,6 +40,7 @@
 #include "ngram_drafter.hpp"
 #include "plugin_loader.hpp"
 #include "pp_comm.hpp"
+#include "pp_wan_scheduler.hpp"
 #include "prefix_cache.hpp"
 #include "runtime_profile.hpp"
 #include "sampling.hpp"
@@ -888,6 +889,8 @@ public:
     std::string export_expert_profile_path;
 
     PpConfig pp_cfg;
+    PpWanSchedulerConfig pp_wan_cfg;
+    PpWanTelemetry pp_wan_telemetry;
     std::unique_ptr<PpComm> pp_comm;
     int pp_layer_start = 0;
     int pp_layer_end = -1;
@@ -1262,8 +1265,8 @@ public:
         pp_slot_needs_replay_.clear();
         pp_bytes_per_layer_ = pp_estimate_bytes_per_layer_unlocked();
         if (pp_cfg.enabled()) {
-            if (!draft_model_path.empty() || spec_ngram || draft_k > 0) {
-                throw std::runtime_error("PP mode does not yet support speculative decoding (--draft-model / --spec-ngram / --draft-k)");
+            if (pp_cfg.role != PpRole::Head && (!draft_model_path.empty() || spec_ngram || draft_k > 0)) {
+                throw std::runtime_error("PP worker/tail stages do not load speculative drafters; configure drafters on --pp-role head");
             }
             if (cfg.ple_dim > 0) {
                 throw std::runtime_error("PP mode does not yet support Gemma-4 per-layer embeddings (PLE)");
@@ -1806,6 +1809,10 @@ public:
                 continue;
             }
             if (mt == PpMsgType::PP_MSG_ROLLBACK_SLOT) {
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    pp_rollback_slot_state_unlocked(rb.slot_id, rb.new_pos);
+                }
                 if (pp_cfg.role == PpRole::Worker) {
                     (void)pp_comm->send_rollback_slot(rb.slot_id, rb.new_pos, rb.req_seq);
                 }
@@ -1898,7 +1905,8 @@ public:
                 const bool want_logits = (batch.hdr.flags & kPpActFlagWantLogits) != 0u;
                 const bool tail_sample = (batch.hdr.flags & kPpActFlagTailSample) != 0u;
                 const int B = batch.hdr.batch_size;
-                bool valid = (B >= 1 && B <= max_slots && B <= kPpMaxBatchSize &&
+                const int max_batch_rows = std::max(max_slots, std::max(max_batch_tokens, 16));
+                bool valid = (B >= 1 && B <= max_batch_rows && B <= kPpMaxBatchSize &&
                               batch.hdr.num_streams == 1u &&
                               batch.hdr.hidden_dim == (uint32_t)cfg.hidden_size &&
                               (int)batch.slot_ids.size() == B &&
@@ -2310,6 +2318,71 @@ public:
 
     void forward_verify_greedy(const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens, int slot_id = 0) {
         std::lock_guard<std::mutex> lk(mu_);
+        if (T <= 0) return;
+        if (pp_comm && pp_cfg.role == PpRole::Head) {
+            pp_replay_slot_if_needed_unlocked(slot_id, start_pos);
+        }
+        if (pp_comm && pp_cfg.role == PpRole::Head && !pp_comm->is_failed_over()) {
+            const int draft_k_in = T - 1;
+            const bool use_spec_batch =
+                pp_wan_cfg.effective_spec_batch(true, true) && T <= kPpMaxBatchSize;
+            if (!use_spec_batch) {
+                for (int t = 0; t < T; ++t) {
+                    h_out_tokens[t] = forward_and_greedy_unlocked(h_tokens + t, 1, start_pos + t, slot_id);
+                }
+                const auto outcome = verify_pp_spec_greedy(start_pos, h_tokens + 1, draft_k_in, h_out_tokens);
+                if (outcome.needs_rollback) {
+                    pp_rollback_slot_state_unlocked(slot_id, outcome.rollback_pos);
+                    (void)pp_comm->send_rollback_slot(slot_id, outcome.rollback_pos, ++pp_req_seq);
+                }
+                return;
+            }
+            const auto pack = pack_pp_spec_batch(slot_id, start_pos, h_tokens[0], h_tokens + 1, draft_k_in);
+            pp_record_slot_tokens_unlocked(slot_id, start_pos, pack.tokens.data(), T);
+            forward_core_range(pack.tokens.data(), nullptr, pack.slot_ids.data(), pack.positions.data(), T,
+                               nullptr, 0, pp_layer_start, pp_layer_end, true, false, &pp_act_buf_);
+            PpBatchTokenReturnHeader th{};
+            std::vector<int32_t> toks;
+            const uint64_t seq = ++pp_req_seq;
+            const bool ok =
+                pp_comm->send_batch_activations(seq, T, pack.slot_ids.data(), pack.positions.data(), 0u, pp_act_buf_.data()) &&
+                pp_comm->recv_batch_token_return(th, toks) &&
+                th.req_seq == seq && th.batch_size == T && static_cast<int>(toks.size()) == T;
+            if (ok) {
+                std::memcpy(h_out_tokens, toks.data(), static_cast<size_t>(T) * sizeof(int32_t));
+                const auto outcome = verify_pp_spec_greedy(start_pos, h_tokens + 1, draft_k_in, h_out_tokens);
+                pp_wan_telemetry.record_spec_round(draft_k_in, outcome.accepted, outcome.needs_rollback);
+                if (outcome.needs_rollback) {
+                    pp_rollback_slot_state_unlocked(slot_id, outcome.rollback_pos);
+                    (void)pp_comm->send_rollback_slot(slot_id, outcome.rollback_pos, ++pp_req_seq);
+                }
+                return;
+            }
+            PpDownstreamFailedHeader df{};
+            if (pp_comm->wait_for_downstream_failed(df) && try_pp_rebalance_on_head_unlocked(df.failed_stage_rank)) {
+                if (!pp_comm->is_failed_over()) {
+                    pp_rollback_slot_state_unlocked(slot_id, start_pos);
+                    pp_replay_slot_if_needed_unlocked(slot_id, start_pos);
+                    for (int t = 0; t < T; ++t) {
+                        h_out_tokens[t] = forward_and_greedy_unlocked(h_tokens + t, 1, start_pos + t, slot_id);
+                    }
+                    const auto outcome = verify_pp_spec_greedy(start_pos, h_tokens + 1, draft_k_in, h_out_tokens);
+                    if (outcome.needs_rollback) {
+                        pp_rollback_slot_state_unlocked(slot_id, outcome.rollback_pos);
+                        (void)pp_comm->send_rollback_slot(slot_id, outcome.rollback_pos, ++pp_req_seq);
+                    }
+                    return;
+                }
+                pp_rollback_slot_state_unlocked(slot_id, start_pos);
+                pp_replay_slot_local_unlocked(slot_id);
+            } else if (pp_cfg.local_fallback) {
+                pp_mark_head_local_fallback_unlocked(slot_id);
+                pp_rollback_slot_state_unlocked(slot_id, start_pos);
+                pp_replay_slot_local_unlocked(slot_id);
+            } else {
+                throw std::runtime_error("PP downstream speculative greedy verify handoff failed");
+            }
+        }
         std::vector<int32_t> slots((size_t)T, slot_id), pos((size_t)T);
         std::vector<int> rows((size_t)T);
         for (int t = 0; t < T; ++t) { pos[(size_t)t] = start_pos + t; rows[(size_t)t] = t; }
@@ -2329,6 +2402,112 @@ public:
         const DryRepetitionTracker* dry_tracker = nullptr,
         int slot_id = 0) {
         std::lock_guard<std::mutex> lk(mu_);
+        if (T <= 0) return SpecVerifyResult{};
+        if (pp_comm && pp_cfg.role == PpRole::Head) {
+            pp_replay_slot_if_needed_unlocked(slot_id, start_pos);
+        }
+        if (pp_comm && pp_cfg.role == PpRole::Head && !pp_comm->is_failed_over()) {
+            const int draft_k_in = T - 1;
+            const auto pack = pack_pp_spec_batch(slot_id, start_pos, h_tokens[0], h_tokens + 1, draft_k_in);
+            std::vector<float> pp_logits;
+            bool ok = false;
+            const bool use_spec_batch =
+                pp_wan_cfg.effective_spec_batch(true, true) && T <= kPpMaxBatchSize;
+            if (use_spec_batch) {
+                pp_record_slot_tokens_unlocked(slot_id, start_pos, pack.tokens.data(), T);
+                forward_core_range(pack.tokens.data(), nullptr, pack.slot_ids.data(), pack.positions.data(), T,
+                                   nullptr, 0, pp_layer_start, pp_layer_end, true, false, &pp_act_buf_);
+                PpBatchLogitsReturnHeader lh{};
+                const uint64_t seq = ++pp_req_seq;
+                ok = pp_comm->send_batch_activations(
+                         seq, T, pack.slot_ids.data(), pack.positions.data(), kPpActFlagWantLogits, pp_act_buf_.data()) &&
+                     pp_comm->recv_batch_logits_return(lh, pp_logits) &&
+                     lh.req_seq == seq && lh.batch_size == T && lh.vocab_size == static_cast<uint32_t>(cfg.vocab_size) &&
+                     pp_logits.size() == static_cast<size_t>(T) * static_cast<size_t>(cfg.vocab_size);
+            } else {
+                pp_logits.resize(static_cast<size_t>(T) * static_cast<size_t>(cfg.vocab_size));
+                std::vector<float> row;
+                for (int t = 0; t < T; ++t) {
+                    forward_logits_unlocked(h_tokens + t, 1, start_pos + t, row, slot_id);
+                    std::memcpy(pp_logits.data() + static_cast<size_t>(t) * static_cast<size_t>(cfg.vocab_size),
+                                row.data(), static_cast<size_t>(cfg.vocab_size) * sizeof(float));
+                }
+                ok = true;
+            }
+            if (ok) {
+                const float* verify_logits = pp_logits.data();
+                std::vector<float> compact_logits;
+                if (cfg.n_vocab_tokens < cfg.vocab_size) {
+                    compact_logits.resize(static_cast<size_t>(T) * static_cast<size_t>(cfg.n_vocab_tokens));
+                    for (int t = 0; t < T; ++t) {
+                        std::memcpy(compact_logits.data() + static_cast<size_t>(t) * static_cast<size_t>(cfg.n_vocab_tokens),
+                                    pp_logits.data() + static_cast<size_t>(t) * static_cast<size_t>(cfg.vocab_size),
+                                    static_cast<size_t>(cfg.n_vocab_tokens) * sizeof(float));
+                    }
+                    verify_logits = compact_logits.data();
+                }
+                const auto outcome = verify_pp_spec_sampled(
+                    start_pos, h_tokens + 1, draft_k_in, verify_logits, cfg.n_vocab_tokens,
+                    temp, top_p, rng, cfg.final_logit_softcapping,
+                    draft_dists, think_tracker, top_k, min_p, dry_tracker);
+                if (use_spec_batch) {
+                    pp_wan_telemetry.record_spec_round(draft_k_in, outcome.accepted, outcome.needs_rollback);
+                }
+                if (outcome.needs_rollback) {
+                    pp_rollback_slot_state_unlocked(slot_id, outcome.rollback_pos);
+                    (void)pp_comm->send_rollback_slot(slot_id, outcome.rollback_pos, ++pp_req_seq);
+                }
+                SpecVerifyResult sr{};
+                sr.accepted = outcome.accepted;
+                sr.next_token = outcome.next_token;
+                return sr;
+            }
+            PpDownstreamFailedHeader df{};
+            if (pp_comm->wait_for_downstream_failed(df) && try_pp_rebalance_on_head_unlocked(df.failed_stage_rank)) {
+                pp_rollback_slot_state_unlocked(slot_id, start_pos);
+                if (!pp_comm->is_failed_over()) {
+                    pp_replay_slot_if_needed_unlocked(slot_id, start_pos);
+                    pp_logits.resize(static_cast<size_t>(T) * static_cast<size_t>(cfg.vocab_size));
+                    std::vector<float> row;
+                    for (int t = 0; t < T; ++t) {
+                        forward_logits_unlocked(h_tokens + t, 1, start_pos + t, row, slot_id);
+                        std::memcpy(pp_logits.data() + static_cast<size_t>(t) * static_cast<size_t>(cfg.vocab_size),
+                                    row.data(), static_cast<size_t>(cfg.vocab_size) * sizeof(float));
+                    }
+                    std::vector<float> compact_retry;
+                    const float* retry_logits = pp_logits.data();
+                    if (cfg.n_vocab_tokens < cfg.vocab_size) {
+                        compact_retry.resize(static_cast<size_t>(T) * static_cast<size_t>(cfg.n_vocab_tokens));
+                        for (int t = 0; t < T; ++t) {
+                            std::memcpy(
+                                compact_retry.data() + static_cast<size_t>(t) * static_cast<size_t>(cfg.n_vocab_tokens),
+                                pp_logits.data() + static_cast<size_t>(t) * static_cast<size_t>(cfg.vocab_size),
+                                static_cast<size_t>(cfg.n_vocab_tokens) * sizeof(float));
+                        }
+                        retry_logits = compact_retry.data();
+                    }
+                    const auto outcome = verify_pp_spec_sampled(
+                        start_pos, h_tokens + 1, draft_k_in, retry_logits, cfg.n_vocab_tokens,
+                        temp, top_p, rng, cfg.final_logit_softcapping,
+                        draft_dists, think_tracker, top_k, min_p, dry_tracker);
+                    if (outcome.needs_rollback) {
+                        pp_rollback_slot_state_unlocked(slot_id, outcome.rollback_pos);
+                        (void)pp_comm->send_rollback_slot(slot_id, outcome.rollback_pos, ++pp_req_seq);
+                    }
+                    SpecVerifyResult sr{};
+                    sr.accepted = outcome.accepted;
+                    sr.next_token = outcome.next_token;
+                    return sr;
+                }
+                pp_replay_slot_local_unlocked(slot_id);
+            } else if (pp_cfg.local_fallback) {
+                pp_mark_head_local_fallback_unlocked(slot_id);
+                pp_rollback_slot_state_unlocked(slot_id, start_pos);
+                pp_replay_slot_local_unlocked(slot_id);
+            } else {
+                throw std::runtime_error("PP downstream speculative sampled verify handoff failed");
+            }
+        }
         std::vector<int32_t> slots((size_t)T, slot_id), pos((size_t)T);
         std::vector<int> rows((size_t)T);
         for (int t = 0; t < T; ++t) { pos[(size_t)t] = start_pos + t; rows[(size_t)t] = t; }
@@ -2353,7 +2532,95 @@ public:
     void forward_batch_verify_greedy(const int32_t* h_tokens_flat, const int32_t* h_slots,
                                      const int32_t* h_positions, int B, int L, int32_t* h_out_flat) {
         std::lock_guard<std::mutex> lk(mu_);
+        if (B <= 0 || L <= 0) return;
         const int total = B * L;
+        if (pp_comm && pp_cfg.role == PpRole::Head) {
+            for (int b = 0; b < B; ++b) pp_replay_slot_if_needed_unlocked(h_slots[b], h_positions[b]);
+        }
+        if (pp_comm && pp_cfg.role == PpRole::Head && !pp_comm->is_failed_over()) {
+            const bool use_spec_batch =
+                pp_wan_cfg.effective_spec_batch(true, true) && total <= kPpMaxBatchSize;
+            if (use_spec_batch) {
+                const auto pack = pack_pp_spec_multi_slot_batch(h_tokens_flat, h_slots, h_positions, B, L);
+                for (int b = 0; b < B; ++b) {
+                    pp_record_slot_tokens_unlocked(h_slots[b], h_positions[b], h_tokens_flat + static_cast<size_t>(b) * L, L);
+                }
+                forward_core_range(pack.tokens.data(), nullptr, pack.slot_ids.data(), pack.positions.data(), total,
+                                   nullptr, 0, pp_layer_start, pp_layer_end, true, false, &pp_act_buf_);
+                PpBatchTokenReturnHeader th{};
+                std::vector<int32_t> toks;
+                const uint64_t seq = ++pp_req_seq;
+                const bool ok =
+                    pp_comm->send_batch_activations(seq, total, pack.slot_ids.data(), pack.positions.data(), 0u, pp_act_buf_.data()) &&
+                    pp_comm->recv_batch_token_return(th, toks) &&
+                    th.req_seq == seq && th.batch_size == total && static_cast<int>(toks.size()) == total;
+                if (ok) {
+                    std::memcpy(h_out_flat, toks.data(), static_cast<size_t>(total) * sizeof(int32_t));
+                    for (int b = 0; b < B; ++b) {
+                        const auto outcome = verify_pp_spec_greedy(
+                            h_positions[b], h_tokens_flat + static_cast<size_t>(b) * L + 1, L - 1,
+                            h_out_flat + static_cast<size_t>(b) * L);
+                        pp_wan_telemetry.record_spec_round(L - 1, outcome.accepted, outcome.needs_rollback);
+                        if (outcome.needs_rollback) {
+                            pp_rollback_slot_state_unlocked(h_slots[b], outcome.rollback_pos);
+                            (void)pp_comm->send_rollback_slot(h_slots[b], outcome.rollback_pos, ++pp_req_seq);
+                        }
+                    }
+                    return;
+                }
+                PpDownstreamFailedHeader df{};
+                if (pp_comm->wait_for_downstream_failed(df) && try_pp_rebalance_on_head_unlocked(df.failed_stage_rank)) {
+                    for (int b = 0; b < B; ++b) pp_rollback_slot_state_unlocked(h_slots[b], h_positions[b]);
+                    if (!pp_comm->is_failed_over()) {
+                        for (int b = 0; b < B; ++b) {
+                            pp_replay_slot_if_needed_unlocked(h_slots[b], h_positions[b]);
+                            for (int j = 0; j < L; ++j) {
+                                h_out_flat[b * L + j] = forward_and_greedy_unlocked(
+                                    h_tokens_flat + static_cast<size_t>(b) * L + j, 1, h_positions[b] + j, h_slots[b]);
+                            }
+                            const auto outcome = verify_pp_spec_greedy(
+                                h_positions[b], h_tokens_flat + static_cast<size_t>(b) * L + 1, L - 1,
+                                h_out_flat + static_cast<size_t>(b) * L);
+                            if (outcome.needs_rollback) {
+                                pp_rollback_slot_state_unlocked(h_slots[b], outcome.rollback_pos);
+                                (void)pp_comm->send_rollback_slot(h_slots[b], outcome.rollback_pos, ++pp_req_seq);
+                            }
+                        }
+                        return;
+                    }
+                    for (int b = 0; b < B; ++b) pp_replay_slot_local_unlocked(h_slots[b]);
+                } else if (pp_cfg.local_fallback) {
+                    std::vector<bool> in_batch(pp_slot_history_.size(), false);
+                    for (int b = 0; b < B; ++b) {
+                        if (h_slots[b] >= 0 && h_slots[b] < static_cast<int>(in_batch.size())) {
+                            in_batch[static_cast<size_t>(h_slots[b])] = true;
+                        }
+                    }
+                    pp_mark_head_local_fallback_unlocked(-1, &in_batch);
+                    for (int b = 0; b < B; ++b) {
+                        pp_rollback_slot_state_unlocked(h_slots[b], h_positions[b]);
+                        pp_replay_slot_local_unlocked(h_slots[b]);
+                    }
+                } else {
+                    throw std::runtime_error("PP downstream batched speculative greedy verify handoff failed");
+                }
+            } else {
+                for (int b = 0; b < B; ++b) {
+                    for (int j = 0; j < L; ++j) {
+                        h_out_flat[b * L + j] = forward_and_greedy_unlocked(
+                            h_tokens_flat + static_cast<size_t>(b) * L + j, 1, h_positions[b] + j, h_slots[b]);
+                    }
+                    const auto outcome = verify_pp_spec_greedy(
+                        h_positions[b], h_tokens_flat + static_cast<size_t>(b) * L + 1, L - 1,
+                        h_out_flat + static_cast<size_t>(b) * L);
+                    if (outcome.needs_rollback) {
+                        pp_rollback_slot_state_unlocked(h_slots[b], outcome.rollback_pos);
+                        (void)pp_comm->send_rollback_slot(h_slots[b], outcome.rollback_pos, ++pp_req_seq);
+                    }
+                }
+                return;
+            }
+        }
         std::vector<int32_t> slots((size_t)total), pos((size_t)total);
         std::vector<int> rows((size_t)total);
         for (int b = 0; b < B; ++b) {
@@ -2380,7 +2647,138 @@ public:
         const float* min_ps = nullptr,
         const DryRepetitionTracker* const* drys = nullptr) {
         std::lock_guard<std::mutex> lk(mu_);
+        if (B <= 0 || L <= 0) return;
         const int total = B * L;
+        if (pp_comm && pp_cfg.role == PpRole::Head) {
+            for (int b = 0; b < B; ++b) pp_replay_slot_if_needed_unlocked(h_slots[b], h_positions[b]);
+        }
+        if (pp_comm && pp_cfg.role == PpRole::Head && !pp_comm->is_failed_over()) {
+            const bool use_spec_batch =
+                pp_wan_cfg.effective_spec_batch(true, true) && total <= kPpMaxBatchSize;
+            std::vector<float> pp_logits;
+            bool ok = false;
+            if (use_spec_batch) {
+                const auto pack = pack_pp_spec_multi_slot_batch(h_tokens_flat, h_slots, h_positions, B, L);
+                for (int b = 0; b < B; ++b) {
+                    pp_record_slot_tokens_unlocked(h_slots[b], h_positions[b], h_tokens_flat + static_cast<size_t>(b) * L, L);
+                }
+                forward_core_range(pack.tokens.data(), nullptr, pack.slot_ids.data(), pack.positions.data(), total,
+                                   nullptr, 0, pp_layer_start, pp_layer_end, true, false, &pp_act_buf_);
+                PpBatchLogitsReturnHeader lh{};
+                const uint64_t seq = ++pp_req_seq;
+                ok = pp_comm->send_batch_activations(
+                         seq, total, pack.slot_ids.data(), pack.positions.data(), kPpActFlagWantLogits, pp_act_buf_.data()) &&
+                     pp_comm->recv_batch_logits_return(lh, pp_logits) &&
+                     lh.req_seq == seq && lh.batch_size == total && lh.vocab_size == static_cast<uint32_t>(cfg.vocab_size) &&
+                     pp_logits.size() == static_cast<size_t>(total) * static_cast<size_t>(cfg.vocab_size);
+            } else {
+                pp_logits.resize(static_cast<size_t>(total) * static_cast<size_t>(cfg.vocab_size));
+                std::vector<float> row;
+                for (int b = 0; b < B; ++b) {
+                    for (int j = 0; j < L; ++j) {
+                        forward_logits_unlocked(h_tokens_flat + static_cast<size_t>(b) * L + j, 1, h_positions[b] + j, row, h_slots[b]);
+                        std::memcpy(pp_logits.data() + static_cast<size_t>(b * L + j) * static_cast<size_t>(cfg.vocab_size),
+                                    row.data(), static_cast<size_t>(cfg.vocab_size) * sizeof(float));
+                    }
+                }
+                ok = true;
+            }
+            if (ok) {
+                std::vector<float> compact_logits;
+                if (cfg.n_vocab_tokens < cfg.vocab_size) {
+                    compact_logits.resize(static_cast<size_t>(L) * static_cast<size_t>(cfg.n_vocab_tokens));
+                }
+                for (int b = 0; b < B; ++b) {
+                    const float* bl = pp_logits.data() + static_cast<size_t>(b) * L * static_cast<size_t>(cfg.vocab_size);
+                    if (cfg.n_vocab_tokens < cfg.vocab_size) {
+                        for (int j = 0; j < L; ++j) {
+                            std::memcpy(compact_logits.data() + static_cast<size_t>(j) * static_cast<size_t>(cfg.n_vocab_tokens),
+                                        bl + static_cast<size_t>(j) * static_cast<size_t>(cfg.vocab_size),
+                                        static_cast<size_t>(cfg.n_vocab_tokens) * sizeof(float));
+                        }
+                        bl = compact_logits.data();
+                    }
+                    const auto outcome = verify_pp_spec_sampled(
+                        h_positions[b], h_tokens_flat + static_cast<size_t>(b) * L + 1, L - 1,
+                        bl, cfg.n_vocab_tokens,
+                        temps[b], top_ps[b], *rngs[b], cfg.final_logit_softcapping,
+                        draft_dists ? draft_dists[b] : nullptr,
+                        thinks ? thinks[b] : nullptr,
+                        top_ks ? top_ks[b] : 0,
+                        min_ps ? min_ps[b] : 0.0f,
+                        drys ? drys[b] : nullptr);
+                    if (use_spec_batch) {
+                        pp_wan_telemetry.record_spec_round(L - 1, outcome.accepted, outcome.needs_rollback);
+                    }
+                    if (outcome.needs_rollback) {
+                        pp_rollback_slot_state_unlocked(h_slots[b], outcome.rollback_pos);
+                        (void)pp_comm->send_rollback_slot(h_slots[b], outcome.rollback_pos, ++pp_req_seq);
+                    }
+                    out_results[b].accepted = outcome.accepted;
+                    out_results[b].next_token = outcome.next_token;
+                }
+                return;
+            }
+            PpDownstreamFailedHeader df{};
+            if (pp_comm->wait_for_downstream_failed(df) && try_pp_rebalance_on_head_unlocked(df.failed_stage_rank)) {
+                for (int b = 0; b < B; ++b) pp_rollback_slot_state_unlocked(h_slots[b], h_positions[b]);
+                if (!pp_comm->is_failed_over()) {
+                    pp_logits.resize(static_cast<size_t>(total) * static_cast<size_t>(cfg.vocab_size));
+                    std::vector<float> row;
+                    for (int b = 0; b < B; ++b) {
+                        pp_replay_slot_if_needed_unlocked(h_slots[b], h_positions[b]);
+                        for (int j = 0; j < L; ++j) {
+                            forward_logits_unlocked(h_tokens_flat + static_cast<size_t>(b) * L + j, 1, h_positions[b] + j, row, h_slots[b]);
+                            std::memcpy(pp_logits.data() + static_cast<size_t>(b * L + j) * static_cast<size_t>(cfg.vocab_size),
+                                        row.data(), static_cast<size_t>(cfg.vocab_size) * sizeof(float));
+                        }
+                        const float* bl = pp_logits.data() + static_cast<size_t>(b) * L * static_cast<size_t>(cfg.vocab_size);
+                        std::vector<float> compact_retry;
+                        if (cfg.n_vocab_tokens < cfg.vocab_size) {
+                            compact_retry.resize(static_cast<size_t>(L) * static_cast<size_t>(cfg.n_vocab_tokens));
+                            for (int j = 0; j < L; ++j) {
+                                std::memcpy(
+                                    compact_retry.data() + static_cast<size_t>(j) * static_cast<size_t>(cfg.n_vocab_tokens),
+                                    bl + static_cast<size_t>(j) * static_cast<size_t>(cfg.vocab_size),
+                                    static_cast<size_t>(cfg.n_vocab_tokens) * sizeof(float));
+                            }
+                            bl = compact_retry.data();
+                        }
+                        const auto outcome = verify_pp_spec_sampled(
+                            h_positions[b], h_tokens_flat + static_cast<size_t>(b) * L + 1, L - 1,
+                            bl, cfg.n_vocab_tokens,
+                            temps[b], top_ps[b], *rngs[b], cfg.final_logit_softcapping,
+                            draft_dists ? draft_dists[b] : nullptr,
+                            thinks ? thinks[b] : nullptr,
+                            top_ks ? top_ks[b] : 0,
+                            min_ps ? min_ps[b] : 0.0f,
+                            drys ? drys[b] : nullptr);
+                        if (outcome.needs_rollback) {
+                            pp_rollback_slot_state_unlocked(h_slots[b], outcome.rollback_pos);
+                            (void)pp_comm->send_rollback_slot(h_slots[b], outcome.rollback_pos, ++pp_req_seq);
+                        }
+                        out_results[b].accepted = outcome.accepted;
+                        out_results[b].next_token = outcome.next_token;
+                    }
+                    return;
+                }
+                for (int b = 0; b < B; ++b) pp_replay_slot_local_unlocked(h_slots[b]);
+            } else if (pp_cfg.local_fallback) {
+                std::vector<bool> in_batch(pp_slot_history_.size(), false);
+                for (int b = 0; b < B; ++b) {
+                    if (h_slots[b] >= 0 && h_slots[b] < static_cast<int>(in_batch.size())) {
+                        in_batch[static_cast<size_t>(h_slots[b])] = true;
+                    }
+                }
+                pp_mark_head_local_fallback_unlocked(-1, &in_batch);
+                for (int b = 0; b < B; ++b) {
+                    pp_rollback_slot_state_unlocked(h_slots[b], h_positions[b]);
+                    pp_replay_slot_local_unlocked(h_slots[b]);
+                }
+            } else {
+                throw std::runtime_error("PP downstream batched speculative sampled verify handoff failed");
+            }
+        }
         std::vector<int32_t> slots((size_t)total), pos((size_t)total);
         std::vector<int> rows((size_t)total);
         for (int b = 0; b < B; ++b) {
@@ -2586,6 +2984,25 @@ private:
         pp_layer_end = le;
         pp_query_mem_unlocked(mem_used, mem_total);
         return true;
+    }
+
+    void pp_rollback_slot_state_unlocked(int slot_id, int new_pos) {
+        if (slot_id < 0 || new_pos < 0) return;
+        if (slot_id < static_cast<int>(pp_slot_history_.size())) {
+            auto& hist = pp_slot_history_[static_cast<size_t>(slot_id)];
+            if (static_cast<int>(hist.size()) > new_pos) {
+                hist.resize(static_cast<size_t>(new_pos));
+            }
+        }
+        if (slot_id < static_cast<int>(slot_history_.size())) {
+            auto& hist = slot_history_[static_cast<size_t>(slot_id)];
+            if (static_cast<int>(hist.size()) > new_pos) {
+                hist.resize(static_cast<size_t>(new_pos));
+            }
+        }
+        if (slot_id == 0 && vk_gpu_kv_len_ > new_pos) {
+            vk_gpu_kv_len_ = new_pos;
+        }
     }
 
     void pp_record_slot_tokens_unlocked(int slot_id, int start_pos, const int32_t* toks, int n) {
@@ -2974,16 +3391,51 @@ private:
                 return;
             }
             for (int b = 0; b < B; ++b) pp_record_slot_tokens_unlocked(h_slots[b], h_positions[b], h_tokens + b, 1);
-            forward_core_range(h_tokens, nullptr, h_slots, h_positions, B, nullptr, 0,
-                               pp_layer_start, pp_layer_end, true, false, &pp_act_buf_);
-            PpBatchTokenReturnHeader th{};
-            std::vector<int32_t> toks;
-            bool ok = pp_comm->send_batch_activations(++pp_req_seq, B, h_slots, h_positions, 0u, pp_act_buf_.data()) &&
-                      pp_comm->recv_batch_token_return(th, toks) &&
-                      th.batch_size == B && (int)toks.size() == B;
-            if (ok) {
-                std::memcpy(h_out_tokens, toks.data(), (size_t)B * sizeof(int32_t));
-                return;
+            const int req_mb = pp_wan_cfg.effective_microbatches(B, true, pp_comm->is_failed_over());
+            const auto mb_plan = plan_pp_microbatches(B, req_mb, true);
+            bool ok = false;
+            if (mb_plan.num_microbatches == 2) {
+                std::vector<uint16_t> mb_act[2];
+                uint64_t mb_seq[2] = {0, 0};
+                ok = execute_pp_microbatch_pipeline(
+                    mb_plan,
+                    [&](int mb_idx, const PpMicrobatchSlice& sl) -> bool {
+                        forward_core_range(
+                            h_tokens + sl.offset, nullptr, h_slots + sl.offset, h_positions + sl.offset,
+                            sl.count, nullptr, 0, pp_layer_start, pp_layer_end, true, false, &mb_act[mb_idx]);
+                        return true;
+                    },
+                    [&](int mb_idx, const PpMicrobatchSlice& sl) -> bool {
+                        mb_seq[mb_idx] = ++pp_req_seq;
+                        return pp_comm->send_batch_activations(
+                            mb_seq[mb_idx], sl.count, h_slots + sl.offset, h_positions + sl.offset,
+                            0u, mb_act[mb_idx].data());
+                    },
+                    [&](int mb_idx, const PpMicrobatchSlice& sl) -> bool {
+                        PpBatchTokenReturnHeader th{};
+                        std::vector<int32_t> toks;
+                        if (!pp_comm->recv_batch_token_return(th, toks) ||
+                            th.req_seq != mb_seq[mb_idx] || th.batch_size != sl.count ||
+                            static_cast<int>(toks.size()) != sl.count) {
+                            return false;
+                        }
+                        std::memcpy(h_out_tokens + sl.offset, toks.data(), static_cast<size_t>(sl.count) * sizeof(int32_t));
+                        return true;
+                    },
+                    &pp_wan_telemetry);
+                if (ok) return;
+            } else {
+                forward_core_range(h_tokens, nullptr, h_slots, h_positions, B, nullptr, 0,
+                                   pp_layer_start, pp_layer_end, true, false, &pp_act_buf_);
+                PpBatchTokenReturnHeader th{};
+                std::vector<int32_t> toks;
+                ok = pp_comm->send_batch_activations(++pp_req_seq, B, h_slots, h_positions, 0u, pp_act_buf_.data()) &&
+                     pp_comm->recv_batch_token_return(th, toks) &&
+                     th.batch_size == B && (int)toks.size() == B;
+                if (ok) {
+                    std::memcpy(h_out_tokens, toks.data(), (size_t)B * sizeof(int32_t));
+                    return;
+                }
             }
             PpDownstreamFailedHeader df{};
             if (pp_comm->wait_for_downstream_failed(df) && try_pp_rebalance_on_head_unlocked(df.failed_stage_rank)) {
@@ -3000,7 +3452,7 @@ private:
             if (pp_cfg.local_fallback) {
                 const int prev_end = pp_layer_end;
                 std::vector<bool> in_batch(pp_slot_history_.size(), false);
-                bool all_pos_zero = (prev_end + 1 < cfg.num_layers);
+                bool all_pos_zero = (mb_plan.num_microbatches == 1) && (prev_end + 1 < cfg.num_layers);
                 for (int b = 0; b < B; ++b) {
                     if (h_slots[b] >= 0 && h_slots[b] < (int)in_batch.size()) in_batch[(size_t)h_slots[b]] = true;
                     if (h_positions[b] != 0) all_pos_zero = false;
@@ -3049,14 +3501,53 @@ private:
                 return;
             }
             for (int b = 0; b < B; ++b) pp_record_slot_tokens_unlocked(h_slots[b], h_positions[b], h_tokens + b, 1);
-            forward_core_range(h_tokens, nullptr, h_slots, h_positions, B, nullptr, 0,
-                               pp_layer_start, pp_layer_end, true, false, &pp_act_buf_);
-            PpBatchLogitsReturnHeader lh{};
-            bool ok = pp_comm->send_batch_activations(++pp_req_seq, B, h_slots, h_positions, kPpActFlagWantLogits, pp_act_buf_.data()) &&
-                      pp_comm->recv_batch_logits_return(lh, h_logits_flat) &&
-                      lh.batch_size == B && lh.vocab_size == (uint32_t)cfg.vocab_size &&
-                      h_logits_flat.size() == (size_t)B * (size_t)cfg.vocab_size;
-            if (ok) return;
+            const int req_mb = pp_wan_cfg.effective_microbatches(B, true, pp_comm->is_failed_over());
+            const auto mb_plan = plan_pp_microbatches(B, req_mb, true);
+            bool ok = false;
+            if (mb_plan.num_microbatches == 2) {
+                h_logits_flat.resize(static_cast<size_t>(B) * static_cast<size_t>(cfg.vocab_size));
+                std::vector<uint16_t> mb_act[2];
+                uint64_t mb_seq[2] = {0, 0};
+                ok = execute_pp_microbatch_pipeline(
+                    mb_plan,
+                    [&](int mb_idx, const PpMicrobatchSlice& sl) -> bool {
+                        forward_core_range(
+                            h_tokens + sl.offset, nullptr, h_slots + sl.offset, h_positions + sl.offset,
+                            sl.count, nullptr, 0, pp_layer_start, pp_layer_end, true, false, &mb_act[mb_idx]);
+                        return true;
+                    },
+                    [&](int mb_idx, const PpMicrobatchSlice& sl) -> bool {
+                        mb_seq[mb_idx] = ++pp_req_seq;
+                        return pp_comm->send_batch_activations(
+                            mb_seq[mb_idx], sl.count, h_slots + sl.offset, h_positions + sl.offset,
+                            kPpActFlagWantLogits, mb_act[mb_idx].data());
+                    },
+                    [&](int mb_idx, const PpMicrobatchSlice& sl) -> bool {
+                        PpBatchLogitsReturnHeader lh{};
+                        std::vector<float> mb_logits;
+                        if (!pp_comm->recv_batch_logits_return(lh, mb_logits) ||
+                            lh.req_seq != mb_seq[mb_idx] || lh.batch_size != sl.count ||
+                            lh.vocab_size != static_cast<uint32_t>(cfg.vocab_size) ||
+                            mb_logits.size() != static_cast<size_t>(sl.count) * static_cast<size_t>(cfg.vocab_size)) {
+                            return false;
+                        }
+                        std::memcpy(
+                            h_logits_flat.data() + static_cast<size_t>(sl.offset) * static_cast<size_t>(cfg.vocab_size),
+                            mb_logits.data(), mb_logits.size() * sizeof(float));
+                        return true;
+                    },
+                    &pp_wan_telemetry);
+                if (ok) return;
+            } else {
+                forward_core_range(h_tokens, nullptr, h_slots, h_positions, B, nullptr, 0,
+                                   pp_layer_start, pp_layer_end, true, false, &pp_act_buf_);
+                PpBatchLogitsReturnHeader lh{};
+                ok = pp_comm->send_batch_activations(++pp_req_seq, B, h_slots, h_positions, kPpActFlagWantLogits, pp_act_buf_.data()) &&
+                     pp_comm->recv_batch_logits_return(lh, h_logits_flat) &&
+                     lh.batch_size == B && lh.vocab_size == (uint32_t)cfg.vocab_size &&
+                     h_logits_flat.size() == (size_t)B * (size_t)cfg.vocab_size;
+                if (ok) return;
+            }
             PpDownstreamFailedHeader df{};
             if (pp_comm->wait_for_downstream_failed(df) && try_pp_rebalance_on_head_unlocked(df.failed_stage_rank)) {
                 h_logits_flat.resize((size_t)B * (size_t)cfg.vocab_size);
@@ -3079,7 +3570,7 @@ private:
             if (pp_cfg.local_fallback) {
                 const int prev_end = pp_layer_end;
                 std::vector<bool> in_batch(pp_slot_history_.size(), false);
-                bool all_pos_zero = (prev_end + 1 < cfg.num_layers);
+                bool all_pos_zero = (mb_plan.num_microbatches == 1) && (prev_end + 1 < cfg.num_layers);
                 for (int b = 0; b < B; ++b) {
                     if (h_slots[b] >= 0 && h_slots[b] < (int)in_batch.size()) in_batch[(size_t)h_slots[b]] = true;
                     if (h_positions[b] != 0) all_pos_zero = false;
@@ -3130,17 +3621,52 @@ private:
             pp_replay_slot_if_needed_unlocked(h_slots[b], h_positions[b]);
             pp_record_slot_tokens_unlocked(h_slots[b], h_positions[b], h_tokens + b, 1);
         }
-        forward_core_range(h_tokens, nullptr, h_slots, h_positions, B, nullptr, 0,
-                           pp_layer_start, pp_layer_end, true, false, &pp_act_buf_);
-        PpBatchTokenReturnHeader th{};
-        std::vector<int32_t> toks;
-        bool ok = pp_comm->send_batch_activations(
-                      ++pp_req_seq, B, h_slots, h_positions, kPpActFlagTailSample, pp_act_buf_.data(), sp.data()) &&
-                  pp_comm->recv_batch_token_return(th, toks) &&
-                  th.batch_size == B && (int)toks.size() == B;
-        if (ok) {
-            std::memcpy(h_out_tokens, toks.data(), (size_t)B * sizeof(int32_t));
-            return;
+        const int req_mb = pp_wan_cfg.effective_microbatches(B, true, pp_comm->is_failed_over());
+        const auto mb_plan = plan_pp_microbatches(B, req_mb, true);
+        bool ok = false;
+        if (mb_plan.num_microbatches == 2) {
+            std::vector<uint16_t> mb_act[2];
+            uint64_t mb_seq[2] = {0, 0};
+            ok = execute_pp_microbatch_pipeline(
+                mb_plan,
+                [&](int mb_idx, const PpMicrobatchSlice& sl) -> bool {
+                    forward_core_range(
+                        h_tokens + sl.offset, nullptr, h_slots + sl.offset, h_positions + sl.offset,
+                        sl.count, nullptr, 0, pp_layer_start, pp_layer_end, true, false, &mb_act[mb_idx]);
+                    return true;
+                },
+                [&](int mb_idx, const PpMicrobatchSlice& sl) -> bool {
+                    mb_seq[mb_idx] = ++pp_req_seq;
+                    return pp_comm->send_batch_activations(
+                        mb_seq[mb_idx], sl.count, h_slots + sl.offset, h_positions + sl.offset,
+                        kPpActFlagTailSample, mb_act[mb_idx].data(), sp.data() + sl.offset);
+                },
+                [&](int mb_idx, const PpMicrobatchSlice& sl) -> bool {
+                    PpBatchTokenReturnHeader th{};
+                    std::vector<int32_t> toks;
+                    if (!pp_comm->recv_batch_token_return(th, toks) ||
+                        th.req_seq != mb_seq[mb_idx] || th.batch_size != sl.count ||
+                        static_cast<int>(toks.size()) != sl.count) {
+                        return false;
+                    }
+                    std::memcpy(h_out_tokens + sl.offset, toks.data(), static_cast<size_t>(sl.count) * sizeof(int32_t));
+                    return true;
+                },
+                &pp_wan_telemetry);
+            if (ok) return;
+        } else {
+            forward_core_range(h_tokens, nullptr, h_slots, h_positions, B, nullptr, 0,
+                               pp_layer_start, pp_layer_end, true, false, &pp_act_buf_);
+            PpBatchTokenReturnHeader th{};
+            std::vector<int32_t> toks;
+            ok = pp_comm->send_batch_activations(
+                     ++pp_req_seq, B, h_slots, h_positions, kPpActFlagTailSample, pp_act_buf_.data(), sp.data()) &&
+                 pp_comm->recv_batch_token_return(th, toks) &&
+                 th.batch_size == B && (int)toks.size() == B;
+            if (ok) {
+                std::memcpy(h_out_tokens, toks.data(), (size_t)B * sizeof(int32_t));
+                return;
+            }
         }
         PpDownstreamFailedHeader df{};
         if (pp_comm->wait_for_downstream_failed(df) && try_pp_rebalance_on_head_unlocked(df.failed_stage_rank)) {
@@ -3159,7 +3685,7 @@ private:
         if (pp_cfg.local_fallback) {
             const int prev_end = pp_layer_end;
             std::vector<bool> in_batch(pp_slot_history_.size(), false);
-            bool all_pos_zero = (prev_end + 1 < cfg.num_layers);
+            bool all_pos_zero = (mb_plan.num_microbatches == 1) && (prev_end + 1 < cfg.num_layers);
             for (int b = 0; b < B; ++b) {
                 if (h_slots[b] >= 0 && h_slots[b] < (int)in_batch.size()) in_batch[(size_t)h_slots[b]] = true;
                 if (h_positions[b] != 0) all_pos_zero = false;

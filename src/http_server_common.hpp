@@ -5,6 +5,7 @@
 #include "expert_pool.hpp"
 #include "json.hpp"
 #include "pp_comm.hpp"
+#include "pp_wan_scheduler.hpp"
 #include "reap_profile.hpp"
 #include "telemetry.hpp"
 #include "tokenizer.hpp"
@@ -308,7 +309,7 @@ public:
     }
 
     void set_expert_pool_client(const ExpertPoolClient* client);
-    void set_pipeline_parallel_comm(const PpComm* comm);
+    void set_pipeline_parallel_comm(const PpComm* comm, const PpWanTelemetry* wan_telem = nullptr);
 
     const std::string& bind_host() const {
         return bind_host_;
@@ -1124,9 +1125,10 @@ inline void HttpServerBase::set_expert_pool_client(const ExpertPoolClient* clien
     metrics_.set_expert_pool_sampler(make_expert_pool_status_sampler(client));
 }
 
-inline std::function<bool(PipelineParallelStatusSnapshot&)> make_pipeline_parallel_status_sampler(const PpComm* comm) {
+inline std::function<bool(PipelineParallelStatusSnapshot&)> make_pipeline_parallel_status_sampler(
+    const PpComm* comm, const PpWanTelemetry* wan_telem = nullptr) {
     if (!comm) return {};
-    return [comm](PipelineParallelStatusSnapshot& out) -> bool {
+    return [comm, wan_telem](PipelineParallelStatusSnapshot& out) -> bool {
         if (!comm->config().enabled()) return false;
         const auto snap = comm->snapshot_telemetry();
         out.split_mode = snap.totals.split_mode;
@@ -1143,6 +1145,15 @@ inline std::function<bool(PipelineParallelStatusSnapshot&)> make_pipeline_parall
         out.total_bytes_rx = snap.totals.total_bytes_rx;
         out.total_fallbacks = snap.totals.total_fallbacks;
         out.stage_rtt_ema_ms = snap.totals.stage_rtt_ema_ms;
+        if (wan_telem) {
+            const auto ws = wan_telem->snapshot();
+            out.pp_spec_rounds = ws.pp_spec_rounds;
+            out.pp_spec_drafted = ws.pp_spec_drafted;
+            out.pp_spec_accepted = ws.pp_spec_accepted;
+            out.pp_spec_rtt_amortization = ws.pp_spec_rtt_amortization;
+            out.pp_microbatch_steps = ws.pp_microbatch_steps;
+            out.pp_microbatch_overlap_ms = ws.pp_microbatch_overlap_ms;
+        }
         out.nodes.reserve(snap.nodes.size());
         for (const auto& s : snap.nodes) {
             PipelineParallelStatusNode n;
@@ -1168,8 +1179,8 @@ inline std::function<bool(PipelineParallelStatusSnapshot&)> make_pipeline_parall
     };
 }
 
-inline void HttpServerBase::set_pipeline_parallel_comm(const PpComm* comm) {
-    metrics_.set_pipeline_parallel_sampler(make_pipeline_parallel_status_sampler(comm));
+inline void HttpServerBase::set_pipeline_parallel_comm(const PpComm* comm, const PpWanTelemetry* wan_telem) {
+    metrics_.set_pipeline_parallel_sampler(make_pipeline_parallel_status_sampler(comm, wan_telem));
 }
 
 namespace detail {

@@ -375,6 +375,12 @@ struct PipelineParallelStatusSnapshot {
     uint64_t total_bytes_rx = 0;
     uint64_t total_fallbacks = 0;
     double stage_rtt_ema_ms = 0.0;
+    uint64_t pp_spec_rounds = 0;
+    uint64_t pp_spec_drafted = 0;
+    uint64_t pp_spec_accepted = 0;
+    double pp_spec_rtt_amortization = 0.0;
+    uint64_t pp_microbatch_steps = 0;
+    double pp_microbatch_overlap_ms = 0.0;
     std::vector<PipelineParallelStatusNode> nodes;
 };
 
@@ -1341,6 +1347,14 @@ public:
             jt["total_fallbacks"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.total_fallbacks)};
             jt["stage_rtt_ema_ms"] = json::Value{json::Value::Number, false,
                 std::isfinite(pp_snap.stage_rtt_ema_ms) ? pp_snap.stage_rtt_ema_ms : 0.0};
+            jt["pp_spec_rounds"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.pp_spec_rounds)};
+            jt["pp_spec_drafted"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.pp_spec_drafted)};
+            jt["pp_spec_accepted"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.pp_spec_accepted)};
+            jt["pp_spec_rtt_amortization"] = json::Value{json::Value::Number, false,
+                std::isfinite(pp_snap.pp_spec_rtt_amortization) ? pp_snap.pp_spec_rtt_amortization : 0.0};
+            jt["pp_microbatch_steps"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.pp_microbatch_steps)};
+            jt["pp_microbatch_overlap_ms"] = json::Value{json::Value::Number, false,
+                std::isfinite(pp_snap.pp_microbatch_overlap_ms) ? pp_snap.pp_microbatch_overlap_ms : 0.0};
 
             uint64_t cluster_gpu_used = 0u;
             uint64_t cluster_gpu_total = 0u;

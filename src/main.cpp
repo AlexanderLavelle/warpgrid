@@ -24,6 +24,7 @@
 #include "cache_reclaim.hpp"
 #include "ha_proxy.hpp"
 #include "pp_comm.hpp"
+#include "pp_wan_scheduler.hpp"
 #include "auto_optimize.hpp"
 #include "ds_cold_moe.hpp"
 #include "hicache_policy.hpp"
@@ -134,6 +135,7 @@ struct GenericRunOptions {
     std::string hot_experts_path;
     std::string export_expert_profile_path;
     ink::PpConfig pp_cfg;
+    ink::PpWanSchedulerConfig pp_wan_cfg;
     bool pp_listen_host_explicit = false;
     ClusterDiscoveryOptions cluster_disc_opts;
 };
@@ -170,6 +172,7 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
     if (o.pp_cfg.enabled()) {
         if (!o.pp_listen_host_explicit) o.pp_cfg.listen_host = o.bind_host;
         model.pp_cfg = o.pp_cfg;
+        model.pp_wan_cfg = o.pp_wan_cfg;
     }
     model.load(o.model_path, o.max_seq, o.max_chunk, o.max_slots);
 
@@ -376,7 +379,7 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
         server.set_model_display_name(ink::resolve_dashboard_model_name(
             o.served_name, o.served_name_explicit, o.model_path));
         if (model.pp_comm) {
-            server.set_pipeline_parallel_comm(model.pp_comm.get());
+            server.set_pipeline_parallel_comm(model.pp_comm.get(), &model.pp_wan_telemetry);
         }
         ink::SignalShutdownGuard sig_guard(server);
         server.run();
@@ -1573,6 +1576,7 @@ int main(int argc, char** argv) {
     int tp_rank = 0;
     std::string tp_master = "127.0.0.1:29500";
     ink::PpConfig pp_cfg;
+    ink::PpWanSchedulerConfig pp_wan_cfg;
     bool pp_listen_host_explicit = false;
     bool proxy_mode = false;
     std::string proxy_backends_spec;
@@ -1860,6 +1864,26 @@ int main(int argc, char** argv) {
         else if (a == "--pp-local-fallback") {
             pp_cfg.local_fallback = true;
         }
+        else if (a == "--pp-spec-batch") {
+            pp_wan_cfg.spec_batch_enabled = true;
+            pp_wan_cfg.spec_batch_explicit = true;
+        }
+        else if (a == "--no-pp-spec-batch") {
+            pp_wan_cfg.spec_batch_enabled = false;
+            pp_wan_cfg.spec_batch_explicit = true;
+        }
+        else if (a == "--pp-microbatches") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --pp-microbatches requires 1 or 2\n");
+                return 1;
+            }
+            try { pp_wan_cfg.microbatches = std::stoi(argv[++i]); } catch (...) { pp_wan_cfg.microbatches = -1; }
+            if (pp_wan_cfg.microbatches != 1 && pp_wan_cfg.microbatches != 2) {
+                fprintf(stderr, "Error: --pp-microbatches must be 1 or 2\n");
+                return 1;
+            }
+            pp_wan_cfg.microbatches_explicit = true;
+        }
         else if (a == "--proxy") {
             proxy_mode = true;
         }
@@ -2056,6 +2080,9 @@ int main(int argc, char** argv) {
                     "  --pp-role <head|worker|tail> --pp-layers <start-end|auto> --pp-next <host:port> --pp-listen <[host:]port>\n"
                     "  --pp-timeout-ms <N>    Pipeline parallelism TCP timeout in ms (default: 5000)\n"
                     "  --pp-local-fallback    Allow PP head node to execute remaining layers locally on peer failure\n"
+                    "  --pp-spec-batch        Pack K+1 speculative draft tokens into 1 PP RTT (auto-enabled on PP head with drafter)\n"
+                    "  --no-pp-spec-batch     Disable speculative batching across the PP cut\n"
+                    "  --pp-microbatches <N>  PP microbatches at c > 1: 1 (default) or 2 (overlap Stage 0 with WAN RTT)\n"
                     "  --proxy                Run CPU-only stateless OpenAI-compatible HA failover & SSE stream-splicing proxy\n"
                     "  --proxy-backends <list> Comma-separated cluster Head candidates (<host:port,host:port,...>)\n"
                     "  --proxy-failover-timeout-ms <N> Max time to wait for backup Head mid-stream (default: 15000, 500..120000)\n"
@@ -2199,8 +2226,12 @@ int main(int argc, char** argv) {
             fprintf(stderr, "Error: --pp-role %s requires --pp-listen <[host:]port>\n", ink::pp_role_name(pp_cfg.role));
             return 1;
         }
-        if (!dflash2_dir.empty() || !draft_model_path.empty() || spec_ngram || draft_k > 0) {
-            fprintf(stderr, "Error: --pp-role does not yet support speculative decoding (--dflash2 / --draft-model / --spec-ngram / --draft-k)\n");
+        if (!dflash2_dir.empty()) {
+            fprintf(stderr, "Error: --pp-role does not yet support --dflash2 speculative decoding\n");
+            return 1;
+        }
+        if (pp_cfg.role != ink::PpRole::Head && (!draft_model_path.empty() || spec_ngram || draft_k > 0)) {
+            fprintf(stderr, "Error: speculative drafters (--draft-model / --spec-ngram / --draft-k) are only supported on --pp-role head\n");
             return 1;
         }
     }
@@ -4201,6 +4232,7 @@ int main(int argc, char** argv) {
                 o.hot_experts_path = ds_cold_moe.hot_experts_path;
                 o.export_expert_profile_path = ds_cold_moe.export_profile_path;
                 o.pp_cfg = pp_cfg;
+                o.pp_wan_cfg = pp_wan_cfg;
                 o.pp_listen_host_explicit = pp_listen_host_explicit;
                 o.cluster_disc_opts = cluster_disc_opts;
                 return run_generic_model(std::move(o), fam);
