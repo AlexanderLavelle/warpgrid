@@ -1587,6 +1587,36 @@ public:
         counter("warpgrid_cold_moe_graph_replays_suppressed_total", "Cold-MoE CUDA Graph forward steps hitting dynamic VRAM cache with zero replay.", cm.graph_replays_suppressed);
         counter("warpgrid_cold_moe_graph_segments_resumed_total", "Cold-MoE CUDA Graph segments resumed after eager replay of a missed segment.", cm.graph_segments_resumed);
         counter("warpgrid_cold_moe_graph_replay_layers_total", "Cold-MoE transformer layers executed eagerly during segmented graph replay.", cm.graph_replay_layers);
+        PipelineParallelStatusSnapshot pp_snap;
+        const bool has_pp = sample_pipeline_parallel(pp_snap);
+        ExpertPoolStatusSnapshot ep_snap;
+        const bool has_ep = sample_expert_pool(ep_snap);
+        auto wire_quant_code = [](const std::string& m) -> double {
+            if (m == "int8") return 1.0;
+            if (m == "fp8") return 2.0;
+            return 0.0;
+        };
+        double wl_wire_quant_mode = 0.0;
+        if (has_pp && !pp_snap.wire_quant_mode.empty() && pp_snap.wire_quant_mode != "none") {
+            wl_wire_quant_mode = wire_quant_code(pp_snap.wire_quant_mode);
+        } else if (has_ep && !ep_snap.wire_quant_mode.empty() && ep_snap.wire_quant_mode != "none") {
+            wl_wire_quant_mode = wire_quant_code(ep_snap.wire_quant_mode);
+        }
+        const uint64_t wl_wire_raw =
+            (has_pp ? pp_snap.wire_bytes_raw : 0ull) + (has_ep ? ep_snap.wire_bytes_raw : 0ull);
+        const uint64_t wl_wire_sent =
+            (has_pp ? pp_snap.wire_bytes_sent : 0ull) + (has_ep ? ep_snap.wire_bytes_sent : 0ull);
+        const uint64_t wl_hedge_wins =
+            (has_pp ? pp_snap.hedge_wins : 0ull) + (has_ep ? ep_snap.hedge_wins : 0ull);
+        const uint64_t wl_udp_fec_recovered =
+            (has_pp ? pp_snap.udp_fec_recoveries : 0ull) + (has_ep ? ep_snap.udp_fec_recoveries : 0ull);
+        const double wl_spec_rtt_amort = has_pp ? pp_snap.pp_spec_rtt_amortization : 0.0;
+        gauge("warpgrid_warplink_wire_quant_mode", "Active WarpLink activation wire quantization mode (0=none, 1=int8, 2=fp8).", wl_wire_quant_mode);
+        counter("warpgrid_warplink_wire_bytes_raw_total", "Total raw pre-quantization WarpLink activation bytes.", wl_wire_raw);
+        counter("warpgrid_warplink_wire_bytes_sent_total", "Total wire-transmitted WarpLink activation bytes.", wl_wire_sent);
+        counter("warpgrid_warplink_hedge_wins_total", "Total WarpLink multi-path hedge race wins.", wl_hedge_wins);
+        counter("warpgrid_warplink_udp_fec_recovered_total", "Total WarpLink UDP XOR-FEC packet recoveries.", wl_udp_fec_recovered);
+        gauge("warpgrid_warplink_spec_rtt_amortization", "WarpLink speculative batching RTT amortization factor.", wl_spec_rtt_amort);
         if (s.profile_set) {
             o << "# HELP warpgrid_runtime_info Static runtime profile (labels only).\n"
               << "# TYPE warpgrid_runtime_info gauge\n"

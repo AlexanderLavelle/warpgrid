@@ -40645,6 +40645,265 @@ int main(int argc, char** argv) {
         EXPECT_EQ(snap.pp_microbatch_steps, 1u);
         EXPECT_TRUE(std::fabs(snap.pp_microbatch_overlap_ms - 4.5) < 1e-6);
     });
+    run_test("warplink_pp_boot_timeout_independent_from_rpc_timeout", []() {
+        ink::PpConfig defaults{};
+        EXPECT_EQ(defaults.timeout_ms, 5000);
+        EXPECT_EQ(defaults.boot_timeout_ms, 120000);
+
+        ink::PpConfig tail_cfg{};
+        tail_cfg.role = ink::PpRole::Tail;
+        tail_cfg.listen_host = "127.0.0.1";
+        tail_cfg.listen_port = 0;
+        tail_cfg.timeout_ms = 120;
+        tail_cfg.boot_timeout_ms = 2000;
+        tail_cfg.layer_start = 4;
+        tail_cfg.layer_end = 7;
+
+        ink::PpComm tail_comm(tail_cfg);
+        const int port = tail_comm.bind_listener();
+        EXPECT_TRUE(port > 0);
+
+        ink::PpConfig head_cfg{};
+        head_cfg.role = ink::PpRole::Head;
+        head_cfg.next_host = "127.0.0.1";
+        head_cfg.next_port = port;
+        head_cfg.timeout_ms = 120;
+        head_cfg.boot_timeout_ms = 2000;
+        head_cfg.layer_start = 0;
+        head_cfg.layer_end = 3;
+
+        ink::PpHandshakeInfo tail_hs{};
+        tail_hs.stage_rank = 1;
+        tail_hs.world_size = 2;
+        tail_hs.layer_start = 4;
+        tail_hs.layer_end = 7;
+        tail_hs.num_hidden_layers = 8;
+        tail_hs.hidden_dim = 64;
+        tail_hs.num_streams = 1;
+        tail_hs.vocab_size = 128;
+
+        ink::PpHandshakeInfo head_hs = tail_hs;
+        head_hs.stage_rank = 0;
+        head_hs.layer_start = 0;
+        head_hs.layer_end = 3;
+
+        std::atomic<bool> tail_barrier_ok{false};
+        std::atomic<bool> release_tail{false};
+        std::thread tail_thr([&]() {
+            tail_comm.accept_upstream(tail_hs);
+            std::this_thread::sleep_for(std::chrono::milliseconds(320));
+            tail_barrier_ok.store(tail_comm.sync_ready_barrier(), std::memory_order_release);
+            while (!release_tail.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        });
+
+        ink::PpComm head_comm(head_cfg);
+        head_comm.connect_downstream(head_hs);
+        EXPECT_TRUE(head_comm.sync_ready_barrier());
+
+        const auto t0 = std::chrono::steady_clock::now();
+        ink::PpTokenReturnMsg tr{};
+        const bool rpc_ok = head_comm.recv_token_return(tr);
+        const double rpc_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        EXPECT_TRUE(!rpc_ok);
+        EXPECT_TRUE(rpc_ms < 700.0);
+
+        release_tail.store(true, std::memory_order_release);
+        head_comm.close_all();
+        tail_thr.join();
+        tail_comm.close_all();
+        EXPECT_TRUE(tail_barrier_ok.load(std::memory_order_acquire));
+
+        ink::PpConfig tail_cfg2 = tail_cfg;
+        tail_cfg2.listen_port = 0;
+        tail_cfg2.timeout_ms = 5000;
+        tail_cfg2.boot_timeout_ms = 150;
+        ink::PpComm tail_comm2(tail_cfg2);
+        const int port2 = tail_comm2.bind_listener();
+        EXPECT_TRUE(port2 > 0);
+        ink::PpConfig head_cfg2 = head_cfg;
+        head_cfg2.next_port = port2;
+        head_cfg2.timeout_ms = 5000;
+        head_cfg2.boot_timeout_ms = 150;
+
+        std::atomic<bool> stop_tail2{false};
+        std::thread tail_thr2([&]() {
+            tail_comm2.accept_upstream(tail_hs);
+            while (!stop_tail2.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        });
+        ink::PpComm head_comm2(head_cfg2);
+        head_comm2.connect_downstream(head_hs);
+        const auto tb0 = std::chrono::steady_clock::now();
+        const bool barrier_ok2 = head_comm2.sync_ready_barrier();
+        const double barrier_ms2 =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb0).count();
+        EXPECT_TRUE(!barrier_ok2);
+        EXPECT_TRUE(barrier_ms2 < 800.0);
+        stop_tail2.store(true, std::memory_order_release);
+        head_comm2.close_all();
+        tail_thr2.join();
+        tail_comm2.close_all();
+    });
+    run_test("warplink_pp_spec_batch_adaptive_ema_gate", []() {
+        ink::PpSpecBatchAdaptiveGateConfig cfg{};
+        cfg.ema_alpha = 0.25;
+        cfg.low_accept_threshold = 1.5;
+        cfg.recover_accept_threshold = 1.5;
+        cfg.warmup_rounds = 4;
+        cfg.reprobe_interval = 16;
+        cfg.reprobe_k = 2;
+        ink::PpSpecBatchAdaptiveGate gate(cfg);
+
+        for (int r = 0; r < 3; ++r) {
+            EXPECT_EQ(gate.effective_draft_k(0, 4), 4);
+            gate.record_round(0, 4, 0);
+        }
+        EXPECT_EQ(gate.effective_draft_k(0, 4), 4);
+        gate.record_round(0, 4, 0);
+
+        EXPECT_EQ(gate.effective_draft_k(0, 4), 2);
+        EXPECT_EQ(gate.effective_draft_k(1, 4), 4);
+        gate.record_round(0, 2, 0);
+
+        for (int s = 0; s < 15; ++s) {
+            EXPECT_EQ(gate.effective_draft_k(0, 4), 0);
+        }
+        EXPECT_EQ(gate.effective_draft_k(0, 4), 2);
+        gate.record_round(0, 2, 0);
+
+        for (int s = 0; s < 15; ++s) {
+            EXPECT_EQ(gate.effective_draft_k(0, 4), 0);
+        }
+        EXPECT_EQ(gate.effective_draft_k(0, 4), 2);
+        gate.record_round(0, 2, 2);
+
+        EXPECT_EQ(gate.effective_draft_k(0, 4), 2);
+        gate.record_round(0, 2, 2);
+        EXPECT_EQ(gate.effective_draft_k(0, 4), 4);
+
+        gate.reset_slot(0);
+        EXPECT_EQ(gate.slot_state(0).rounds, 0u);
+        EXPECT_EQ(gate.effective_draft_k(0, 4), 4);
+
+        for (int r = 0; r < 10; ++r) {
+            EXPECT_EQ(gate.effective_draft_k(2, 1), 1);
+            gate.record_round(2, 1, 1);
+        }
+        gate.record_round(2, 1, 0);
+        for (int s = 0; s < 15; ++s) {
+            EXPECT_EQ(gate.effective_draft_k(2, 1), 0);
+        }
+        EXPECT_EQ(gate.effective_draft_k(2, 1), 1);
+        gate.record_round(2, 1, 1);
+        EXPECT_EQ(gate.effective_draft_k(2, 1), 1);
+    });
+    run_test("warplink_metrics_and_dashboard_telemetry", []() {
+        ink::ServerMetrics reg("test-model", "metal", 4, 2048, false, false);
+        reg.set_pipeline_parallel_sampler([](ink::PipelineParallelStatusSnapshot& out) {
+            out.stage_count = 2;
+            out.ready_stages = 2;
+            out.wire_quant_mode = "fp8";
+            out.wire_bytes_raw = 4000;
+            out.wire_bytes_sent = 2000;
+            out.hedge_wins = 3;
+            out.udp_fec_recoveries = 2;
+            out.pp_spec_rtt_amortization = 2.75;
+            return true;
+        });
+        reg.set_expert_pool_sampler([](ink::ExpertPoolStatusSnapshot& out) {
+            out.total_peers = 1;
+            out.online_peers = 1;
+            out.wire_quant_mode = "int8";
+            out.wire_bytes_raw = 1000;
+            out.wire_bytes_sent = 500;
+            out.hedge_wins = 4;
+            out.udp_fec_recoveries = 5;
+            return true;
+        });
+        const std::string prom = reg.format_prometheus();
+        EXPECT_TRUE(prom.find("warpgrid_warplink_wire_quant_mode 2.0000\n") != std::string::npos);
+        EXPECT_TRUE(prom.find("warpgrid_warplink_wire_bytes_raw_total 5000\n") != std::string::npos);
+        EXPECT_TRUE(prom.find("warpgrid_warplink_wire_bytes_sent_total 2500\n") != std::string::npos);
+        EXPECT_TRUE(prom.find("warpgrid_warplink_hedge_wins_total 7\n") != std::string::npos);
+        EXPECT_TRUE(prom.find("warpgrid_warplink_udp_fec_recovered_total 7\n") != std::string::npos);
+        EXPECT_TRUE(prom.find("warpgrid_warplink_spec_rtt_amortization 2.7500\n") != std::string::npos);
+
+        const std::string html(ink::kDashboardHtml);
+        EXPECT_TRUE(html.find("warplink-transport-section") != std::string::npos);
+        EXPECT_TRUE(html.find("WarpLink Transport") != std::string::npos);
+        EXPECT_TRUE(html.find("renderWarpLinkTransport") != std::string::npos);
+    });
+    run_test("warplink_expert_pool_digest_mismatch_permanent_refusal", []() {
+        auto dummy_eval = [](int, int, int, const uint16_t*, const int*, const float*, uint16_t*) {
+            return true;
+        };
+        ink::ExpertPoolServerConfig scfg{};
+        scfg.bind_host = "127.0.0.1";
+        scfg.port = 0;
+        scfg.weight_digest_u64 = 0x1111222233334444ULL;
+        scfg.hidden_dim = 64;
+        scfg.num_experts = 8;
+        scfg.layer_start = 0;
+        scfg.layer_end = 3;
+        scfg.quant_format = "q4_k";
+        ink::ExpertPoolServer server1(scfg, dummy_eval);
+        EXPECT_TRUE(server1.start());
+        const uint16_t port1 = server1.bound_port();
+        EXPECT_TRUE(port1 > 0u);
+
+        ink::ExpertPoolClientConfig ccfg{};
+        ccfg.weight_digest_u64 = 0xAAAABBBBCCCCDDDDULL;
+        ccfg.hidden_dim = 64;
+        ccfg.num_experts = 8;
+        ccfg.quant_format = "nvfp4";
+        ccfg.connect_timeout_ms = 500;
+        ccfg.reconnect_initial_ms = 20;
+        ccfg.reconnect_max_ms = 40;
+        ink::ExpertPoolClient client1(ccfg);
+        const std::string addr1 = "127.0.0.1:" + std::to_string(port1);
+        EXPECT_TRUE(!client1.add_peer(addr1, true));
+        EXPECT_TRUE(client1.is_peer_incompatible(addr1));
+        EXPECT_EQ(client1.peer_count(), 0u);
+        client1.stop();
+        server1.stop();
+
+        ink::socket_t probe = ::socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in paddr{};
+        paddr.sin_family = AF_INET;
+        paddr.sin_port = 0;
+        paddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        EXPECT_EQ(::bind(probe, reinterpret_cast<sockaddr*>(&paddr), sizeof(paddr)), 0);
+        socklen_t plen = sizeof(paddr);
+        EXPECT_EQ(::getsockname(probe, reinterpret_cast<sockaddr*>(&paddr), &plen), 0);
+        const uint16_t port2 = ntohs(paddr.sin_port);
+        ink::win32::close_socket(probe);
+
+        const std::string addr2 = "127.0.0.1:" + std::to_string(port2);
+        ink::ExpertPoolClient client2(ccfg);
+        EXPECT_TRUE(!client2.add_peer(addr2, true));
+        EXPECT_TRUE(!client2.is_peer_incompatible(addr2));
+        EXPECT_EQ(client2.peer_count(), 1u);
+
+        ink::ExpertPoolServerConfig scfg2 = scfg;
+        scfg2.port = static_cast<int>(port2);
+        ink::ExpertPoolServer server2(scfg2, dummy_eval);
+        EXPECT_TRUE(server2.start());
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+        while (!client2.is_peer_incompatible(addr2) && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        EXPECT_TRUE(client2.is_peer_incompatible(addr2));
+        const uint64_t attempts_at_refusal = client2.peer_reconnect_attempts(addr2);
+        std::this_thread::sleep_for(std::chrono::milliseconds(160));
+        EXPECT_EQ(client2.peer_reconnect_attempts(addr2), attempts_at_refusal);
+        client2.stop();
+        server2.stop();
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

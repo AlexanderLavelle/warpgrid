@@ -19,6 +19,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #ifndef _WIN32
 #include <arpa/inet.h>
@@ -2307,8 +2308,13 @@ private:
         }
 
         ExpertPoolHandshake hs{};
-        if (!read_and_validate_handshake(fd, hs)) {
+        const ExpertPoolHandshakeResult hres = read_and_validate_handshake(fd, hs, host_port);
+        if (hres != ExpertPoolHandshakeResult::Ok) {
             expert_pool_detail::shutdown_and_close(fd);
+            if (hres == ExpertPoolHandshakeResult::Incompatible) {
+                std::lock_guard<std::mutex> lk(peers_mu_);
+                incompatible_peers_.insert(host_port);
+            }
             return false;
         }
 
@@ -2337,6 +2343,21 @@ public:
     size_t peer_count() const {
         std::lock_guard<std::mutex> lk(peers_mu_);
         return peers_.size();
+    }
+
+    bool is_peer_incompatible(const std::string& host_port) const {
+        std::lock_guard<std::mutex> lk(peers_mu_);
+        return incompatible_peers_.find(host_port) != incompatible_peers_.end();
+    }
+
+    uint64_t peer_reconnect_attempts(const std::string& host_port) const {
+        std::lock_guard<std::mutex> lk(peers_mu_);
+        for (const auto& p : peers_) {
+            if (p && p->address == host_port) {
+                return p->reconnect_attempts.load(std::memory_order_relaxed);
+            }
+        }
+        return 0u;
     }
 
     void stop() {
@@ -2908,12 +2929,14 @@ private:
         socket_t fd = kInvalidSocket;
         std::atomic<bool> connected{false};
         std::atomic<bool> degraded{false};
+        std::atomic<bool> incompatible{false};
         std::atomic<uint32_t> consecutive_timeouts{0};
         std::atomic<int64_t> degraded_since_ms{0};
         std::atomic<uint64_t> remote_hits{0};
         std::atomic<uint64_t> local_fallbacks{0};
         std::atomic<uint64_t> timeouts{0};
         std::atomic<uint64_t> reconnects{0};
+        std::atomic<uint64_t> reconnect_attempts{0};
         std::atomic<uint64_t> late_replies_dropped{0};
         double exposed_wait_ms_ema = 0.0;
         bool ema_initialized = false;
@@ -2944,6 +2967,7 @@ private:
 
     mutable std::mutex peers_mu_;
     std::vector<std::unique_ptr<PeerState>> peers_;
+    std::unordered_set<std::string> incompatible_peers_;
 
     mutable std::mutex pending_mu_;
     std::condition_variable pending_cv_;
@@ -3072,21 +3096,57 @@ private:
         }
     }
 
-    bool read_and_validate_handshake(socket_t fd, ExpertPoolHandshake& hs) {
+    enum class ExpertPoolHandshakeResult {
+        Ok,
+        IoError,
+        Incompatible
+    };
+
+    ExpertPoolHandshakeResult read_and_validate_handshake(
+        socket_t fd, ExpertPoolHandshake& hs, const std::string& peer_addr) {
         if (!expert_pool_detail::recv_all_poll(fd, &hs, sizeof(hs), &stop_flag_, cfg_.connect_timeout_ms)) {
-            return false;
+            return ExpertPoolHandshakeResult::IoError;
         }
-        if (hs.magic != kExpertPoolMagic || hs.protocol_version != kExpertPoolProtocolVersion) return false;
-        if (hs.weight_digest_u64 != cfg_.weight_digest_u64) return false;
-        if (hs.hidden_dim != cfg_.hidden_dim || hs.num_experts != cfg_.num_experts) return false;
+        hs.quant_format[sizeof(hs.quant_format) - 1] = '\0';
+        const std::string peer_quant(hs.quant_format);
+        if (hs.magic != kExpertPoolMagic || hs.protocol_version != kExpertPoolProtocolVersion) {
+            fprintf(stderr,
+                    "[expert-pool] peer %s protocol mismatch (magic=0x%08x version=%u) — refusing incompatible peer and disabling auto-reconnect\n",
+                    peer_addr.c_str(), hs.magic, static_cast<unsigned>(hs.protocol_version));
+            return ExpertPoolHandshakeResult::Incompatible;
+        }
+        const bool digest_mismatch = (hs.weight_digest_u64 != cfg_.weight_digest_u64);
+        const bool quant_mismatch = (!cfg_.quant_format.empty() && cfg_.quant_format != peer_quant);
+        if (digest_mismatch || quant_mismatch) {
+            fprintf(stderr,
+                    "[expert-pool] peer %s digest mismatch (local=0x%016llx, peer=0x%016llx, local_quant=%s, peer_quant=%s) — refusing incompatible checkpoint and disabling auto-reconnect\n",
+                    peer_addr.c_str(),
+                    static_cast<unsigned long long>(cfg_.weight_digest_u64),
+                    static_cast<unsigned long long>(hs.weight_digest_u64),
+                    cfg_.quant_format.empty() ? "any" : cfg_.quant_format.c_str(),
+                    peer_quant.empty() ? "unknown" : peer_quant.c_str());
+            return ExpertPoolHandshakeResult::Incompatible;
+        }
+        if (hs.hidden_dim != cfg_.hidden_dim || hs.num_experts != cfg_.num_experts) {
+            fprintf(stderr,
+                    "[expert-pool] peer %s digest mismatch (local=0x%016llx, peer=0x%016llx, local_quant=%s, peer_quant=%s, local_shape=%ux%u, peer_shape=%ux%u) — refusing incompatible checkpoint and disabling auto-reconnect\n",
+                    peer_addr.c_str(),
+                    static_cast<unsigned long long>(cfg_.weight_digest_u64),
+                    static_cast<unsigned long long>(hs.weight_digest_u64),
+                    cfg_.quant_format.empty() ? "any" : cfg_.quant_format.c_str(),
+                    peer_quant.empty() ? "unknown" : peer_quant.c_str(),
+                    cfg_.hidden_dim, cfg_.num_experts, hs.hidden_dim, hs.num_experts);
+            return ExpertPoolHandshakeResult::Incompatible;
+        }
         if ((hs.flags & kExpertPoolFlagStandby) == 0u) {
-            if (hs.layer_start < 0 || hs.layer_end < hs.layer_start) return false;
+            if (hs.layer_start < 0 || hs.layer_end < hs.layer_start) {
+                fprintf(stderr,
+                        "[expert-pool] peer %s invalid layer range (%d..%d) — refusing incompatible peer and disabling auto-reconnect\n",
+                        peer_addr.c_str(), hs.layer_start, hs.layer_end);
+                return ExpertPoolHandshakeResult::Incompatible;
+            }
         }
-        if (!cfg_.quant_format.empty()) {
-            hs.quant_format[sizeof(hs.quant_format) - 1] = '\0';
-            if (cfg_.quant_format != std::string(hs.quant_format)) return false;
-        }
-        return true;
+        return ExpertPoolHandshakeResult::Ok;
     }
 
     void fail_rpc(uint64_t seq) {
@@ -3179,15 +3239,20 @@ private:
         int backoff_ms = std::max(10, cfg_.reconnect_initial_ms);
 
         while (!stop_flag_.load(std::memory_order_acquire)) {
+            if (peer->incompatible.load(std::memory_order_acquire)) {
+                break;
+            }
             if (!peer->connected.load(std::memory_order_acquire)) {
                 sleep_interruptible_ms(backoff_ms);
                 if (stop_flag_.load(std::memory_order_acquire)) break;
 
+                peer->reconnect_attempts.fetch_add(1u, std::memory_order_relaxed);
                 socket_t nfd = expert_pool_detail::connect_tcp_with_timeout(
                     peer->host, peer->port, cfg_.connect_timeout_ms, &stop_flag_);
                 if (nfd != kInvalidSocket) {
                     ExpertPoolHandshake hs{};
-                    if (read_and_validate_handshake(nfd, hs)) {
+                    const ExpertPoolHandshakeResult hres = read_and_validate_handshake(nfd, hs, peer->address);
+                    if (hres == ExpertPoolHandshakeResult::Ok) {
                         {
                             std::lock_guard<std::mutex> plk(peers_mu_);
                             apply_handshake_to_peer_locked(peer, hs);
@@ -3205,6 +3270,14 @@ private:
                         continue;
                     }
                     expert_pool_detail::shutdown_and_close(nfd);
+                    if (hres == ExpertPoolHandshakeResult::Incompatible) {
+                        peer->incompatible.store(true, std::memory_order_release);
+                        {
+                            std::lock_guard<std::mutex> plk(peers_mu_);
+                            incompatible_peers_.insert(peer->address);
+                        }
+                        break;
+                    }
                 }
                 backoff_ms = std::min(std::max(backoff_ms * 2, 10), std::max(cfg_.reconnect_max_ms, backoff_ms));
                 continue;

@@ -1659,6 +1659,7 @@ void MuseGlimmerModel::reset_cache(int slot_id) {
     impl_->df2_precommitted_len[(size_t)slot_id] = 0;
     if (slot_id < (int)pp_slot_history.size()) pp_slot_history[(size_t)slot_id].clear();
     if (slot_id < (int)pp_slot_needs_replay.size()) pp_slot_needs_replay[(size_t)slot_id] = false;
+    pp_spec_gate.reset_slot(slot_id);
     @autoreleasepool {
         id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
         id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
@@ -3128,6 +3129,11 @@ bool MuseGlimmerModel::spec_seed_history(int slot_id, const int32_t* toks, int n
 
 int MuseGlimmerModel::try_draft_tokens(
     int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id) {
+    if (pp_comm && pp_cfg.role == PpRole::Head && !pp_comm->is_failed_over() &&
+        pp_wan_cfg.effective_spec_batch(true, true)) {
+        num_draft = pp_spec_gate.effective_draft_k(slot_id, num_draft);
+        if (num_draft <= 0) return 0;
+    }
     if (impl_->df2_loaded) {
         if (!h_out_drafts || num_draft <= 0 || slot_id < 0 || slot_id >= max_slots) return 0;
         const int nd = std::min(num_draft, std::max(1, impl_->df2_block - 1));
@@ -3393,6 +3399,7 @@ void MuseGlimmerModel::forward_verify_greedy(
             std::memcpy(h_out_tokens, toks.data(), (size_t)L * sizeof(int32_t));
             const auto outcome = verify_pp_spec_greedy(start_pos, h_tokens + 1, draft_k_in, h_out_tokens);
             pp_wan_telemetry.record_spec_round(draft_k_in, outcome.accepted, outcome.needs_rollback);
+            pp_spec_gate.record_round(slot_id, draft_k_in, outcome.accepted);
             if (outcome.needs_rollback) {
                 pp_rollback_slot_state(slot_id, outcome.rollback_pos);
                 (void)pp_comm->send_rollback_slot(slot_id, outcome.rollback_pos, ++pp_req_seq);
@@ -3498,6 +3505,7 @@ void MuseGlimmerModel::forward_batch_verify_greedy(
                     h_positions[b], h_tokens + (size_t)b * (size_t)L + 1, L - 1,
                     h_out_tokens + (size_t)b * (size_t)L);
                 pp_wan_telemetry.record_spec_round(L - 1, outcome.accepted, outcome.needs_rollback);
+                pp_spec_gate.record_round(h_slots[b], L - 1, outcome.accepted);
                 if (outcome.needs_rollback) {
                     pp_rollback_slot_state(h_slots[b], outcome.rollback_pos);
                     (void)pp_comm->send_rollback_slot(h_slots[b], outcome.rollback_pos, ++pp_req_seq);
@@ -3624,6 +3632,7 @@ SpecVerifyResult MuseGlimmerModel::forward_verify_sampled(
                 temp, top_p, rng, 0.0f, draft_dists, think_tracker, top_k, min_p, dry_tracker);
             if (use_spec_batch) {
                 pp_wan_telemetry.record_spec_round(draft_k_in, outcome.accepted, outcome.needs_rollback);
+                pp_spec_gate.record_round(slot_id, draft_k_in, outcome.accepted);
             }
             if (outcome.needs_rollback) {
                 pp_rollback_slot_state(slot_id, outcome.rollback_pos);
@@ -3797,6 +3806,7 @@ void MuseGlimmerModel::forward_batch_verify_sampled(
                     min_ps ? min_ps[b] : 0.0f,
                     dry_trackers ? dry_trackers[b] : nullptr);
                 pp_wan_telemetry.record_spec_round(L - 1, outcome.accepted, outcome.needs_rollback);
+                pp_spec_gate.record_round(h_slots[b], L - 1, outcome.accepted);
                 if (outcome.needs_rollback) {
                     pp_rollback_slot_state(h_slots[b], outcome.rollback_pos);
                     (void)pp_comm->send_rollback_slot(h_slots[b], outcome.rollback_pos, ++pp_req_seq);

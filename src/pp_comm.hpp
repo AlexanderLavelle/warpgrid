@@ -895,6 +895,7 @@ struct PpConfig {
     std::string listen_host = "0.0.0.0";
     int listen_port = 0;
     int timeout_ms = 5000;
+    int boot_timeout_ms = 120000;
     bool local_fallback = false;
     uint64_t free_mem_bytes = 0;
     uint64_t total_mem_bytes = 0;
@@ -2458,7 +2459,7 @@ public:
             local_info_.flags |= kPpHandshakeFlagAckChain;
         }
         std::string err;
-        if (!accept_upstream_impl(std::max(100, cfg_.timeout_ms * 6), err)) {
+        if (!accept_upstream_impl(effective_boot_timeout_ms(), err)) {
             throw std::runtime_error(err.empty() ? "PpComm: accept_upstream failed" : err);
         }
     }
@@ -2491,8 +2492,9 @@ public:
             local_info_.flags |= kPpHandshakeFlagAckChain;
         }
 
+        const int boot_tmo = effective_boot_timeout_ms();
         const auto deadline = std::chrono::steady_clock::now() +
-                              std::chrono::milliseconds(std::max(100, cfg_.timeout_ms));
+                              std::chrono::milliseconds(boot_tmo);
         socket_t fd = kInvalidSocket;
         while (true) {
             fd = try_connect_once(cfg_.next_host, cfg_.next_port);
@@ -2510,14 +2512,14 @@ public:
 
         uint32_t local_cap = static_cast<uint32_t>(cfg_.wire_quant_mode) & kPpFrameCapWireQuantMask;
         if (cfg_.udp_fec_enabled) local_cap |= kPpFrameCapUdpFec;
-        if (!send_frame_with_reserved(downstream_fd_, PpMsgType::PP_MSG_HANDSHAKE, &local_info_, sizeof(local_info_), cfg_.timeout_ms, local_cap)) {
+        if (!send_frame_with_reserved(downstream_fd_, PpMsgType::PP_MSG_HANDSHAKE, &local_info_, sizeof(local_info_), boot_tmo, local_cap)) {
             telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
             close_downstream();
             throw std::runtime_error("PpComm: failed sending downstream handshake");
         }
 
         PpFrameHeader fh{};
-        if (!recv_exact_timeout(downstream_fd_, &fh, sizeof(fh), cfg_.timeout_ms) ||
+        if (!recv_exact_timeout(downstream_fd_, &fh, sizeof(fh), boot_tmo) ||
             fh.magic != kPpMagic || fh.version != kPpProtocolVersion ||
             fh.msg_type != (uint16_t)PpMsgType::PP_MSG_HANDSHAKE_ACK ||
             fh.payload_bytes < sizeof(PpHandshakeAck) ||
@@ -2527,7 +2529,7 @@ public:
             throw std::runtime_error("PpComm: invalid downstream handshake ack");
         }
         PpHandshakeAck ack{};
-        if (!recv_exact_timeout(downstream_fd_, &ack, sizeof(ack), cfg_.timeout_ms)) {
+        if (!recv_exact_timeout(downstream_fd_, &ack, sizeof(ack), boot_tmo)) {
             telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
             close_downstream();
             throw std::runtime_error("PpComm: failed reading downstream handshake ack");
@@ -2536,7 +2538,7 @@ public:
         std::vector<PpStageCapacityInfo> extra_caps(extra_count);
         if (extra_count > 0 &&
             !recv_exact_timeout(downstream_fd_, extra_caps.data(),
-                                extra_count * sizeof(PpStageCapacityInfo), cfg_.timeout_ms)) {
+                                extra_count * sizeof(PpStageCapacityInfo), boot_tmo)) {
             telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
             close_downstream();
             throw std::runtime_error("PpComm: failed reading downstream capacity chain");
@@ -2655,7 +2657,7 @@ public:
             telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
             return false;
         }
-        const int tmo = (timeout_ms_override > 0) ? timeout_ms_override : std::max(cfg_.timeout_ms * 12, 30000);
+        const int tmo = (timeout_ms_override > 0) ? timeout_ms_override : effective_boot_timeout_ms();
         PpFrameHeader fh{};
         if (!recv_exact_timeout(downstream_fd_, &fh, sizeof(fh), tmo) ||
             fh.magic != kPpMagic || fh.version != kPpProtocolVersion ||
@@ -2813,7 +2815,7 @@ public:
     template <typename LoaderFn>
     bool wait_and_apply_layer_assignment(PpAssignLayersHeader& out_local_assign, LoaderFn&& loader) {
         if (upstream_fd_ == kInvalidSocket) return false;
-        const int wait_tmo = std::max(cfg_.timeout_ms * 12, 30000);
+        const int wait_tmo = effective_boot_timeout_ms();
         PpFrameHeader fh{};
         if (!recv_exact_timeout(upstream_fd_, &fh, sizeof(fh), wait_tmo) ||
             fh.magic != kPpMagic || fh.version != kPpProtocolVersion ||
@@ -2925,7 +2927,7 @@ public:
     }
 
     bool sync_ready_barrier(int timeout_ms_override = -1) {
-        const int tmo = (timeout_ms_override > 0) ? timeout_ms_override : std::max(cfg_.timeout_ms * 12, 30000);
+        const int tmo = (timeout_ms_override > 0) ? timeout_ms_override : effective_boot_timeout_ms();
         if (cfg_.role == PpRole::Head) {
             return send_heartbeat_and_wait(0u, tmo);
         }
@@ -3904,6 +3906,10 @@ private:
         std::string endpoint;
     };
 
+    int effective_boot_timeout_ms() const {
+        return std::max(10, (cfg_.boot_timeout_ms > 0) ? cfg_.boot_timeout_ms : 120000);
+    }
+
     bool accept_upstream_impl(int wait_timeout_ms, std::string& err_out) {
         const bool has_deadline = (wait_timeout_ms > 0);
         const auto deadline = std::chrono::steady_clock::now() +
@@ -3939,8 +3945,9 @@ private:
             break;
         }
 
+        const int hs_tmo = (wait_timeout_ms > 0) ? wait_timeout_ms : cfg_.timeout_ms;
         PpFrameHeader fh{};
-        if (!recv_exact_timeout(upstream_fd_, &fh, sizeof(fh), cfg_.timeout_ms) ||
+        if (!recv_exact_timeout(upstream_fd_, &fh, sizeof(fh), hs_tmo) ||
             fh.magic != kPpMagic || fh.version != kPpProtocolVersion ||
             fh.msg_type != (uint16_t)PpMsgType::PP_MSG_HANDSHAKE ||
             fh.payload_bytes != sizeof(PpHandshakeInfo)) {
@@ -3950,7 +3957,7 @@ private:
             return false;
         }
         PpHandshakeInfo up_hs{};
-        if (!recv_exact_timeout(upstream_fd_, &up_hs, sizeof(up_hs), cfg_.timeout_ms)) {
+        if (!recv_exact_timeout(upstream_fd_, &up_hs, sizeof(up_hs), hs_tmo)) {
             telemetry_.errors.fetch_add(1u, std::memory_order_relaxed);
             close_upstream();
             err_out = "PpComm: failed reading upstream handshake payload";

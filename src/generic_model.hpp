@@ -908,6 +908,7 @@ public:
     PpConfig pp_cfg;
     PpWanSchedulerConfig pp_wan_cfg;
     PpWanTelemetry pp_wan_telemetry;
+    PpSpecBatchAdaptiveGate pp_spec_gate;
     std::unique_ptr<PpComm> pp_comm;
     int pp_layer_start = 0;
     int pp_layer_end = -1;
@@ -1480,6 +1481,7 @@ public:
         reset_cache_unlocked(slot_id);
         if (slot_id >= 0 && slot_id < (int)pp_slot_history_.size()) pp_slot_history_[(size_t)slot_id].clear();
         if (slot_id >= 0 && slot_id < (int)pp_slot_needs_replay_.size()) pp_slot_needs_replay_[(size_t)slot_id] = false;
+        pp_spec_gate.reset_slot(slot_id);
         if (pp_comm && pp_cfg.role == PpRole::Head && !pp_comm->is_failed_over()) {
             if (!pp_comm->send_reset_slot(slot_id, ++pp_req_seq) && pp_cfg.local_fallback) {
                 pp_comm->mark_failed_over();
@@ -2346,8 +2348,21 @@ public:
 
     // Returns actual number of speculative draft tokens proposed (0..k). For N-gram PLD, returns 0 on miss so
     // callers can run a single 1-token decode step with zero speculative overhead; draft_tokens() fills all k.
+    int effective_pp_spec_draft_k(int slot_id, int requested_k) {
+        if (pp_comm && pp_cfg.role == PpRole::Head && !pp_comm->is_failed_over() &&
+            pp_wan_cfg.effective_spec_batch(true, true)) {
+            return pp_spec_gate.effective_draft_k(slot_id, requested_k);
+        }
+        return requested_k;
+    }
+
     int try_draft_tokens(int32_t anchor_tok, int pos, int k, int32_t* out_drafts, int slot_id = 0) {
         std::lock_guard<std::mutex> lk(mu_);
+        if (pp_comm && pp_cfg.role == PpRole::Head && !pp_comm->is_failed_over() &&
+            pp_wan_cfg.effective_spec_batch(true, true)) {
+            k = pp_spec_gate.effective_draft_k(slot_id, k);
+            if (k <= 0) return 0;
+        }
         return draft_tokens_unlocked(anchor_tok, pos, k, out_drafts, slot_id, /*allow_gate=*/true);
     }
 
@@ -2402,6 +2417,7 @@ public:
                 std::memcpy(h_out_tokens, toks.data(), static_cast<size_t>(T) * sizeof(int32_t));
                 const auto outcome = verify_pp_spec_greedy(start_pos, h_tokens + 1, draft_k_in, h_out_tokens);
                 pp_wan_telemetry.record_spec_round(draft_k_in, outcome.accepted, outcome.needs_rollback);
+                pp_spec_gate.record_round(slot_id, draft_k_in, outcome.accepted);
                 if (outcome.needs_rollback) {
                     pp_rollback_slot_state_unlocked(slot_id, outcome.rollback_pos);
                     (void)pp_comm->send_rollback_slot(slot_id, outcome.rollback_pos, ++pp_req_seq);
@@ -2502,6 +2518,7 @@ public:
                     draft_dists, think_tracker, top_k, min_p, dry_tracker);
                 if (use_spec_batch) {
                     pp_wan_telemetry.record_spec_round(draft_k_in, outcome.accepted, outcome.needs_rollback);
+                    pp_spec_gate.record_round(slot_id, draft_k_in, outcome.accepted);
                 }
                 if (outcome.needs_rollback) {
                     pp_rollback_slot_state_unlocked(slot_id, outcome.rollback_pos);
@@ -2611,6 +2628,7 @@ public:
                             h_positions[b], h_tokens_flat + static_cast<size_t>(b) * L + 1, L - 1,
                             h_out_flat + static_cast<size_t>(b) * L);
                         pp_wan_telemetry.record_spec_round(L - 1, outcome.accepted, outcome.needs_rollback);
+                        pp_spec_gate.record_round(h_slots[b], L - 1, outcome.accepted);
                         if (outcome.needs_rollback) {
                             pp_rollback_slot_state_unlocked(h_slots[b], outcome.rollback_pos);
                             (void)pp_comm->send_rollback_slot(h_slots[b], outcome.rollback_pos, ++pp_req_seq);
@@ -2759,6 +2777,7 @@ public:
                         drys ? drys[b] : nullptr);
                     if (use_spec_batch) {
                         pp_wan_telemetry.record_spec_round(L - 1, outcome.accepted, outcome.needs_rollback);
+                        pp_spec_gate.record_round(h_slots[b], L - 1, outcome.accepted);
                     }
                     if (outcome.needs_rollback) {
                         pp_rollback_slot_state_unlocked(h_slots[b], outcome.rollback_pos);

@@ -88,6 +88,7 @@ public:
     PpConfig pp_cfg;
     PpWanSchedulerConfig pp_wan_cfg;
     PpWanTelemetry pp_wan_telemetry;
+    PpSpecBatchAdaptiveGate pp_spec_gate;
     std::unique_ptr<PpComm> pp_comm;
     int pp_layer_start = 0;
     int pp_layer_end = -1;
@@ -235,6 +236,13 @@ public:
         }
     }
     bool spec_seed_history(int slot_id, const int32_t* toks, int n, bool reset = false);
+    int effective_pp_spec_draft_k(int slot_id, int requested_k) {
+        if (pp_cfg.enabled() && pp_cfg.role == PpRole::Head && tp_size == 1 &&
+            pp_comm && !pp_comm->is_failed_over() && pp_wan_cfg.effective_spec_batch(true, true)) {
+            return pp_spec_gate.effective_draft_k(slot_id, requested_k);
+        }
+        return requested_k;
+    }
     int try_draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0);
     void draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0,
                       const DFlash2SelectParams* sel_params = nullptr, DraftTokenDist* h_out_q = nullptr) {

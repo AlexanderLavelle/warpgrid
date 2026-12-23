@@ -1407,7 +1407,7 @@ ExpertPoolGuard<ModelT> connect_and_plan_expert_peers(
             ++connected_peers;
             fprintf(stderr, "[expert-pool] connected peer %s (digest=0x%016llx deadline=%dms)\n",
                     peer_addr.c_str(), static_cast<unsigned long long>(pool_digest), deadline_ms);
-        } else {
+        } else if (!guard.client->is_peer_incompatible(peer_addr)) {
             fprintf(stderr, "[expert-pool] peer %s offline at boot (will auto-reconnect; expected digest=0x%016llx dim=%u E=%u quant=%s)\n",
                     peer_addr.c_str(), static_cast<unsigned long long>(pool_digest),
                     ccfg.hidden_dim, ccfg.num_experts, pool_quant.c_str());
@@ -1416,7 +1416,7 @@ ExpertPoolGuard<ModelT> connect_and_plan_expert_peers(
     for (const auto& hedge_addr : ep_transport.hedge_peers) {
         if (guard.client->add_hedge_peer(hedge_addr, true)) {
             fprintf(stderr, "[expert-pool] connected hedge peer %s\n", hedge_addr.c_str());
-        } else {
+        } else if (!guard.client->is_peer_incompatible(hedge_addr)) {
             fprintf(stderr, "[expert-pool] hedge peer %s offline at boot (will auto-reconnect)\n", hedge_addr.c_str());
         }
     }
@@ -1482,7 +1482,7 @@ ExpertPoolGuard<ModelT> attach_expert_peers(
         if (guard.client->add_peer(peer_addr, true)) {
             fprintf(stderr, "[expert-pool] connected peer %s (digest=0x%016llx deadline=%dms)\n",
                     peer_addr.c_str(), static_cast<unsigned long long>(pool_digest), deadline_ms);
-        } else {
+        } else if (!guard.client->is_peer_incompatible(peer_addr)) {
             fprintf(stderr, "[expert-pool] peer %s offline at boot (will auto-reconnect; expected digest=0x%016llx dim=%u E=%u quant=%s)\n",
                     peer_addr.c_str(), static_cast<unsigned long long>(pool_digest),
                     ccfg.hidden_dim, ccfg.num_experts, pool_quant.c_str());
@@ -1491,7 +1491,7 @@ ExpertPoolGuard<ModelT> attach_expert_peers(
     for (const auto& hedge_addr : ep_transport.hedge_peers) {
         if (guard.client->add_hedge_peer(hedge_addr, true)) {
             fprintf(stderr, "[expert-pool] connected hedge peer %s\n", hedge_addr.c_str());
-        } else {
+        } else if (!guard.client->is_peer_incompatible(hedge_addr)) {
             fprintf(stderr, "[expert-pool] hedge peer %s offline at boot (will auto-reconnect)\n", hedge_addr.c_str());
         }
     }
@@ -1959,6 +1959,17 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
+        else if (a == "--pp-boot-timeout-ms") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --pp-boot-timeout-ms requires a positive integer\n");
+                return 1;
+            }
+            try { pp_cfg.boot_timeout_ms = std::stoi(argv[++i]); } catch (...) { pp_cfg.boot_timeout_ms = -1; }
+            if (pp_cfg.boot_timeout_ms <= 0) {
+                fprintf(stderr, "Error: --pp-boot-timeout-ms must be > 0\n");
+                return 1;
+            }
+        }
         else if (a == "--pp-local-fallback") {
             pp_cfg.local_fallback = true;
         }
@@ -2261,7 +2272,8 @@ int main(int argc, char** argv) {
                     "  --seed-serve <port>    Run standalone lightweight TCP cluster seed registry server on <port>\n"
                     "  --discover-wait-ms <N> Discovery collection window in ms before primary connects (default: 2500, range: 100..60000)\n"
                     "  --pp-role <head|worker|tail> --pp-layers <start-end|auto> --pp-next <host:port> --pp-listen <[host:]port>\n"
-                    "  --pp-timeout-ms <N>    Pipeline parallelism TCP timeout in ms (default: 5000)\n"
+                    "  --pp-timeout-ms <N>    Pipeline parallelism per-step RPC timeout in ms (default: 5000)\n"
+                    "  --pp-boot-timeout-ms <N> Pipeline parallelism initial handshake & readiness barrier timeout in ms (default: 120000)\n"
                     "  --pp-local-fallback    Allow PP head node to execute remaining layers locally on peer failure\n"
                     "  --pp-spec-batch        Pack K+1 speculative draft tokens into 1 PP RTT (auto-enabled on PP head with drafter)\n"
                     "  --no-pp-spec-batch     Disable speculative batching across the PP cut\n"

@@ -282,6 +282,14 @@ tbody tr:hover{background:#f8fbfa}
         </div>
       </div>
 
+      <div class="card" id="warplink-transport-section" style="display:none">
+        <div class="section-head">
+          <h2>WarpLink Transport</h2>
+          <span class="pill" id="warplink-transport-badge">Active</span>
+        </div>
+        <div class="stat-list" id="warplink-transport-stats"></div>
+      </div>
+
       <div class="card" id="expert-pool-section" style="display:none">
         <div class="section-head">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
@@ -1113,6 +1121,55 @@ tbody tr:hover{background:#f8fbfa}
     return raw ? String(raw).toUpperCase() : "—";
   }
 
+  function renderWarpLinkTransport(okSnaps){
+    const section = document.getElementById("warplink-transport-section");
+    let hasActive = false;
+    let wireMode = "none";
+    let wireRaw = 0, wireSent = 0, hedgeWins = 0, fecRec = 0, specAmort = 0;
+    for (const { snap } of okSnaps) {
+      const data = snap.data || {};
+      const pp = data.pipeline_parallel;
+      if (pp && pp.totals && num(pp.totals.stage_count) > 0) {
+        hasActive = true;
+        const t = pp.totals;
+        const pm = String(t.wire_quant_mode || "none");
+        if (wireMode === "none" && pm !== "none") wireMode = pm;
+        wireRaw += num(t.wire_bytes_raw);
+        wireSent += num(t.wire_bytes_sent);
+        hedgeWins += num(t.hedge_wins);
+        fecRec += num(t.udp_fec_recoveries);
+        if (num(t.pp_spec_rtt_amortization) > specAmort) specAmort = num(t.pp_spec_rtt_amortization);
+      }
+      const ep = data.expert_pool;
+      if (ep && ep.totals && num(ep.totals.total_peers) > 0) {
+        hasActive = true;
+        const t = ep.totals;
+        const em = String(t.wire_quant_mode || "none");
+        if (wireMode === "none" && em !== "none") wireMode = em;
+        wireRaw += num(t.wire_bytes_raw);
+        wireSent += num(t.wire_bytes_sent);
+        hedgeWins += num(t.hedge_wins);
+        fecRec += num(t.udp_fec_recoveries);
+      }
+    }
+    if (!hasActive) {
+      section.style.display = "none";
+      return false;
+    }
+    section.style.display = "";
+    const badge = document.getElementById("warplink-transport-badge");
+    badge.textContent = wireMode !== "none" ? wireMode.toUpperCase() : "Active";
+    badge.className = "pill";
+    const wireRatio = (wireSent > 0 && wireRaw > 0) ? (wireRaw / wireSent) : 1;
+    renderStatList("warplink-transport-stats", [
+      ["Wire Quant Ratio", wireMode + (wireSent > 0 ? (" (" + fmtNum(wireRatio, 2) + "x · " + fmtBytes(wireSent) + " / " + fmtBytes(wireRaw) + ")") : ""), true],
+      ["Hedge Race Wins", fmtNum(hedgeWins, 0)],
+      ["UDP FEC Recoveries", fmtNum(fecRec, 0)],
+      ["Spec RTT Amortization", specAmort > 0 ? (fmtNum(specAmort, 2) + "x") : "—"]
+    ]);
+    return true;
+  }
+
   function renderExpertPool(okSnaps){
     const section = document.getElementById("expert-pool-section");
     let activeEp = null;
@@ -1512,6 +1569,7 @@ tbody tr:hover{background:#f8fbfa}
     const tsGrid = document.getElementById("tiering-storage-grid");
     tsGrid.style.display = (coldVis || csVis) ? "" : "none";
     tsGrid.classList.toggle("single", (coldVis ? 1 : 0) + (csVis ? 1 : 0) === 1);
+    renderWarpLinkTransport(okSnaps);
     renderExpertPool(okSnaps);
     renderPipelineParallel(okSnaps);
 

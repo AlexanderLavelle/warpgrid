@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <random>
 #include <thread>
 #include <utility>
@@ -113,6 +114,124 @@ struct PpWanTelemetry {
         pp_microbatch_steps.store(0u, std::memory_order_relaxed);
         pp_microbatch_overlap_ms_bits.store(0u, std::memory_order_relaxed);
     }
+};
+
+struct PpSpecBatchAdaptiveGateConfig {
+    double ema_alpha = 0.25;
+    double low_accept_threshold = 1.5;
+    double recover_accept_threshold = 1.5;
+    int warmup_rounds = 4;
+    int reprobe_interval = 16;
+    int reprobe_k = 2;
+};
+
+struct PpSpecBatchSlotGateState {
+    double mean_a_ema = 0.0;
+    uint64_t rounds = 0;
+    uint64_t steps_since_probe = 0;
+    int cap_k = -1;
+    bool initialized = false;
+};
+
+class PpSpecBatchAdaptiveGate {
+public:
+    explicit PpSpecBatchAdaptiveGate(PpSpecBatchAdaptiveGateConfig cfg = {}) : cfg_(cfg) {}
+
+    int effective_draft_k(int slot_id, int requested_k) {
+        if (requested_k <= 0) return 0;
+        if (slot_id < 0) return requested_k;
+        std::lock_guard<std::mutex> lk(mu_);
+        auto& st = slot_ref_locked(slot_id);
+        if (st.rounds < static_cast<uint64_t>(std::max(0, cfg_.warmup_rounds))) {
+            return requested_k;
+        }
+        if (st.cap_k < 0 || st.cap_k >= requested_k) {
+            return requested_k;
+        }
+        if (st.cap_k == 0) {
+            const uint64_t interval = static_cast<uint64_t>(std::max(1, cfg_.reprobe_interval));
+            if (st.steps_since_probe + 1u >= interval) {
+                st.steps_since_probe = 0u;
+                return std::min(requested_k, std::max(1, cfg_.reprobe_k));
+            }
+            ++st.steps_since_probe;
+            return 0;
+        }
+        return st.cap_k;
+    }
+
+    void record_round(int slot_id, int draft_k, int accepted) {
+        if (slot_id < 0 || draft_k <= 0) return;
+        if (accepted < 0) accepted = 0;
+        if (accepted > draft_k) accepted = draft_k;
+        std::lock_guard<std::mutex> lk(mu_);
+        auto& st = slot_ref_locked(slot_id);
+        const double a = static_cast<double>(accepted);
+        const double alpha = std::clamp(cfg_.ema_alpha, 0.01, 1.0);
+        if (!st.initialized) {
+            st.mean_a_ema = a;
+            st.initialized = true;
+        } else {
+            st.mean_a_ema = alpha * a + (1.0 - alpha) * st.mean_a_ema;
+        }
+        ++st.rounds;
+        if (st.rounds < static_cast<uint64_t>(std::max(0, cfg_.warmup_rounds))) {
+            return;
+        }
+        const double eff_low_thresh = std::min(cfg_.low_accept_threshold, static_cast<double>(draft_k));
+        const double eff_recover_thresh = std::min(cfg_.recover_accept_threshold, static_cast<double>(draft_k));
+        if (st.cap_k == 0) {
+            if (a >= eff_recover_thresh) {
+                st.mean_a_ema = std::max(st.mean_a_ema, a);
+                st.cap_k = std::max(1, draft_k);
+                st.steps_since_probe = 0u;
+            } else {
+                st.steps_since_probe = 0u;
+            }
+            return;
+        }
+        if (st.mean_a_ema < eff_low_thresh) {
+            if (st.cap_k < 0) {
+                st.cap_k = (draft_k > 2) ? (draft_k / 2) : 0;
+            } else if (st.cap_k > 2) {
+                st.cap_k = st.cap_k / 2;
+            } else {
+                st.cap_k = 0;
+            }
+            st.steps_since_probe = 0u;
+        } else if (st.mean_a_ema >= eff_recover_thresh && st.cap_k > 0) {
+            st.cap_k = -1;
+            st.steps_since_probe = 0u;
+        }
+    }
+
+    void reset_slot(int slot_id) {
+        if (slot_id < 0) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (static_cast<size_t>(slot_id) < slots_.size()) {
+            slots_[static_cast<size_t>(slot_id)] = PpSpecBatchSlotGateState{};
+        }
+    }
+
+    PpSpecBatchSlotGateState slot_state(int slot_id) const {
+        if (slot_id < 0) return PpSpecBatchSlotGateState{};
+        std::lock_guard<std::mutex> lk(mu_);
+        if (static_cast<size_t>(slot_id) >= slots_.size()) return PpSpecBatchSlotGateState{};
+        return slots_[static_cast<size_t>(slot_id)];
+    }
+
+private:
+    PpSpecBatchSlotGateState& slot_ref_locked(int slot_id) {
+        const size_t idx = static_cast<size_t>(slot_id);
+        if (idx >= slots_.size()) {
+            slots_.resize(idx + 1u);
+        }
+        return slots_[idx];
+    }
+
+    PpSpecBatchAdaptiveGateConfig cfg_{};
+    mutable std::mutex mu_;
+    std::vector<PpSpecBatchSlotGateState> slots_;
 };
 
 struct PpSpecBatchPack {

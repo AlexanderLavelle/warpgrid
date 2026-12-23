@@ -28,6 +28,15 @@ template <typename C, typename R, typename... A>
 struct member_fn_owner<R (C::*)(A...)> { using type = C; };
 
 template <typename M>
+inline int apply_pp_spec_gate_compat(M& model, int slot_id, int requested_k) {
+    if (requested_k <= 0) return 0;
+    if constexpr (requires { model.effective_pp_spec_draft_k(slot_id, requested_k); }) {
+        return model.effective_pp_spec_draft_k(slot_id, requested_k);
+    }
+    return requested_k;
+}
+
+template <typename M>
 inline int try_draft_tokens_compat(M& model, int32_t anchor, int pos, int k, int32_t* out_drafts, int slot_id) {
     if constexpr (requires { model.try_draft_tokens(anchor, pos, k, out_drafts, slot_id); }) {
         // If a subclass (e.g. a test double inheriting GenericTransformerModel) shadows draft_tokens()
@@ -1324,6 +1333,14 @@ class OpenAIServer : public HttpServerBase {
                         verify_k = 0;
                     }
                 }
+                if (!skip_df2_pre_draft && is_df2) {
+                    cur_k = apply_pp_spec_gate_compat(model_, r->slot_id, cur_k);
+                    verify_k = std::min(verify_k, cur_k);
+                    if (cur_k <= 0) {
+                        skip_df2_pre_draft = true;
+                        verify_k = 0;
+                    }
+                }
                 auto t_vcap0 = std::chrono::steady_clock::now();
                 if (skip_df2_pre_draft) {
                 } else if (is_df2 && r->temperature > 0.0f) {
@@ -1868,6 +1885,19 @@ class OpenAIServer : public HttpServerBase {
                     int draft_k_batch = is_df2 ? std::min(model_.draft_k, std::max(batch_k, 1)) : batch_k;
                     auto t_vcap_batch0 = std::chrono::steady_clock::now();
                     if (is_df2 && B > 1) {
+                        int gated_k = 0;
+                        for (int b = 0; b < B; ++b) {
+                            gated_k = std::max(gated_k, apply_pp_spec_gate_compat(model_, h_slots[b], draft_k_batch));
+                        }
+                        if (gated_k <= 0) {
+                            batch_k = 0;
+                            L = 1;
+                            for (int b = 0; b < B; ++b) {
+                                verify_in[b] = h_anchors[b];
+                            }
+                        } else {
+                        draft_k_batch = gated_k;
+                        batch_k = std::min(batch_k, gated_k);
                         model_.draft_tokens_batch(
                             h_anchors, h_pos, h_slots, B, draft_k_batch,
                             flat_drafts, any_stochastic ? h_sel_params : nullptr,
@@ -1897,6 +1927,7 @@ class OpenAIServer : public HttpServerBase {
                                 b_q_ptrs[b] = &b_q_vecs[b];
                             }
                         }
+                        }
                     } else {
                         bool skip_b1_pre_draft = false;
                         if (is_df2 && B == 1 && vcap_enabled && force_verify_k <= 0) {
@@ -1907,6 +1938,18 @@ class OpenAIServer : public HttpServerBase {
                                 batch_k = 0;
                             } else if (r0->df2_bypass_guard.should_skip_spec()) {
                                 r0->df2_bypass_guard.on_skipped_step();
+                                skip_b1_pre_draft = true;
+                                batch_k = 0;
+                            }
+                        }
+                        if (!skip_b1_pre_draft && is_df2) {
+                            int gated_k = 0;
+                            for (int b = 0; b < B; ++b) {
+                                gated_k = std::max(gated_k, apply_pp_spec_gate_compat(model_, active[dec_indices[b]]->slot_id, draft_k_batch));
+                            }
+                            draft_k_batch = gated_k;
+                            batch_k = std::min(batch_k, gated_k);
+                            if (draft_k_batch <= 0) {
                                 skip_b1_pre_draft = true;
                                 batch_k = 0;
                             }
