@@ -1,5 +1,9 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <TargetConditionals.h>
+#if TARGET_OS_IOS
+#include <os/proc.h>
+#endif
 #include <dispatch/dispatch.h>
 #include "models/qwen4/metal/model.hpp"
 #include "models/qwen4/fitq_weights.hpp"
@@ -6073,7 +6077,14 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             impl_->pso_df2_topk16_merge != nil;
         Qwen4MetalMemoryPlanInput pin{};
         pin.phys_ram_gib = (double)[[NSProcessInfo processInfo] physicalMemory] / kGiB;
-        pin.gpu_ws_gib = (double)impl_->dev.recommendedMaxWorkingSetSize / kGiB;
+        uint64_t q4_ws_bytes = (uint64_t)impl_->dev.recommendedMaxWorkingSetSize;
+#if TARGET_OS_IOS
+        const uint64_t q4_jetsam_avail = static_cast<uint64_t>(os_proc_available_memory());
+        if (q4_jetsam_avail > 0) {
+            q4_ws_bytes = (q4_ws_bytes > 0) ? std::min<uint64_t>(q4_ws_bytes, q4_jetsam_avail) : q4_jetsam_avail;
+        }
+#endif
+        pin.gpu_ws_gib = (double)q4_ws_bytes / kGiB;
         Qwen4MetalMemoryPlan mem_plan{};
         mem_plan.wired_budget_gib = pin.gpu_ws_gib * 0.85;
         std::string fitq_path;

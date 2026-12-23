@@ -163,6 +163,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/cold_moe_cache.hpp"
 #include "metal/metal_smallbox.hpp"
 #include "../src/tier_policy.hpp"
+#include "../src/mobile_memory_policy.hpp"
 #include "../src/telemetry.hpp"
 #include "../src/memory_budget.hpp"
 #include "../src/expert_eviction.hpp"
@@ -187,6 +188,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/exl3_math.hpp"
 #define WARPGRID_MOBILE_API_IMPLEMENTATION
 #include "../src/android/warpgrid_mobile_api.h"
+#include "../src/android/litert_npu_plugin.hpp"
 #ifndef _WIN32
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -8723,8 +8725,11 @@ static void test_model_family_detection() {
     auto mistral = cfg(R"({"architectures":["MistralForCausalLM"]})");
     EXPECT_TRUE(mistral.family == ModelFamily::LlamaGeneric);
     auto gemma3 = cfg(R"({"model_type":"gemma3","architectures":["Gemma3ForCausalLM"]})");
-    EXPECT_TRUE(gemma3.family == ModelFamily::LlamaGeneric && !gemma3.runnable_generic);
-    EXPECT_TRUE(gemma3.note.find("soft-capping") != std::string::npos);
+    EXPECT_TRUE(gemma3.family == ModelFamily::LlamaGeneric && gemma3.runnable_generic);
+    auto gemma4 = cfg(R"({"model_type":"gemma4","architectures":["Gemma4ForCausalLM"]})");
+    EXPECT_TRUE(gemma4.family == ModelFamily::LlamaGeneric && gemma4.runnable_generic);
+    auto gemma5 = cfg(R"({"model_type":"gemma5","architectures":["Gemma5ForCausalLM"],"num_experts":8})");
+    EXPECT_TRUE(gemma5.family == ModelFamily::LlamaGeneric && gemma5.is_moe && gemma5.runnable_generic);
 
     // DFlash2 drafter (model_type qwen3) must never be treated as a primary model.
     auto draft = cfg(R"({"model_type":"qwen3","architectures":["DFlash2DraftModel"]})");
@@ -8772,15 +8777,15 @@ static void test_model_family_detection() {
         EXPECT_TRUE(f.note.find("MLA") != std::string::npos && f.runnable_generic);
         std::remove(p.c_str());
     }
-    {   // Wave 5B: runnable weights + a tokenizer the engine cannot run (SentencePiece 'llama', or none) are
+    {   // Runnable weights + an unsupported tokenizer ('bert', or none) are
         // refused at detection time, with the reason in the note (no late failure in configure_tokenizer).
-        EXPECT_TRUE(ink::gguf_tokenizer_model_supported("gpt2"));
-        EXPECT_TRUE(!ink::gguf_tokenizer_model_supported("llama") && !ink::gguf_tokenizer_model_supported(""));
-        for (const char* tm : {"llama", ""}) {
+        EXPECT_TRUE(ink::gguf_tokenizer_model_supported("gpt2") && ink::gguf_tokenizer_model_supported("llama"));
+        EXPECT_TRUE(!ink::gguf_tokenizer_model_supported("bert") && !ink::gguf_tokenizer_model_supported(""));
+        for (const char* tm : {"bert", ""}) {
             e7::GgufBuilder gb;
             gb.string("general.architecture", "llama");
             if (*tm) gb.string("tokenizer.ggml.model", tm);
-            std::string p = e7::tmp_path("spm.gguf");
+            std::string p = e7::tmp_path("unsupported_tok.gguf");
             e7::write_bytes(p, gb.build());
             auto f = ink::detect_model_family(p);
             EXPECT_TRUE(f.family == ModelFamily::LlamaGeneric && !f.runnable_generic);
@@ -8877,7 +8882,498 @@ static void test_retired_model_families_explicitly_blocked() {
     EXPECT_TRUE(ink::classify_arch("deepseek41_flash") == ModelFamily::DeepSeekV2MLA);
     EXPECT_TRUE(ink::classify_arch("kimi_k2") == ModelFamily::DeepSeekV2MLA);
     EXPECT_TRUE(ink::classify_arch("gemma3") == ModelFamily::LlamaGeneric);
+    EXPECT_TRUE(ink::classify_arch("gemma4") == ModelFamily::LlamaGeneric);
+    EXPECT_TRUE(ink::classify_arch("gemma5") == ModelFamily::LlamaGeneric);
     EXPECT_TRUE(ink::classify_arch("llama") == ModelFamily::LlamaGeneric);
+}
+
+static void test_gemma_3_4_5_gguf_support() {
+    using namespace ink;
+    using namespace ink::gguf;
+
+    struct GemmaRefLayer {
+        std::vector<float> an, pan, fn, pfn, qn, kn, wq, wk, wv, wo, wg, wu, wd;
+        float layer_scale = 1.0f;
+        bool has_layer_scale = false;
+    };
+    struct GemmaRef {
+        int D = 64, L = 4, Hq = 4, Hkv = 2, hd = 16, I = 128, V = 0, nV = 0;
+        float eps = 1e-6f;
+        float rms_offset = 1.0f;
+        bool v_norm_unweighted = false;
+        float theta_global = 1000000.0f;
+        float theta_local = 10000.0f;
+        int sw_size = 3;
+        int sw_pattern = 2;
+        std::vector<uint8_t> sw_layers;
+        float attn_scale = 0.0f;
+        float query_pre_attn_scalar = 256.0f;
+        float attn_softcap = 50.0f;
+        float final_softcap = 30.0f;
+        std::vector<float> emb, out, onorm;
+        std::vector<GemmaRefLayer> layers;
+    };
+
+    auto ref_rms_gemma = [](const std::vector<double>& x, const std::vector<float>& w, std::vector<double>& y,
+                            float eps, float offset) {
+        double ss = 0.0;
+        for (double v : x) ss += v * v;
+        double r = 1.0 / std::sqrt(ss / (double)x.size() + eps);
+        y.resize(x.size());
+        for (size_t i = 0; i < x.size(); ++i) y[i] = x[i] * r * ((double)offset + (double)w[i]);
+    };
+
+    auto ref_gelu_tanh = [](double x) {
+        return 0.5 * x * (1.0 + std::tanh(0.7978845608028654 * (x + 0.044715 * x * x * x)));
+    };
+
+    auto build_gemma_gguf = [&](const std::string& arch, const std::string& path, bool is_gemma4, uint32_t seed) -> GemmaRef {
+        GemmaRef R;
+        R.rms_offset = is_gemma4 ? 0.0f : 1.0f;
+        R.v_norm_unweighted = is_gemma4;
+        if (is_gemma4) {
+            R.sw_layers = {1u, 0u, 1u, 0u};
+            R.sw_pattern = 0;
+            R.attn_scale = 0.0f;
+            R.query_pre_attn_scalar = 0.0f;
+        }
+        std::mt19937 rng(seed);
+        e7::GgufBuilder gb;
+        gb.string("general.architecture", arch);
+        gb.string("general.name", "tiny-" + arch);
+        gb.u32(arch + ".block_count", (uint32_t)R.L);
+        gb.u32(arch + ".context_length", 4096);
+        gb.u32(arch + ".embedding_length", (uint32_t)R.D);
+        gb.u32(arch + ".feed_forward_length", (uint32_t)R.I);
+        gb.u32(arch + ".attention.head_count", (uint32_t)R.Hq);
+        gb.u32(arch + ".attention.head_count_kv", (uint32_t)R.Hkv);
+        gb.u32(arch + ".attention.key_length", (uint32_t)R.hd);
+        gb.u32(arch + ".attention.value_length", (uint32_t)R.hd);
+        gb.f32(arch + ".attention.layer_norm_rms_epsilon", R.eps);
+        if (!is_gemma4) {
+            gb.f32(arch + ".attention.layer_norm_rms_offset", R.rms_offset);
+        }
+        gb.f32(arch + ".rope.freq_base", R.theta_global);
+        gb.f32(arch + (is_gemma4 ? ".rope.local_freq_base" : ".rope.freq_base_swa"), R.theta_local);
+        gb.u32(arch + ".attention.sliding_window", (uint32_t)R.sw_size);
+        if (is_gemma4) {
+            gb.arr_i32(arch + ".attention.sliding_window_pattern", {1, 0, 1, 0});
+        } else {
+            gb.u32(arch + ".attention.sliding_window_pattern", (uint32_t)R.sw_pattern);
+            gb.f32(arch + ".attention.query_pre_attn_scalar", R.query_pre_attn_scalar);
+        }
+        gb.f32(arch + (is_gemma4 ? ".attention.logit_softcap" : ".attn_logit_softcapping"), R.attn_softcap);
+        gb.f32(arch + (is_gemma4 ? ".final_logit_softcap" : ".final_logit_softcapping"), R.final_softcap);
+
+        std::vector<std::string> toks = e7::gpt2_byte_tokens();
+        std::vector<int32_t> types(256, 1);
+        auto special = [&](const std::string& s) { toks.push_back(s); types.push_back(3); };
+        special("<bos>");
+        special("<eos>");
+        if (is_gemma4) {
+            special("<|turn>");
+            special("<turn|>");
+            special("<|channel>");
+            special("<channel|>");
+        } else {
+            special("<start_of_turn>");
+            special("<end_of_turn>");
+        }
+        toks.push_back("he");
+        types.push_back(1);
+        R.nV = (int)toks.size();
+        R.V = R.nV + 2;
+        gb.string("tokenizer.ggml.model", "gpt2");
+        gb.string("tokenizer.ggml.pre", "gpt2");
+        gb.arr_str("tokenizer.ggml.tokens", toks);
+        if (!is_gemma4) {
+            gb.arr_i32("tokenizer.ggml.token_type", types);
+        }
+        gb.arr_str("tokenizer.ggml.merges", {"h e"});
+        gb.u32("tokenizer.ggml.bos_token_id", 256);
+        gb.u32("tokenizer.ggml.eos_token_id", 257);
+
+        auto norm_init = [&](size_t n) {
+            auto v = e7::randn(rng, n, 0.15f);
+            if (is_gemma4) {
+                for (auto& x : v) x += 1.0f;
+            }
+            return v;
+        };
+
+        const int qd = R.Hq * R.hd, kvd = R.Hkv * R.hd;
+        R.emb = gb.tensor("token_embd.weight", {R.D, R.V}, GGML_F32, e7::randn(rng, (size_t)R.V * R.D, 0.25f));
+        R.out = R.emb;
+        R.onorm = gb.tensor("output_norm.weight", {R.D}, GGML_F32, norm_init((size_t)R.D));
+        for (int l = 0; l < R.L; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            GemmaRefLayer Lr;
+            Lr.an = gb.tensor(p + "attn_norm.weight", {R.D}, GGML_F32, norm_init((size_t)R.D));
+            Lr.pan = gb.tensor(p + "post_attention_norm.weight", {R.D}, GGML_F32, norm_init((size_t)R.D));
+            Lr.fn = gb.tensor(p + "ffn_norm.weight", {R.D}, GGML_F32, norm_init((size_t)R.D));
+            Lr.pfn = gb.tensor(p + (is_gemma4 ? "post_ffn_norm.weight" : "post_ffw_norm.weight"), {R.D}, GGML_F32,
+                               norm_init((size_t)R.D));
+            if (is_gemma4) {
+                Lr.layer_scale = 0.85f + 0.05f * (float)l;
+                Lr.has_layer_scale = true;
+                gb.tensor(p + "layer_output_scale.weight", {1}, GGML_F32, std::vector<float>{Lr.layer_scale});
+            }
+            Lr.qn = gb.tensor(p + "attn_q_norm.weight", {R.hd}, GGML_F32, norm_init((size_t)R.hd));
+            Lr.kn = gb.tensor(p + "attn_k_norm.weight", {R.hd}, GGML_F32, norm_init((size_t)R.hd));
+            Lr.wq = gb.tensor(p + "attn_q.weight", {R.D, qd}, GGML_F32, e7::randn(rng, (size_t)qd * R.D, 0.2f));
+            Lr.wk = gb.tensor(p + "attn_k.weight", {R.D, kvd}, GGML_F32, e7::randn(rng, (size_t)kvd * R.D, 0.2f));
+            Lr.wv = gb.tensor(p + "attn_v.weight", {R.D, kvd}, GGML_F32, e7::randn(rng, (size_t)kvd * R.D, 0.2f));
+            Lr.wo = gb.tensor(p + "attn_output.weight", {qd, R.D}, GGML_F32, e7::randn(rng, (size_t)R.D * qd, 0.2f));
+            Lr.wg = gb.tensor(p + "ffn_gate.weight", {R.D, R.I}, GGML_F32, e7::randn(rng, (size_t)R.I * R.D, 0.2f));
+            Lr.wu = gb.tensor(p + "ffn_up.weight", {R.D, R.I}, GGML_F32, e7::randn(rng, (size_t)R.I * R.D, 0.2f));
+            Lr.wd = gb.tensor(p + "ffn_down.weight", {R.I, R.D}, GGML_F32, e7::randn(rng, (size_t)R.D * R.I, 0.2f));
+            R.layers.push_back(std::move(Lr));
+        }
+        e7::write_bytes(path, gb.build());
+        return R;
+    };
+
+    auto ref_gemma_forward = [&](const GemmaRef& R, const std::vector<int32_t>& toks) {
+        const int T = (int)toks.size(), D = R.D, hd = R.hd, G = R.Hq / R.Hkv;
+        const double emb_scale = std::sqrt((double)D);
+        const double attn_scale = (R.attn_scale > 0.0f)
+                                      ? (double)R.attn_scale
+                                      : ((R.query_pre_attn_scalar > 0.0f)
+                                             ? (1.0 / std::sqrt((double)R.query_pre_attn_scalar))
+                                             : (R.v_norm_unweighted ? 1.0 : (1.0 / std::sqrt((double)hd))));
+        std::vector<std::vector<double>> x((size_t)T, std::vector<double>((size_t)D));
+        for (int t = 0; t < T; ++t) {
+            for (int d = 0; d < D; ++d) {
+                x[(size_t)t][(size_t)d] = (double)R.emb[(size_t)toks[(size_t)t] * D + d] * emb_scale;
+            }
+        }
+        for (int li = 0; li < R.L; ++li) {
+            const GemmaRefLayer& Lr = R.layers[(size_t)li];
+            const bool is_sliding = !R.sw_layers.empty() ? (R.sw_layers[(size_t)li] != 0)
+                                                         : (((li + 1) % R.sw_pattern) != 0);
+            const float theta = is_sliding ? R.theta_local : R.theta_global;
+            const int win = is_sliding ? R.sw_size : 0;
+            std::vector<std::vector<double>> Q((size_t)T), Kc((size_t)T), Vc((size_t)T);
+            std::vector<double> xn;
+            for (int t = 0; t < T; ++t) {
+                ref_rms_gemma(x[(size_t)t], Lr.an, xn, R.eps, R.rms_offset);
+                Q[(size_t)t] = e7::ref_matvec(Lr.wq, xn, R.Hq * hd);
+                Kc[(size_t)t] = e7::ref_matvec(Lr.wk, xn, R.Hkv * hd);
+                Vc[(size_t)t] = e7::ref_matvec(Lr.wv, xn, R.Hkv * hd);
+                for (int h = 0; h < R.Hq; ++h) {
+                    double* q = Q[(size_t)t].data() + (size_t)h * hd;
+                    std::vector<double> tmp(q, q + hd), o;
+                    ref_rms_gemma(tmp, Lr.qn, o, R.eps, R.rms_offset);
+                    std::copy(o.begin(), o.end(), q);
+                    e7::ref_rope(q, t, hd, theta, true);
+                }
+                for (int h = 0; h < R.Hkv; ++h) {
+                    double* k = Kc[(size_t)t].data() + (size_t)h * hd;
+                    std::vector<double> tmp(k, k + hd), o;
+                    ref_rms_gemma(tmp, Lr.kn, o, R.eps, R.rms_offset);
+                    std::copy(o.begin(), o.end(), k);
+                    e7::ref_rope(k, t, hd, theta, true);
+                    if (R.v_norm_unweighted) {
+                        double* v = Vc[(size_t)t].data() + (size_t)h * hd;
+                        double ss = 0.0;
+                        for (int i = 0; i < hd; ++i) ss += v[i] * v[i];
+                        double r = 1.0 / std::sqrt(ss / (double)hd + R.eps);
+                        for (int i = 0; i < hd; ++i) v[i] *= r;
+                    }
+                }
+            }
+            for (int t = 0; t < T; ++t) {
+                std::vector<double> att((size_t)R.Hq * hd, 0.0);
+                const int j_lo = win > 0 ? std::max(0, t + 1 - win) : 0;
+                for (int h = 0; h < R.Hq; ++h) {
+                    const int kvh = h / G;
+                    std::vector<double> s((size_t)t + 1, 0.0);
+                    double mx = -1e300;
+                    for (int j = j_lo; j <= t; ++j) {
+                        double d = 0.0;
+                        for (int i = 0; i < hd; ++i) d += Q[(size_t)t][(size_t)h * hd + i] * Kc[(size_t)j][(size_t)kvh * hd + i];
+                        double sc = d * attn_scale;
+                        if (R.attn_softcap > 0.0f) sc = (double)R.attn_softcap * std::tanh(sc / (double)R.attn_softcap);
+                        s[(size_t)j] = sc;
+                        mx = std::max(mx, sc);
+                    }
+                    double sum = 0.0;
+                    for (int j = j_lo; j <= t; ++j) { s[(size_t)j] = std::exp(s[(size_t)j] - mx); sum += s[(size_t)j]; }
+                    for (int j = j_lo; j <= t; ++j) {
+                        for (int i = 0; i < hd; ++i) {
+                            att[(size_t)h * hd + i] += (s[(size_t)j] / sum) * Vc[(size_t)j][(size_t)kvh * hd + i];
+                        }
+                    }
+                }
+                auto o = e7::ref_matvec(Lr.wo, att, D);
+                std::vector<double> on;
+                ref_rms_gemma(o, Lr.pan, on, R.eps, R.rms_offset);
+                for (int d = 0; d < D; ++d) x[(size_t)t][(size_t)d] += on[(size_t)d];
+
+                ref_rms_gemma(x[(size_t)t], Lr.fn, xn, R.eps, R.rms_offset);
+                auto g = e7::ref_matvec(Lr.wg, xn, R.I);
+                auto u = e7::ref_matvec(Lr.wu, xn, R.I);
+                for (int i = 0; i < R.I; ++i) g[(size_t)i] = ref_gelu_tanh(g[(size_t)i]) * u[(size_t)i];
+                auto dn = e7::ref_matvec(Lr.wd, g, D);
+                std::vector<double> dnn;
+                ref_rms_gemma(dn, Lr.pfn, dnn, R.eps, R.rms_offset);
+                for (int d = 0; d < D; ++d) x[(size_t)t][(size_t)d] += dnn[(size_t)d];
+                if (Lr.has_layer_scale) {
+                    for (int d = 0; d < D; ++d) x[(size_t)t][(size_t)d] *= (double)Lr.layer_scale;
+                }
+            }
+        }
+        std::vector<double> logits((size_t)T * R.V, 0.0);
+        std::vector<double> hn;
+        for (int t = 0; t < T; ++t) {
+            ref_rms_gemma(x[(size_t)t], R.onorm, hn, R.eps, R.rms_offset);
+            auto l = e7::ref_matvec(R.out, hn, R.V);
+            for (int v = 0; v < R.nV; ++v) {
+                double val = l[(size_t)v];
+                if (R.final_softcap > 0.0f) val = (double)R.final_softcap * std::tanh(val / (double)R.final_softcap);
+                logits[(size_t)t * R.V + v] = val;
+            }
+        }
+        return logits;
+    };
+
+    for (const auto& tc : std::vector<std::pair<std::string, bool>>{{"gemma3", false}, {"gemma4", true}}) {
+        const bool is_g4 = tc.second;
+        const std::string path = e7::tmp_path("tiny_" + tc.first + ".gguf");
+        const GemmaRef R = build_gemma_gguf(tc.first, path, is_g4, is_g4 ? 4444u : 3333u);
+
+        auto fam = detect_model_family(path);
+        EXPECT_TRUE(fam.family == ModelFamily::LlamaGeneric);
+        EXPECT_TRUE(fam.runnable_generic);
+        EXPECT_TRUE(!fam.hybrid_linear_attention);
+
+        GenericTransformerModel m;
+        m.quiet = true;
+        m.n_threads = 2;
+        m.load(path, 256, 32, 2);
+        EXPECT_TRUE(m.cfg.is_gemma);
+        EXPECT_TRUE(m.cfg.use_geglu);
+        EXPECT_TRUE(m.cfg.rope_neox);
+        EXPECT_TRUE(m.cfg.qk_norm);
+        EXPECT_TRUE(std::fabs(m.cfg.rms_weight_offset - R.rms_offset) < 1e-6f);
+        EXPECT_TRUE(std::fabs(m.cfg.embedding_scale - std::sqrt((float)R.D)) < 1e-5f);
+        EXPECT_EQ(m.cfg.sliding_window_size, R.sw_size);
+        EXPECT_EQ(m.cfg.sliding_window_pattern, R.sw_pattern);
+        EXPECT_EQ(m.cfg.sliding_window_layers.size(), R.sw_layers.size());
+        EXPECT_TRUE(std::fabs(m.cfg.attn_scale - R.attn_scale) < 1e-6f);
+        EXPECT_TRUE(std::fabs(m.cfg.rope_theta - R.theta_global) < 1e-3f);
+        EXPECT_TRUE(std::fabs(m.cfg.rope_theta_local - R.theta_local) < 1e-3f);
+        EXPECT_TRUE(std::fabs(m.cfg.attn_logit_softcap - R.attn_softcap) < 1e-5f);
+        EXPECT_TRUE(std::fabs(m.cfg.final_logit_softcap - R.final_softcap) < 1e-5f);
+        EXPECT_TRUE(std::fabs(m.cfg.final_logit_softcapping) < 1e-6f);
+
+        const std::vector<int32_t> toks = e7::test_tokens(16, R.nV, 707);
+        const std::vector<double> ref = ref_gemma_forward(R, toks);
+
+        // SWA ring-buffer KV cache: hybrid SWA+Global models page only global layers
+        // (1 of 2 layers here -> 2x paged KV reduction; 6 of 34 on Gemma 3 4B -> 5.7x reduction).
+        EXPECT_TRUE(m.swa_ring_bytes() > 0);
+        const size_t full_f16_per_tok = (size_t)R.L * (size_t)R.Hkv * (size_t)R.hd * 2 * 2;
+        EXPECT_TRUE(m.kv_bytes_per_token() <= full_f16_per_tok / 2);
+
+        std::vector<float> all_logits;
+        m.forward_all_logits(toks.data(), (int)toks.size(), 0, all_logits, 0);
+        for (int t = 0; t < (int)toks.size(); ++t) {
+            std::vector<float> rf((size_t)R.nV);
+            double max_diff = 0.0;
+            for (int v = 0; v < R.nV; ++v) {
+                float got = all_logits[(size_t)t * R.V + v];
+                EXPECT_TRUE(std::isfinite(got));
+                EXPECT_TRUE(std::fabs(got) <= R.final_softcap + 1e-4f);
+                rf[(size_t)v] = (float)ref[(size_t)t * R.V + v];
+                max_diff = std::max(max_diff, std::fabs((double)got - ref[(size_t)t * R.V + v]));
+            }
+            EXPECT_TRUE(e7::cosine(all_logits.data() + (size_t)t * R.V, rf.data(), R.nV) > 0.9999);
+            EXPECT_TRUE(max_diff < 2e-2);
+            EXPECT_EQ(e7::argmax_n(all_logits.data() + (size_t)t * R.V, R.nV), e7::argmax_n(rf.data(), R.nV));
+        }
+
+        m.reset_cache(1);
+        for (int t = 0; t < (int)toks.size(); ++t) {
+            std::vector<float> step_logits;
+            m.forward_logits(&toks[(size_t)t], 1, t, step_logits, 1);
+            EXPECT_EQ(e7::argmax_n(step_logits.data(), R.nV),
+                      e7::argmax_n(all_logits.data() + (size_t)t * R.V, R.nV));
+        }
+
+        // Verify SWA ring-buffer prefix snapshot/restore past the sliding-window boundary (pos 8 > sw_size 4).
+        m.reset_cache(0);
+        m.reset_cache(1);
+        std::vector<float> pre_logits;
+        m.forward_logits(toks.data(), 8, 0, pre_logits, 0);
+        auto snap = m.snapshot_prefix(0, 8);
+        m.restore_prefix(1, snap);
+        for (int t = 8; t < (int)toks.size(); ++t) {
+            std::vector<float> step_logits;
+            m.forward_logits(&toks[(size_t)t], 1, t, step_logits, 1);
+            EXPECT_TRUE(e7::cosine(step_logits.data(), all_logits.data() + (size_t)t * R.V, R.nV) > 0.9999);
+            EXPECT_EQ(e7::argmax_n(step_logits.data(), R.nV),
+                      e7::argmax_n(all_logits.data() + (size_t)t * R.V, R.nV));
+        }
+
+        Tokenizer tok;
+        configure_tokenizer_from_gguf(m.gguf, fam, tok, true);
+        EXPECT_TRUE(tok.chat_template == (is_g4 ? Tokenizer::ChatTemplate::Gemma4 : Tokenizer::ChatTemplate::Gemma));
+        EXPECT_EQ(tok.bos_id, 256);
+        EXPECT_EQ(tok.eos_id, 259);
+        EXPECT_EQ(tok.eos_alt_id, 257);
+        const auto req = json::parse(
+            R"({"messages":[{"role":"system","content":"sys"},{"role":"user","content":"hi"},{"role":"assistant","content":"ok"},{"role":"user","content":"go"}],"reasoning_effort":"none"})");
+        const auto ids = tok.encode_chat(req);
+        EXPECT_EQ(ids.front(), 256);
+        EXPECT_EQ(std::count(ids.begin(), ids.end(), 258), is_g4 ? 5 : 4);
+        EXPECT_EQ(std::count(ids.begin(), ids.end(), 259), is_g4 ? 4 : 3);
+        const std::string rendered = tok.decode(ids, false);
+        if (is_g4) {
+            EXPECT_TRUE(tok.uses_think_tags());
+            EXPECT_EQ(tok.thinking_id, 260);
+            EXPECT_EQ(tok.thinking_end_id, 261);
+            EXPECT_TRUE(rendered.find("<|turn>system\nsys<turn|>\n<|turn>user\nhi<turn|>\n") != std::string::npos);
+            EXPECT_TRUE(rendered.find("<|turn>model\nok<turn|>\n") != std::string::npos);
+            EXPECT_TRUE(rendered.find("<|turn>user\ngo<turn|>\n<|turn>model\n<|channel>thought\n<channel|>") != std::string::npos);
+        } else {
+            EXPECT_TRUE(rendered.find("<start_of_turn>user\nsys\n\nhi<end_of_turn>\n") != std::string::npos);
+            EXPECT_TRUE(rendered.find("<start_of_turn>model\nok<end_of_turn>\n") != std::string::npos);
+            EXPECT_TRUE(rendered.find("<start_of_turn>user\ngo<end_of_turn>\n<start_of_turn>model\n") != std::string::npos);
+        }
+
+        std::remove(path.c_str());
+    }
+
+    {
+        const std::string path = e7::tmp_path("tiny_gemma5_moe.gguf");
+        std::mt19937 rng(5555u);
+        e7::GgufBuilder gb;
+        const int D = 64, L = 2, Hq = 4, Hkv = 2, hd = 16, I = 128, Ie = 64, E = 4;
+        gb.string("general.architecture", "gemma5");
+        gb.string("general.name", "tiny-gemma5");
+        gb.u32("gemma5.block_count", (uint32_t)L);
+        gb.u32("gemma5.context_length", 8192);
+        gb.u32("gemma5.embedding_length", (uint32_t)D);
+        gb.u32("gemma5.feed_forward_length", (uint32_t)I);
+        gb.u32("gemma5.attention.head_count", (uint32_t)Hq);
+        gb.u32("gemma5.attention.head_count_kv", (uint32_t)Hkv);
+        gb.u32("gemma5.attention.key_length", (uint32_t)hd);
+        gb.u32("gemma5.attention.value_length", (uint32_t)hd);
+        gb.f32("gemma5.attention.layer_norm_rms_epsilon", 1e-6f);
+        gb.f32("gemma5.rope.freq_base", 1000000.0f);
+        gb.f32("gemma5.rope.freq_base_swa", 10000.0f);
+        gb.u32("gemma5.attention.sliding_window", 4);
+        gb.u32("gemma5.full_attention_interval", 2);
+        gb.u32("gemma5.expert_count", (uint32_t)E);
+        gb.u32("gemma5.expert_used_count", 2);
+        gb.u32("gemma5.expert_feed_forward_length", (uint32_t)Ie);
+        gb.u32("gemma5.leading_dense_block_count", 1);
+
+        std::vector<std::string> toks = e7::gpt2_byte_tokens();
+        std::vector<int32_t> types(256, 1);
+        for (const char* sp : {"<bos>", "<eos>", "<|turn>", "<turn|>"}) {
+            toks.emplace_back(sp);
+            types.push_back(3);
+        }
+        const int V = (int)toks.size();
+        gb.string("tokenizer.ggml.model", "gpt2");
+        gb.string("tokenizer.ggml.pre", "gpt2");
+        gb.arr_str("tokenizer.ggml.tokens", toks);
+        gb.arr_i32("tokenizer.ggml.token_type", types);
+        gb.arr_str("tokenizer.ggml.merges", {});
+
+        auto ones_ish = [&](size_t n) {
+            auto v = e7::randn(rng, n, 0.1f);
+            for (auto& x : v) x += 1.0f;
+            return v;
+        };
+        const int qd = Hq * hd, kvd = Hkv * hd;
+        gb.tensor("token_embd.weight", {D, V}, GGML_F32, e7::randn(rng, (size_t)V * D, 0.2f));
+        gb.tensor("output_norm.weight", {D}, GGML_F32, ones_ish((size_t)D));
+        for (int l = 0; l < L; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            gb.tensor(p + "attn_norm.weight", {D}, GGML_F32, ones_ish((size_t)D));
+            gb.tensor(p + "post_attention_norm.weight", {D}, GGML_F32, ones_ish((size_t)D));
+            gb.tensor(p + "ffn_norm.weight", {D}, GGML_F32, ones_ish((size_t)D));
+            gb.tensor(p + "post_ffw_norm.weight", {D}, GGML_F32, ones_ish((size_t)D));
+            gb.tensor(p + "attn_q_norm.weight", {hd}, GGML_F32, ones_ish((size_t)hd));
+            gb.tensor(p + "attn_k_norm.weight", {hd}, GGML_F32, ones_ish((size_t)hd));
+            gb.tensor(p + "attn_q.weight", {D, qd}, GGML_F32, e7::randn(rng, (size_t)qd * D, 0.15f));
+            gb.tensor(p + "attn_k.weight", {D, kvd}, GGML_F32, e7::randn(rng, (size_t)kvd * D, 0.15f));
+            gb.tensor(p + "attn_v.weight", {D, kvd}, GGML_F32, e7::randn(rng, (size_t)kvd * D, 0.15f));
+            gb.tensor(p + "attn_output.weight", {qd, D}, GGML_F32, e7::randn(rng, (size_t)D * qd, 0.15f));
+            if (l == 0) {
+                gb.tensor(p + "ffn_gate.weight", {D, I}, GGML_F32, e7::randn(rng, (size_t)I * D, 0.15f));
+                gb.tensor(p + "ffn_up.weight", {D, I}, GGML_F32, e7::randn(rng, (size_t)I * D, 0.15f));
+                gb.tensor(p + "ffn_down.weight", {I, D}, GGML_F32, e7::randn(rng, (size_t)D * I, 0.15f));
+            } else {
+                gb.tensor(p + "ffn_gate_inp.weight", {D, E}, GGML_F32, e7::randn(rng, (size_t)E * D, 0.15f));
+                gb.tensor(p + "ffn_gate_exps.weight", {D, Ie, E}, GGML_F32, e7::randn(rng, (size_t)E * Ie * D, 0.15f));
+                gb.tensor(p + "ffn_up_exps.weight", {D, Ie, E}, GGML_F32, e7::randn(rng, (size_t)E * Ie * D, 0.15f));
+                gb.tensor(p + "ffn_down_exps.weight", {Ie, D, E}, GGML_F32, e7::randn(rng, (size_t)E * D * Ie, 0.15f));
+            }
+        }
+        e7::write_bytes(path, gb.build());
+
+        auto fam = detect_model_family(path);
+        EXPECT_TRUE(fam.family == ModelFamily::LlamaGeneric);
+        EXPECT_TRUE(fam.is_moe);
+        EXPECT_TRUE(fam.runnable_generic);
+
+        GenericTransformerModel m;
+        m.quiet = true;
+        m.n_threads = 2;
+        m.load(path, 256, 32, 1);
+        EXPECT_TRUE(m.cfg.is_gemma);
+        EXPECT_EQ(m.cfg.expert_count, E);
+
+        std::vector<int32_t> toks_in = {256, 10, 20, 30};
+        std::vector<float> logits;
+        m.forward_logits(toks_in.data(), (int)toks_in.size(), 0, logits, 0);
+        EXPECT_EQ((int)logits.size(), V);
+        for (float v : logits) EXPECT_TRUE(std::isfinite(v));
+        int32_t next_tok = m.forward_and_greedy(toks_in.data(), 1, (int)toks_in.size(), 0);
+        EXPECT_TRUE(next_tok >= 0 && next_tok < V);
+
+        std::remove(path.c_str());
+    }
+
+    {
+        auto check_gated = [&](const std::string& arch, const std::string& extra_k, uint32_t extra_v,
+                               const std::string& needle, int exp_ple, int exp_kv_shared) {
+            e7::GgufBuilder gb;
+            gb.string("general.architecture", arch);
+            gb.string("tokenizer.ggml.model", "gpt2");
+            gb.u32(arch + ".block_count", 2);
+            gb.u32(arch + ".embedding_length", 64);
+            gb.u32(arch + ".attention.head_count", 4);
+            gb.u32(arch + ".attention.key_length", 16);
+            gb.u32(arch + ".attention.value_length", 16);
+            gb.u32(extra_k, extra_v);
+            const std::string p = e7::tmp_path("gemma_gate_" + arch + ".gguf");
+            e7::write_bytes(p, gb.build());
+            auto f = detect_model_family(p);
+            EXPECT_TRUE(f.family == ModelFamily::LlamaGeneric);
+            EXPECT_TRUE(!f.runnable_generic);
+            EXPECT_TRUE(f.note.find(needle) != std::string::npos);
+            EXPECT_EQ(f.ple_dim, exp_ple);
+            EXPECT_EQ(f.kv_shared_layers, exp_kv_shared);
+            bool threw = false;
+            try {
+                GenericTransformerModel m;
+                m.quiet = true;
+                m.load(p, 256, 32, 1);
+            } catch (const std::exception&) {
+                threw = true;
+            }
+            EXPECT_TRUE(threw);
+            std::remove(p.c_str());
+        };
+        check_gated("gemma5", "gemma5.embedding_length_per_layer_input", 64, "PLE", 64, 0);
+        check_gated("gemma5", "gemma5.attention.shared_kv_layers", 1, "shared KV", 0, 1);
+        check_gated("gemma5", "gemma5.attention.key_length_swa", 32, "sliding-window head/RoPE", 0, 0);
+    }
 }
 
 static void test_gguf_loader_synthetic_v3_roundtrip() {
@@ -15799,6 +16295,150 @@ static void test_android_mobile_c_api_hw_metrics_and_tiny_gguf_smoke() {
     printf("  [android-mobile-api] hw_json + load(kv=q8) + stream(%d tok) + reentry/deferred-unload + strict-utf8 PASS\n", n_gen);
 }
 
+static void test_android_mobile_lan_openai_server() {
+    wg_mobile_server_stop();
+    wg_mobile_unload();
+    EXPECT_EQ(wg_mobile_init(), WG_MOBILE_OK);
+    EXPECT_EQ(wg_mobile_server_is_running(), 0);
+
+    {
+        auto st = json::parse(wg_mobile_server_status_json());
+        EXPECT_TRUE(st.is_object());
+        EXPECT_TRUE(!st["running"].as_bool(true));
+        EXPECT_EQ(st["bind_host"].as_str(), std::string(""));
+        EXPECT_EQ(st["port"].as_int(-1), 0);
+        EXPECT_TRUE(!st["auth_required"].as_bool(true));
+        EXPECT_EQ(st["active_requests"].as_int(-1), 0);
+        EXPECT_EQ(st["total_requests"].as_int(-1), 0);
+        EXPECT_EQ(st["model_id"].as_str(), std::string(""));
+    }
+
+    EXPECT_EQ(wg_mobile_server_start("0.0.0.0", 0, nullptr, 1), WG_MOBILE_ERR_INVALID);
+    EXPECT_TRUE(std::strlen(wg_mobile_last_error()) > 0);
+    EXPECT_EQ(wg_mobile_server_start("0.0.0.0", 0, "", 1), WG_MOBILE_ERR_INVALID);
+    EXPECT_EQ(wg_mobile_server_start("0.0.0.0", 0, "   \t\n  ", 1), WG_MOBILE_ERR_INVALID);
+    EXPECT_EQ(wg_mobile_server_start("::", 0, nullptr, 1), WG_MOBILE_ERR_INVALID);
+    EXPECT_EQ(wg_mobile_server_start("192.168.1.50", 0, "", 1), WG_MOBILE_ERR_INVALID);
+    EXPECT_EQ(wg_mobile_server_start("127.0.0.1", -1, nullptr, 1), WG_MOBILE_ERR_INVALID);
+    EXPECT_EQ(wg_mobile_server_start("127.0.0.1", 70000, nullptr, 1), WG_MOBILE_ERR_INVALID);
+    EXPECT_EQ(wg_mobile_server_start("127.0.0.1", 0, nullptr, -1), WG_MOBILE_ERR_INVALID);
+    EXPECT_EQ(wg_mobile_server_start("not a host", 0, "valid-lan-key-0123456789", 1), WG_MOBILE_ERR_INVALID);
+    EXPECT_EQ(wg_mobile_server_start("0.0.0.0", 0, "bad-key\r\nX-Inject: 1", 1), WG_MOBILE_ERR_INVALID);
+    EXPECT_EQ(wg_mobile_server_start("0.0.0.0", 0, "wg-mobile-lan-secret-key-0123456789", 1), WG_MOBILE_ERR_INVALID);
+    EXPECT_EQ(wg_mobile_server_is_running(), 0);
+
+    e7::TinySpec sp;
+    sp.arch = "llama";
+    sp.bias = false;
+    sp.template_kind = "llama3";
+    sp.seed = 99;
+    const std::string path = e7::tmp_path("mobile_lan_server.gguf");
+    (void)e7::build_tiny_gguf(sp, path);
+
+    EXPECT_EQ(wg_mobile_load_model(path.c_str(), 512, 2, 0, 1), WG_MOBILE_OK);
+    EXPECT_EQ(wg_mobile_is_loaded(), 1);
+
+    EXPECT_EQ(wg_mobile_server_start("0.0.0.0", 0, nullptr, 1), WG_MOBILE_ERR_INVALID);
+    EXPECT_EQ(wg_mobile_server_start("0.0.0.0", 0, "   ", 1), WG_MOBILE_ERR_INVALID);
+    EXPECT_EQ(wg_mobile_server_is_running(), 0);
+
+    const std::string api_key = "wg-mobile-lan-secret-key-0123456789";
+    EXPECT_EQ(wg_mobile_server_start("0.0.0.0", 0, api_key.c_str(), 2), WG_MOBILE_OK);
+    EXPECT_EQ(wg_mobile_server_is_running(), 1);
+    EXPECT_EQ(std::string(wg_mobile_last_error()), std::string(""));
+
+    auto st_run = json::parse(wg_mobile_server_status_json());
+    EXPECT_TRUE(st_run["running"].as_bool(false));
+    EXPECT_EQ(st_run["bind_host"].as_str(), std::string("0.0.0.0"));
+    const int bound_port = st_run["port"].as_int(0);
+    EXPECT_TRUE(bound_port > 0 && bound_port <= 65535);
+    EXPECT_TRUE(st_run["auth_required"].as_bool(false));
+    EXPECT_EQ(st_run["active_requests"].as_int(-1), 0);
+    const std::string model_id = st_run["model_id"].as_str();
+    EXPECT_TRUE(!model_id.empty());
+
+    EXPECT_EQ(wg_mobile_server_start("0.0.0.0", 0, api_key.c_str(), 1), WG_MOBILE_ERR_BUSY);
+    EXPECT_EQ(wg_mobile_generate("hello", 4, 0.0f, nullptr, nullptr), WG_MOBILE_ERR_BUSY);
+    EXPECT_EQ(wg_mobile_load_model(path.c_str(), 512, 2, 0, 1), WG_MOBILE_ERR_BUSY);
+
+    const std::string auth_hdr = "Authorization: Bearer " + api_key + "\r\n";
+
+    auto r_health = cov::http_req(bound_port, "GET", "/health");
+    EXPECT_EQ(r_health.status, 200);
+    EXPECT_EQ(json::parse(r_health.body)["status"].as_str(), std::string("ok"));
+
+    auto r_models_unauth = cov::http_req(bound_port, "GET", "/v1/models");
+    EXPECT_EQ(r_models_unauth.status, 401);
+
+    const std::string chat_non_stream =
+        "{\"model\":" + json::escape_str(model_id) +
+        ",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":4,\"temperature\":0.0,\"stream\":false}";
+    auto r_chat_unauth = cov::http_req(bound_port, "POST", "/v1/chat/completions", chat_non_stream);
+    EXPECT_EQ(r_chat_unauth.status, 401);
+
+    auto r_chat_wrong = cov::http_req(bound_port, "POST", "/v1/chat/completions", chat_non_stream,
+                                      "Authorization: Bearer wrong-key\r\n");
+    EXPECT_EQ(r_chat_wrong.status, 401);
+
+    auto r_models = cov::http_req(bound_port, "GET", "/v1/models", "", auth_hdr);
+    EXPECT_EQ(r_models.status, 200);
+    auto models_json = json::parse(r_models.body);
+    EXPECT_EQ(models_json["object"].as_str(), std::string("list"));
+    EXPECT_TRUE(models_json["data"].is_array() && models_json["data"].arr.size() == 1);
+    EXPECT_EQ(models_json["data"].arr[0]["id"].as_str(), model_id);
+
+    auto r_chat = cov::http_req(bound_port, "POST", "/v1/chat/completions", chat_non_stream, auth_hdr);
+    EXPECT_EQ(r_chat.status, 200);
+    auto chat_json = json::parse(r_chat.body);
+    EXPECT_EQ(chat_json["object"].as_str(), std::string("chat.completion"));
+    EXPECT_TRUE(chat_json["choices"].is_array() && !chat_json["choices"].arr.empty());
+    EXPECT_EQ(chat_json["choices"].arr[0]["message"]["role"].as_str(), std::string("assistant"));
+    EXPECT_TRUE(chat_json["usage"]["completion_tokens"].as_int(0) >= 1);
+
+    const std::string chat_stream =
+        "{\"model\":" + json::escape_str(model_id) +
+        ",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":4,\"temperature\":0.0,\"stream\":true}";
+    auto r_sse = cov::http_req(bound_port, "POST", "/v1/chat/completions", chat_stream, auth_hdr);
+    EXPECT_EQ(r_sse.status, 200);
+    EXPECT_TRUE(r_sse.headers.find("text/event-stream") != std::string::npos);
+    bool saw_done = false;
+    auto frames = cov::sse_frames(r_sse.body, &saw_done);
+    EXPECT_TRUE(saw_done);
+    EXPECT_TRUE(!frames.empty());
+
+    auto st_after = json::parse(wg_mobile_server_status_json());
+    EXPECT_TRUE(st_after["total_requests"].as_int(0) >= 2);
+    EXPECT_EQ(st_after["active_requests"].as_int(-1), 0);
+
+    wg_mobile_server_stop();
+    EXPECT_EQ(wg_mobile_server_is_running(), 0);
+    wg_mobile_server_stop();
+    auto st_stopped = json::parse(wg_mobile_server_status_json());
+    EXPECT_TRUE(!st_stopped["running"].as_bool(true));
+    EXPECT_EQ(st_stopped["port"].as_int(-1), 0);
+
+    const std::string long_prompt(300, 'a');
+    const int n_gen = wg_mobile_generate(long_prompt.c_str(), 4, 0.0f, nullptr, nullptr);
+    EXPECT_TRUE(n_gen >= 1 && n_gen <= 4);
+
+    EXPECT_EQ(wg_mobile_server_start("127.0.0.1", 0, nullptr, 1), WG_MOBILE_OK);
+    EXPECT_EQ(wg_mobile_server_is_running(), 1);
+    auto st_lo = json::parse(wg_mobile_server_status_json());
+    EXPECT_TRUE(!st_lo["auth_required"].as_bool(true));
+    const int lo_port = st_lo["port"].as_int(0);
+    EXPECT_TRUE(lo_port > 0);
+    auto r_lo_models = cov::http_req(lo_port, "GET", "/v1/models");
+    EXPECT_EQ(r_lo_models.status, 200);
+
+    wg_mobile_unload();
+    EXPECT_EQ(wg_mobile_is_loaded(), 0);
+    wg_mobile_server_stop();
+    EXPECT_EQ(wg_mobile_server_is_running(), 0);
+
+    std::remove(path.c_str());
+    printf("  [android-mobile-lan-server] fail-closed auth + 0.0.0.0:%d SSE/non-stream + stop/unload PASS\n", bound_port);
+}
+
 static void test_ngram_drafter_lookup_hit_miss_and_match_preference() {
     int32_t d[8];
     auto reset = [&]() { for (auto& x : d) x = -7; };
@@ -17369,6 +18009,7 @@ int main(int argc, char** argv) {
     run_test("test_generic_model_tiny_forward_and_kv_parity", test_generic_model_tiny_forward_and_kv_parity);
     run_test("test_generic_kv_int4_sink_f16_and_q4_1", test_generic_kv_int4_sink_f16_and_q4_1);
     run_test("test_generic_tokenizer_templates_and_unsupported_archs", test_generic_tokenizer_templates_and_unsupported_archs);
+    run_test("test_gemma_3_4_5_gguf_support", test_gemma_3_4_5_gguf_support);
     run_test("test_generic_kv_block_pool_serves_openai_requests", test_generic_kv_block_pool_serves_openai_requests);
     run_test("test_gguf_pretokenizers_contractions_digits_whitespace", test_gguf_pretokenizers_contractions_digits_whitespace);
     run_test("test_gguf_prewarm_reads_whole_file_and_keeps_tensors", test_gguf_prewarm_reads_whole_file_and_keeps_tensors);
@@ -17470,6 +18111,7 @@ int main(int argc, char** argv) {
     run_test("test_storage_preflight_nvme_hmb_and_slave_chains", test_storage_preflight_nvme_hmb_and_slave_chains);
     run_test("test_portable_snapdragon_arm_riscv_rvv_and_topology", test_portable_snapdragon_arm_riscv_rvv_and_topology);
     run_test("test_android_mobile_c_api_hw_metrics_and_tiny_gguf_smoke", test_android_mobile_c_api_hw_metrics_and_tiny_gguf_smoke);
+    run_test("test_android_mobile_lan_openai_server", test_android_mobile_lan_openai_server);
     run_test("test_dell_r2_decode_pool_ngram_gate_prewarm_and_c99_plugin", test_dell_r2_decode_pool_ngram_gate_prewarm_and_c99_plugin);
     run_test("test_ngram_drafter_lookup_hit_miss_and_match_preference", test_ngram_drafter_lookup_hit_miss_and_match_preference);
     run_test("test_ngram_drafter_lookup_bounds_safety", test_ngram_drafter_lookup_bounds_safety);
@@ -22470,6 +23112,773 @@ int main(int argc, char** argv) {
     run_test("test_cold_moe_cold_start_prefill_warmup", test_cold_moe_cold_start_prefill_warmup);
     run_test("test_cold_moe_fast_victim_selector_and_ghost_admission", test_cold_moe_fast_victim_selector_and_ghost_admission);
     run_test("test_cold_moe_telemetry_counters_export", test_cold_moe_telemetry_counters_export);
+
+    run_test("mobile_memory_policy_proc_meminfo_and_host_probe", [] {
+        uint64_t total = 0, avail = 0;
+        const std::string sample =
+            "MemTotal:       12288000 kB\n"
+            "MemFree:         2048000 kB\n"
+            "MemAvailable:    7680000 kB\n"
+            "Buffers:          128000 kB\n"
+            "Cached:          3072000 kB\n";
+        EXPECT_TRUE(ink::parse_proc_meminfo(sample, total, avail));
+        EXPECT_EQ(total, 12288000ull * 1024ull);
+        EXPECT_EQ(avail, 7680000ull * 1024ull);
+
+        uint64_t total_legacy = 0, avail_legacy = 0;
+        const std::string legacy_kernel =
+            "MemTotal:        8192000 kB\n"
+            "MemFree:         1000000 kB\n"
+            "Buffers:          200000 kB\n"
+            "Cached:          2500000 kB\n";
+        EXPECT_TRUE(ink::parse_proc_meminfo(legacy_kernel, total_legacy, avail_legacy));
+        EXPECT_EQ(total_legacy, 8192000ull * 1024ull);
+        EXPECT_EQ(avail_legacy, 3700000ull * 1024ull);
+
+        uint64_t bad_t = 99, bad_a = 99;
+        EXPECT_TRUE(!ink::parse_proc_meminfo("garbage without meminfo fields\n", bad_t, bad_a));
+        EXPECT_EQ(bad_t, 0ull);
+        EXPECT_EQ(bad_a, 0ull);
+
+        const ink::MobileMemoryProbe probe = ink::probe_mobile_memory_budget();
+        EXPECT_TRUE(probe.probe_ok);
+        EXPECT_TRUE(probe.total_ram_bytes > 0ull);
+        EXPECT_TRUE(probe.available_bytes > 0ull);
+        EXPECT_TRUE(probe.available_bytes <= probe.total_ram_bytes);
+        EXPECT_TRUE(probe.safe_headroom_fraction > 0.0 && probe.safe_headroom_fraction <= 1.0);
+    });
+
+    run_test("mobile_memory_policy_expert_slot_count", [] {
+        constexpr uint64_t kMiB = 1024ull * 1024ull;
+        EXPECT_EQ(ink::expert_slot_count(0, 2 * kMiB, 1024, 8), 0);
+        EXPECT_EQ(ink::expert_slot_count(512 * kMiB, 0, 1024, 8), 0);
+        EXPECT_EQ(ink::expert_slot_count(512 * kMiB, 2 * kMiB, 0, 8), 0);
+        EXPECT_EQ(ink::expert_slot_count(10 * kMiB, 2 * kMiB, 1024, 8), 0);
+        EXPECT_EQ(ink::expert_slot_count(16 * kMiB, 2 * kMiB, 1024, 8), 8);
+        EXPECT_EQ(ink::expert_slot_count(512 * kMiB, 2 * kMiB, 1024, 8), 256);
+        EXPECT_EQ(ink::expert_slot_count(4096 * kMiB, 2 * kMiB, 1024, 8), 1024);
+    });
+
+    run_test("mobile_memory_policy_iphone_8gb_and_12gb_pro_jetsam", [] {
+        constexpr uint64_t kGiB = 1024ull * 1024ull * 1024ull;
+
+        ink::MobileMemoryPlanInput ip8_small;
+        ip8_small.platform = ink::MobilePlatform::IOS;
+        ip8_small.total_ram_bytes = 8ull * kGiB;
+        ip8_small.available_ram_bytes = static_cast<uint64_t>(4.5 * (double)kGiB);
+        ip8_small.model_file_bytes = static_cast<uint64_t>(2.2 * (double)kGiB);
+        ip8_small.n_layers = 28;
+        ip8_small.num_kv_heads = 4;
+        ip8_small.head_dim = 128;
+        ip8_small.requested_seq_len = 8192;
+        const auto p8_small = ink::plan_mobile_memory(ip8_small);
+        EXPECT_TRUE(!p8_small.budget_impossible);
+        EXPECT_EQ(p8_small.weight_mode, ink::MobileWeightMode::Resident);
+        EXPECT_TRUE(!p8_small.use_mmap);
+        EXPECT_TRUE(p8_small.safe_budget_bytes <= static_cast<uint64_t>(ip8_small.available_ram_bytes * 0.70 + 1.0));
+        EXPECT_TRUE(p8_small.est_total_bytes <= p8_small.safe_budget_bytes);
+        EXPECT_EQ(p8_small.final_seq_len, 8192);
+        EXPECT_EQ(p8_small.prefill_chunk_size, 256);
+
+        ink::MobileMemoryPlanInput ip8_med = ip8_small;
+        ip8_med.model_file_bytes = static_cast<uint64_t>(4.6 * (double)kGiB);
+        ip8_med.n_layers = 32;
+        ip8_med.num_kv_heads = 8;
+        ip8_med.head_dim = 128;
+        ip8_med.requested_seq_len = 8192;
+        const auto p8_med = ink::plan_mobile_memory(ip8_med);
+        EXPECT_TRUE(!p8_med.budget_impossible);
+        EXPECT_EQ(p8_med.weight_mode, ink::MobileWeightMode::MmapDirect);
+        EXPECT_TRUE(p8_med.use_mmap);
+        EXPECT_TRUE(p8_med.kv_quant != ink::MobileKvQuant::F16);
+        EXPECT_TRUE(p8_med.est_total_bytes <= p8_med.safe_budget_bytes);
+
+        ink::MobileMemoryPlanInput ip12_pro = ip8_med;
+        ip12_pro.total_ram_bytes = 12ull * kGiB;
+        ip12_pro.available_ram_bytes = static_cast<uint64_t>(7.8 * (double)kGiB);
+        const auto p12 = ink::plan_mobile_memory(ip12_pro);
+        EXPECT_TRUE(!p12.budget_impossible);
+        EXPECT_TRUE(p12.safe_budget_bytes > p8_med.safe_budget_bytes);
+        EXPECT_EQ(p12.weight_mode, ink::MobileWeightMode::Resident);
+        EXPECT_TRUE(p12.est_total_bytes <= p12.safe_budget_bytes);
+        EXPECT_TRUE(p12.final_seq_len >= p8_med.final_seq_len);
+    });
+
+    run_test("mobile_memory_policy_android_8_12_16gb_lmk_and_kv_quant_ladder", [] {
+        constexpr uint64_t kGiB = 1024ull * 1024ull * 1024ull;
+
+        auto make_android = [&](uint64_t total_gb, uint64_t avail_gb, uint64_t model_mb, int req_seq) {
+            ink::MobileMemoryPlanInput in;
+            in.platform = ink::MobilePlatform::Android;
+            in.total_ram_bytes = total_gb * kGiB;
+            in.available_ram_bytes = avail_gb * kGiB;
+            in.model_file_bytes = model_mb * 1024ull * 1024ull;
+            in.n_layers = 32;
+            in.num_kv_heads = 8;
+            in.head_dim = 128;
+            in.requested_seq_len = req_seq;
+            return ink::plan_mobile_memory(in);
+        };
+
+        const auto a8 = make_android(8, 5, 3400, 16384);
+        const auto a12 = make_android(12, 8, 3400, 16384);
+        const auto a16 = make_android(16, 11, 3400, 16384);
+
+        EXPECT_TRUE(!a8.budget_impossible);
+        EXPECT_TRUE(!a12.budget_impossible);
+        EXPECT_TRUE(!a16.budget_impossible);
+        EXPECT_TRUE(a8.safe_budget_bytes < a12.safe_budget_bytes);
+        EXPECT_TRUE(a12.safe_budget_bytes < a16.safe_budget_bytes);
+        EXPECT_TRUE(a8.est_total_bytes <= a8.safe_budget_bytes);
+        EXPECT_TRUE(a12.est_total_bytes <= a12.safe_budget_bytes);
+        EXPECT_TRUE(a16.est_total_bytes <= a16.safe_budget_bytes);
+        EXPECT_EQ(a16.kv_quant, ink::MobileKvQuant::F16);
+        EXPECT_EQ(a16.final_seq_len, 16384);
+
+        const auto tight_q8 = make_android(8, 6, 3600, 8192);
+        EXPECT_TRUE(!tight_q8.budget_impossible);
+        EXPECT_EQ(tight_q8.kv_quant, ink::MobileKvQuant::Q8_0);
+        EXPECT_EQ(tight_q8.final_seq_len, 8192);
+
+        const auto tight_q4 = make_android(8, 6, 4000, 8192);
+        EXPECT_TRUE(!tight_q4.budget_impossible);
+        EXPECT_EQ(tight_q4.kv_quant, ink::MobileKvQuant::Q4_1);
+        EXPECT_EQ(tight_q4.final_seq_len, 8192);
+        EXPECT_TRUE(tight_q4.est_total_bytes <= tight_q4.safe_budget_bytes);
+
+        const auto capped_seq = make_android(8, 6, 4200, 8192);
+        EXPECT_TRUE(!capped_seq.budget_impossible);
+        EXPECT_EQ(capped_seq.kv_quant, ink::MobileKvQuant::Q4_1);
+        EXPECT_TRUE(capped_seq.final_seq_len < 8192 && capped_seq.final_seq_len >= 512);
+        EXPECT_TRUE(capped_seq.est_total_bytes <= capped_seq.safe_budget_bytes);
+
+        ink::MobileMemoryPlanInput eq_ios, eq_and;
+        eq_ios.platform = ink::MobilePlatform::IOS;
+        eq_and.platform = ink::MobilePlatform::Android;
+        eq_ios.available_ram_bytes = eq_and.available_ram_bytes = 6ull * kGiB;
+        eq_ios.model_file_bytes = eq_and.model_file_bytes = 2ull * kGiB;
+        const auto p_ios = ink::plan_mobile_memory(eq_ios);
+        const auto p_and = ink::plan_mobile_memory(eq_and);
+        EXPECT_TRUE(p_ios.safe_budget_bytes < p_and.safe_budget_bytes);
+        EXPECT_TRUE(p_ios.reserve_bytes > p_and.reserve_bytes);
+    });
+
+    run_test("mobile_memory_policy_thermal_throttling_chunk_scaling", [] {
+        constexpr uint64_t kGiB = 1024ull * 1024ull * 1024ull;
+        ink::MobileMemoryPlanInput base;
+        base.platform = ink::MobilePlatform::IOS;
+        base.total_ram_bytes = 12ull * kGiB;
+        base.available_ram_bytes = 7ull * kGiB;
+        base.model_file_bytes = 2ull * kGiB;
+        base.requested_seq_len = 4096;
+        base.requested_chunk_size = 512;
+
+        base.thermal_state = ink::MobileThermalState::Nominal;
+        const auto p_nom = ink::plan_mobile_memory(base);
+        base.thermal_state = ink::MobileThermalState::Fair;
+        const auto p_fair = ink::plan_mobile_memory(base);
+        base.thermal_state = ink::MobileThermalState::Serious;
+        const auto p_ser = ink::plan_mobile_memory(base);
+        base.thermal_state = ink::MobileThermalState::Critical;
+        const auto p_crit = ink::plan_mobile_memory(base);
+
+        EXPECT_EQ(p_nom.prefill_chunk_size, 256);
+        EXPECT_EQ(p_fair.prefill_chunk_size, 128);
+        EXPECT_EQ(p_ser.prefill_chunk_size, 64);
+        EXPECT_EQ(p_crit.prefill_chunk_size, 32);
+        EXPECT_TRUE(p_nom.prefill_chunk_size > p_fair.prefill_chunk_size);
+        EXPECT_TRUE(p_fair.prefill_chunk_size > p_ser.prefill_chunk_size);
+        EXPECT_TRUE(p_ser.prefill_chunk_size > p_crit.prefill_chunk_size);
+
+        base.thermal_state = ink::MobileThermalState::Nominal;
+        base.requested_chunk_size = 48;
+        const auto p_small_req = ink::plan_mobile_memory(base);
+        EXPECT_EQ(p_small_req.prefill_chunk_size, 48);
+    });
+
+    run_test("mobile_memory_policy_moe_flash_cold_moe_and_hybrid_kv", [] {
+        constexpr uint64_t kGiB = 1024ull * 1024ull * 1024ull;
+        constexpr uint64_t kMiB = 1024ull * 1024ull;
+
+        auto make_gemma5_moe = [&](ink::MobilePlatform plat, uint64_t total_gb, uint64_t avail_gb, bool hybrid_kv) {
+            ink::MobileMemoryPlanInput in;
+            in.platform = plat;
+            in.total_ram_bytes = total_gb * kGiB;
+            in.available_ram_bytes = avail_gb * kGiB;
+            in.model_file_bytes = 12ull * kGiB;
+            in.dense_weight_bytes = 2ull * kGiB;
+            in.moe_weight_bytes = 10ull * kGiB;
+            in.expert_bytes = 2ull * kMiB;
+            in.n_layers = 30;
+            in.n_local_layers = hybrid_kv ? 25 : 0;
+            in.sliding_window_size = hybrid_kv ? 1024 : 0;
+            in.bounded_local_kv = hybrid_kv;
+            in.num_kv_heads = 8;
+            in.head_dim = 128;
+            in.n_moe_layers = 30;
+            in.n_experts_per_layer = 128;
+            in.n_active_experts = 8;
+            in.requested_seq_len = 8192;
+            return ink::plan_mobile_memory(in);
+        };
+
+        const auto p8 = make_gemma5_moe(ink::MobilePlatform::Android, 8, 5, true);
+        const auto p16 = make_gemma5_moe(ink::MobilePlatform::Android, 16, 11, true);
+        const auto p16_all_global = make_gemma5_moe(ink::MobilePlatform::Android, 16, 11, false);
+
+        EXPECT_TRUE(!p8.budget_impossible);
+        EXPECT_EQ(p8.weight_mode, ink::MobileWeightMode::FlashColdMoe);
+        EXPECT_TRUE(p8.enable_cold_moe);
+        EXPECT_TRUE(p8.use_mmap);
+        EXPECT_TRUE(p8.cold_moe_pool_slots >= p8.cold_moe_min_slots);
+        EXPECT_TRUE(p8.cold_moe_pool_slots <= 30 * 128);
+        EXPECT_TRUE(p8.est_total_bytes <= p8.safe_budget_bytes);
+
+        EXPECT_TRUE(!p16.budget_impossible);
+        EXPECT_EQ(p16.weight_mode, ink::MobileWeightMode::FlashColdMoe);
+        EXPECT_TRUE(p16.enable_cold_moe);
+        EXPECT_TRUE(p16.cold_moe_pool_slots > p8.cold_moe_pool_slots);
+        EXPECT_TRUE(p16.est_total_bytes <= p16.safe_budget_bytes);
+
+        EXPECT_TRUE(!p16_all_global.budget_impossible);
+        EXPECT_TRUE(p16.est_kv_bytes < p16_all_global.est_kv_bytes);
+
+        ink::MobileMemoryPlanInput unbounded_sw;
+        unbounded_sw.platform = ink::MobilePlatform::Android;
+        unbounded_sw.total_ram_bytes = 16ull * kGiB;
+        unbounded_sw.available_ram_bytes = 11ull * kGiB;
+        unbounded_sw.model_file_bytes = 2ull * kGiB;
+        unbounded_sw.n_layers = 32;
+        unbounded_sw.n_local_layers = 32;
+        unbounded_sw.sliding_window_size = 1024;
+        unbounded_sw.bounded_local_kv = false;
+        unbounded_sw.num_kv_heads = 8;
+        unbounded_sw.head_dim = 128;
+        unbounded_sw.requested_seq_len = 8192;
+        const auto p_unbounded = ink::plan_mobile_memory(unbounded_sw);
+        EXPECT_TRUE(!p_unbounded.budget_impossible);
+        EXPECT_EQ(p_unbounded.est_kv_bytes, 1024ull * kMiB);
+    });
+
+    run_test("mobile_memory_policy_budget_impossible_fail_closed", [] {
+        constexpr uint64_t kGiB = 1024ull * 1024ull * 1024ull;
+
+        ink::MobileMemoryPlanInput huge_dense;
+        huge_dense.platform = ink::MobilePlatform::IOS;
+        huge_dense.total_ram_bytes = 8ull * kGiB;
+        huge_dense.available_ram_bytes = static_cast<uint64_t>(4.5 * (double)kGiB);
+        huge_dense.model_file_bytes = 14ull * kGiB;
+        huge_dense.n_layers = 40;
+        huge_dense.num_kv_heads = 8;
+        huge_dense.head_dim = 128;
+        huge_dense.requested_seq_len = 4096;
+        const auto p_huge = ink::plan_mobile_memory(huge_dense);
+        EXPECT_TRUE(p_huge.budget_impossible);
+        EXPECT_TRUE(!p_huge.reason.empty());
+        EXPECT_TRUE(p_huge.min_required_bytes > p_huge.safe_budget_bytes);
+
+        ink::MobileMemoryPlanInput crit_press;
+        crit_press.platform = ink::MobilePlatform::Android;
+        crit_press.available_ram_bytes = 6ull * kGiB;
+        crit_press.model_file_bytes = 2ull * kGiB;
+        crit_press.memory_pressure = ink::MobileMemoryPressure::Critical;
+        const auto p_crit = ink::plan_mobile_memory(crit_press);
+        EXPECT_TRUE(p_crit.budget_impossible);
+        EXPECT_TRUE(!p_crit.reason.empty());
+
+        ink::MobileMemoryPlanInput bad_geom;
+        bad_geom.platform = ink::MobilePlatform::Android;
+        bad_geom.available_ram_bytes = 6ull * kGiB;
+        bad_geom.model_file_bytes = 2ull * kGiB;
+        bad_geom.n_layers = 0;
+        const auto p_bad = ink::plan_mobile_memory(bad_geom);
+        EXPECT_TRUE(p_bad.budget_impossible);
+        EXPECT_TRUE(!p_bad.reason.empty());
+
+        ink::MobileMemoryPlanInput locked_f16;
+        locked_f16.platform = ink::MobilePlatform::IOS;
+        locked_f16.available_ram_bytes = 3ull * kGiB;
+        locked_f16.model_file_bytes = 2ull * kGiB;
+        locked_f16.allow_mmap = false;
+        locked_f16.n_layers = 32;
+        locked_f16.num_kv_heads = 8;
+        locked_f16.head_dim = 128;
+        locked_f16.requested_seq_len = 4096;
+        locked_f16.min_seq_len = 4096;
+        locked_f16.force_kv_quant = true;
+        locked_f16.preferred_kv_quant = ink::MobileKvQuant::F16;
+        const auto p_locked = ink::plan_mobile_memory(locked_f16);
+        EXPECT_TRUE(p_locked.budget_impossible);
+        EXPECT_TRUE(!p_locked.reason.empty());
+    });
+
+    run_test("mobile_memory_policy_pressure_and_lmk_trim_actions", [] {
+        EXPECT_EQ(ink::mobile_pressure_action(ink::MobileMemoryPressure::Normal),
+                  ink::MobilePressureAction::None);
+        EXPECT_EQ(ink::mobile_pressure_action(ink::MobileMemoryPressure::Moderate),
+                  ink::MobilePressureAction::EvictColdExperts);
+        EXPECT_EQ(ink::mobile_pressure_action(ink::MobileMemoryPressure::Low),
+                  ink::MobilePressureAction::ShrinkKvCache);
+        EXPECT_EQ(ink::mobile_pressure_action(ink::MobileMemoryPressure::Critical),
+                  ink::MobilePressureAction::UnloadModel);
+
+        EXPECT_EQ(ink::mobile_pressure_from_android_trim(0), ink::MobileMemoryPressure::Normal);
+        EXPECT_EQ(ink::mobile_pressure_from_android_trim(5), ink::MobileMemoryPressure::Moderate);
+        EXPECT_EQ(ink::mobile_pressure_from_android_trim(10), ink::MobileMemoryPressure::Low);
+        EXPECT_EQ(ink::mobile_pressure_from_android_trim(15), ink::MobileMemoryPressure::Critical);
+        EXPECT_EQ(ink::mobile_pressure_from_android_trim(20), ink::MobileMemoryPressure::Moderate);
+        EXPECT_EQ(ink::mobile_pressure_from_android_trim(40), ink::MobileMemoryPressure::Low);
+        EXPECT_EQ(ink::mobile_pressure_from_android_trim(80), ink::MobileMemoryPressure::Critical);
+
+        constexpr uint64_t kMiB = 1024ull * 1024ull;
+        EXPECT_EQ(ink::mobile_pressure_from_ios_memory_warning(128ull * kMiB, 2048ull * kMiB),
+                  ink::MobileMemoryPressure::Critical);
+        EXPECT_EQ(ink::mobile_pressure_from_ios_memory_warning(600ull * kMiB, 2048ull * kMiB),
+                  ink::MobileMemoryPressure::Low);
+    });
+
+    run_test("mobile_memory_policy_zero_headroom_incomplete_moe_head_dim_and_android_thermal", [] {
+        constexpr uint64_t kGiB = 1024ull * 1024ull * 1024ull;
+
+        ink::MobileMemoryPlanInput exhausted;
+        exhausted.platform = ink::MobilePlatform::IOS;
+        exhausted.total_ram_bytes = 8ull * kGiB;
+        exhausted.available_ram_bytes = 0;
+        exhausted.model_file_bytes = 1ull * kGiB;
+        const auto p_exh = ink::plan_mobile_memory(exhausted);
+        EXPECT_TRUE(p_exh.budget_impossible);
+        EXPECT_TRUE(!p_exh.reason.empty());
+
+        ink::MobileMemoryPlanInput unknown_avail = exhausted;
+        unknown_avail.available_ram_bytes = ink::kMobileRamUnknown;
+        const auto p_unk = ink::plan_mobile_memory(unknown_avail);
+        EXPECT_TRUE(!p_unk.budget_impossible);
+        EXPECT_TRUE(p_unk.safe_budget_bytes > 0ull);
+
+        ink::MobileMemoryPlanInput incomplete_moe;
+        incomplete_moe.platform = ink::MobilePlatform::Android;
+        incomplete_moe.total_ram_bytes = 8ull * kGiB;
+        incomplete_moe.available_ram_bytes = 5ull * kGiB;
+        incomplete_moe.model_file_bytes = 12ull * kGiB;
+        incomplete_moe.moe_weight_bytes = 10ull * kGiB;
+        incomplete_moe.expert_bytes = 0;
+        const auto p_inc = ink::plan_mobile_memory(incomplete_moe);
+        EXPECT_TRUE(p_inc.budget_impossible);
+        EXPECT_TRUE(p_inc.min_required_bytes >= 6ull * kGiB);
+
+        ink::MobileMemoryPlanInput odd_hdim;
+        odd_hdim.platform = ink::MobilePlatform::Android;
+        odd_hdim.available_ram_bytes = 6ull * kGiB;
+        odd_hdim.model_file_bytes = 2ull * kGiB;
+        odd_hdim.n_layers = 32;
+        odd_hdim.num_kv_heads = 8;
+        odd_hdim.head_dim = 80;
+        odd_hdim.requested_seq_len = 4096;
+        odd_hdim.preferred_kv_quant = ink::MobileKvQuant::Q4_1;
+        EXPECT_TRUE(!ink::mobile_kv_quant_supported(80, ink::MobileKvQuant::Q8_0));
+        EXPECT_TRUE(!ink::mobile_kv_quant_supported(80, ink::MobileKvQuant::Q4_1));
+        EXPECT_TRUE(ink::mobile_kv_quant_supported(80, ink::MobileKvQuant::F16));
+        const auto p_odd = ink::plan_mobile_memory(odd_hdim);
+        EXPECT_TRUE(!p_odd.budget_impossible);
+        EXPECT_EQ(p_odd.kv_quant, ink::MobileKvQuant::F16);
+        EXPECT_EQ(p_odd.est_kv_bytes, 32ull * 8ull * 80ull * 4ull * 4096ull);
+
+        odd_hdim.force_kv_quant = true;
+        const auto p_odd_forced = ink::plan_mobile_memory(odd_hdim);
+        EXPECT_TRUE(p_odd_forced.budget_impossible);
+
+        EXPECT_EQ(ink::mobile_thermal_from_android_status(0), ink::MobileThermalState::Nominal);
+        EXPECT_EQ(ink::mobile_thermal_from_android_status(1), ink::MobileThermalState::Fair);
+        EXPECT_EQ(ink::mobile_thermal_from_android_status(2), ink::MobileThermalState::Fair);
+        EXPECT_EQ(ink::mobile_thermal_from_android_status(3), ink::MobileThermalState::Serious);
+        EXPECT_EQ(ink::mobile_thermal_from_android_status(4), ink::MobileThermalState::Critical);
+        EXPECT_EQ(ink::mobile_thermal_from_android_status(5), ink::MobileThermalState::Critical);
+        EXPECT_EQ(ink::mobile_thermal_from_android_status(6), ink::MobileThermalState::Critical);
+        EXPECT_EQ(ink::mobile_thermal_prefill_chunk(
+            256, static_cast<ink::MobileThermalState>(6), ink::MobilePlatform::Android), 32);
+
+        ink::MobileMemoryPlanInput pg_in;
+        pg_in.platform = ink::MobilePlatform::Android;
+        pg_in.available_ram_bytes = 8ull * kGiB;
+        pg_in.model_file_bytes = 1ull * kGiB;
+        pg_in.n_layers = 8;
+        pg_in.num_kv_heads = 4;
+        pg_in.head_dim = 128;
+        pg_in.kv_page_tokens = 256;
+        pg_in.requested_seq_len = 513;
+        const auto p_pg = ink::plan_mobile_memory(pg_in);
+        EXPECT_TRUE(!p_pg.budget_impossible);
+        EXPECT_EQ(p_pg.final_seq_len, 513);
+        EXPECT_EQ(p_pg.est_kv_bytes, 8ull * 4ull * 128ull * 4ull * 768ull);
+
+        ink::MobileMemoryPlanInput tiny_seq = pg_in;
+        tiny_seq.requested_seq_len = 32;
+        const auto p_tiny = ink::plan_mobile_memory(tiny_seq);
+        EXPECT_TRUE(!p_tiny.budget_impossible);
+        EXPECT_EQ(p_tiny.final_seq_len, 32);
+
+        ink::MobileMemoryPlanInput strict_cap;
+        strict_cap.platform = ink::MobilePlatform::Android;
+        strict_cap.available_ram_bytes = 8ull * kGiB;
+        strict_cap.explicit_budget_bytes = 3ull * kGiB;
+        strict_cap.model_file_bytes = 4ull * kGiB;
+        const auto p_strict = ink::plan_mobile_memory(strict_cap);
+        EXPECT_TRUE(p_strict.budget_impossible);
+
+        ink::MobileMemoryPlanInput mla_in = pg_in;
+        mla_in.mla_kv_dim = 576;
+        mla_in.requested_seq_len = 512;
+        const auto p_mla = ink::plan_mobile_memory(mla_in);
+        EXPECT_TRUE(!p_mla.budget_impossible);
+        EXPECT_EQ(p_mla.est_kv_bytes, 8ull * 576ull * 2ull * 512ull);
+
+        ink::MobileMemoryPlanInput gqa_scratch;
+        gqa_scratch.platform = ink::MobilePlatform::Android;
+        gqa_scratch.available_ram_bytes = 12ull * kGiB;
+        gqa_scratch.model_file_bytes = 2ull * kGiB;
+        gqa_scratch.n_layers = 8;
+        gqa_scratch.num_q_heads = 32;
+        gqa_scratch.num_kv_heads = 1;
+        gqa_scratch.head_dim = 128;
+        gqa_scratch.num_threads = 8;
+        gqa_scratch.requested_seq_len = 131072;
+        gqa_scratch.requested_chunk_size = 32;
+        const auto p_gqa = ink::plan_mobile_memory(gqa_scratch);
+        EXPECT_TRUE(!p_gqa.budget_impossible);
+        EXPECT_TRUE(p_gqa.est_scratch_bytes >= 128ull * 1024ull * 1024ull);
+
+        ink::MobileMemoryPlanInput q4_sink_cmp;
+        q4_sink_cmp.platform = ink::MobilePlatform::Android;
+        q4_sink_cmp.available_ram_bytes = 8ull * kGiB;
+        q4_sink_cmp.explicit_budget_bytes = 4165ull * 1024ull * 1024ull;
+        q4_sink_cmp.model_file_bytes = 4000ull * 1024ull * 1024ull;
+        q4_sink_cmp.n_layers = 32;
+        q4_sink_cmp.num_kv_heads = 8;
+        q4_sink_cmp.head_dim = 128;
+        q4_sink_cmp.requested_seq_len = 512;
+        q4_sink_cmp.min_seq_len = 512;
+        q4_sink_cmp.q4_sink_per_block = true;
+        const auto p_q8_cheaper = ink::plan_mobile_memory(q4_sink_cmp);
+        EXPECT_TRUE(!p_q8_cheaper.budget_impossible);
+        EXPECT_EQ(p_q8_cheaper.kv_quant, ink::MobileKvQuant::Q8_0);
+    });
+
+    run_test("mobile_memory_policy_runtime_load_guard_integration", [] {
+        const std::string path = e7::tmp_path("tiny_mobile_guard.gguf");
+        e7::TinySpec spec;
+        spec.bias = false;
+        spec.seed = 8421;
+        (void)e7::build_tiny_gguf(spec, path);
+
+        EXPECT_EQ(wg_mobile_init(), WG_MOBILE_OK);
+        wg_mobile_set_thermal_state(0);
+        wg_mobile_on_memory_pressure(0);
+
+        wg_mobile_set_memory_budget_override(1024ull);
+        EXPECT_EQ(wg_mobile_load_model(path.c_str(), 512, 2, 0, 1), WG_MOBILE_ERR_LOAD);
+        EXPECT_EQ(wg_mobile_is_loaded(), 0);
+        EXPECT_TRUE(std::strlen(wg_mobile_last_error()) > 0);
+
+        wg_mobile_set_memory_budget_override(0);
+        EXPECT_EQ(wg_mobile_load_model(path.c_str(), 512, 2, 0, 2), WG_MOBILE_OK);
+        EXPECT_EQ(wg_mobile_is_loaded(), 1);
+        EXPECT_TRUE(std::string(wg_mobile_metrics_json()).find("\"max_seq_len\":512") != std::string::npos);
+        EXPECT_TRUE(wg_mobile_generate("hello", 4, 0.0f, nullptr, nullptr) >= 0);
+
+        EXPECT_EQ(wg_mobile_on_memory_pressure(5), static_cast<int>(ink::MobilePressureAction::None));
+        EXPECT_EQ(wg_mobile_on_memory_pressure(10), static_cast<int>(ink::MobilePressureAction::ShrinkKvCache));
+        EXPECT_EQ(wg_mobile_is_loaded(), 1);
+        EXPECT_TRUE(std::string(wg_mobile_metrics_json()).find("\"kv_allocated_mb\":0.00") != std::string::npos);
+
+        wg_mobile_set_thermal_state(4);
+        EXPECT_TRUE(wg_mobile_generate("hello again", 4, 0.0f, nullptr, nullptr) >= 0);
+        wg_mobile_set_thermal_state(0);
+
+        const int ios_act = wg_mobile_on_ios_memory_warning();
+        EXPECT_TRUE(ios_act == static_cast<int>(ink::MobilePressureAction::ShrinkKvCache) ||
+                    ios_act == static_cast<int>(ink::MobilePressureAction::UnloadModel));
+
+        wg_mobile_on_memory_pressure(0);
+        if (!wg_mobile_is_loaded()) {
+            EXPECT_EQ(wg_mobile_load_model(path.c_str(), 512, 2, 0, 1), WG_MOBILE_OK);
+        }
+        EXPECT_EQ(wg_mobile_on_memory_pressure(80), static_cast<int>(ink::MobilePressureAction::UnloadModel));
+        EXPECT_EQ(wg_mobile_is_loaded(), 0);
+        EXPECT_EQ(wg_mobile_load_model(path.c_str(), 512, 2, 0, 1), WG_MOBILE_ERR_LOAD);
+
+        wg_mobile_on_memory_pressure(0);
+        wg_mobile_unload();
+        std::remove(path.c_str());
+    });
+
+    run_test("litert_npu_plugin_graceful_fallback_and_vendor_probe", [] {
+        using namespace warpgrid::android_npu;
+        LiteRtNpuRuntime rt;
+        LiteRtProbeConfig cfg;
+        cfg.runtime_lib_path = "/nonexistent/path/libLiteRtRuntimeCApi.so";
+        cfg.dispatch_library_dir = "/nonexistent/vendor/lib64";
+        cfg.min_prefill_tokens = 32;
+
+        const LiteRtProbeResult res = rt.probe(cfg);
+        EXPECT_TRUE(!res.available);
+        EXPECT_TRUE(!rt.available());
+        EXPECT_TRUE(!rt.supports_ahwb_zero_copy());
+        EXPECT_TRUE(!rt.should_offload_prefill(128));
+        EXPECT_EQ(res.vendor, LiteRtDispatchVendor::None);
+        EXPECT_EQ(res.fallback_backend, std::string("vulkan_or_neon"));
+        EXPECT_TRUE(!res.fallback_reason.empty());
+
+        LiteRtTensorBuffer tb = nullptr;
+        int dummy_ahwb = 1;
+        EXPECT_TRUE(rt.wrap_ahardware_buffer(nullptr, &dummy_ahwb, 0, &tb) != kLiteRtStatusOk);
+
+        const auto st = json::parse(rt.status_json());
+        EXPECT_TRUE(!st["available"].b);
+        EXPECT_EQ(st["vendor"].str, std::string("none"));
+        EXPECT_EQ(st["fallback_backend"].str, std::string("vulkan_or_neon"));
+
+        const std::filesystem::path tmp_dir =
+            std::filesystem::temp_directory_path() / ("wg_litert_probe_" + std::to_string(std::rand()));
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_dir, ec);
+        std::filesystem::create_directories(tmp_dir, ec);
+
+        auto touch = [](const std::filesystem::path& p) {
+            std::ofstream f(p);
+            f << "stub";
+        };
+
+        std::string matched;
+        EXPECT_EQ(detect_dispatch_vendor_in_dir(tmp_dir.string(), &matched), LiteRtDispatchVendor::None);
+
+        const auto mtk = tmp_dir / "libLiteRtDispatch_MediaTek.so";
+        touch(mtk);
+        EXPECT_EQ(detect_dispatch_vendor_in_dir(tmp_dir.string(), &matched), LiteRtDispatchVendor::MediaTekNeuroPilot);
+        EXPECT_EQ(matched, mtk.string());
+
+        const auto qnn = tmp_dir / "libLiteRtDispatch_Qualcomm.so";
+        touch(qnn);
+        EXPECT_EQ(detect_dispatch_vendor_in_dir(tmp_dir.string(), &matched), LiteRtDispatchVendor::QualcommQnn);
+
+        const auto tpu = tmp_dir / "libLiteRtDispatch_GoogleTensor.so";
+        touch(tpu);
+        EXPECT_EQ(detect_dispatch_vendor_in_dir(tmp_dir.string(), &matched), LiteRtDispatchVendor::GoogleTensorTpu);
+        EXPECT_EQ(std::string(litert_vendor_name(LiteRtDispatchVendor::GoogleTensorTpu)), "google_tensor_tpu");
+
+        cfg.runtime_lib_path.clear();
+        cfg.dispatch_library_dir = tmp_dir.string();
+        const LiteRtProbeResult empty_rt = rt.probe(cfg);
+        EXPECT_TRUE(!empty_rt.available);
+        EXPECT_EQ(empty_rt.vendor, LiteRtDispatchVendor::GoogleTensorTpu);
+        EXPECT_EQ(empty_rt.fallback_reason, std::string("empty runtime_lib_path"));
+
+        std::filesystem::remove_all(tmp_dir, ec);
+    });
+
+    run_test("gemma3_sentencepiece_llama_tokenizer_roundtrip", [] {
+        EXPECT_TRUE(ink::gguf_tokenizer_model_supported("gpt2"));
+        EXPECT_TRUE(ink::gguf_tokenizer_model_supported("llama"));
+        EXPECT_TRUE(!ink::gguf_tokenizer_model_supported("bert"));
+
+        ink::Tokenizer tok;
+        std::vector<std::string> vocab = {
+            "<pad>", "<eos>", "<bos>", "<unk>",
+            "<start_of_turn>", "<end_of_turn>",
+            "h", "e", "l", "o", "\xE2\x96\x81", "w", "r", "d",
+            "he", "ll", "hello", "\xE2\x96\x81world",
+            "<0x0A>", "<0x21>"
+        };
+        std::vector<double> ttypes(vocab.size(), 1.0);
+        ttypes[0] = 3.0; ttypes[1] = 3.0; ttypes[2] = 3.0; ttypes[3] = 2.0;
+        ttypes[4] = 3.0; ttypes[5] = 3.0;
+        ttypes[18] = 6.0; ttypes[19] = 6.0;
+        std::vector<double> scores(vocab.size(), -10.0);
+        scores[14] = -3.0;  // "he"
+        scores[15] = -2.0;  // "ll"
+        scores[16] = -1.0;  // "hello"
+        scores[17] = -0.5;  // "▁world"
+        static const std::vector<std::string> kNoMerges;
+        tok.load_from_vocab(vocab, &ttypes, kNoMerges, true, &scores, true);
+        tok.set_chat_template(ink::Tokenizer::ChatTemplate::Gemma);
+
+        const auto ids = tok.encode("hello world\n!", false);
+        EXPECT_TRUE(!ids.empty());
+        EXPECT_EQ(tok.decode(ids, false), std::string("hello world\n!"));
+
+        const auto sp_ids = tok.encode("<start_of_turn>hello<end_of_turn>", true);
+        EXPECT_EQ(sp_ids.front(), 4);
+        EXPECT_EQ(sp_ids.back(), 5);
+    });
+
+    run_test("gemma3_tool_calling_prompt_and_text_tag_stream_parser", [] {
+        // 1) Verify Gemma chat template renders tools, assistant tool_calls, and tool responses.
+        ink::Tokenizer tok;
+        std::vector<std::string> vocab;
+        std::vector<double> ttypes;
+        vocab.push_back("<pad>"); ttypes.push_back(3.0);
+        vocab.push_back("<eos>"); ttypes.push_back(3.0);
+        vocab.push_back("<bos>"); ttypes.push_back(3.0);
+        vocab.push_back("<start_of_turn>"); ttypes.push_back(3.0);
+        vocab.push_back("<end_of_turn>"); ttypes.push_back(3.0);
+        for (int b = 0; b < 256; ++b) {
+            char buf[8];
+            snprintf(buf, sizeof(buf), "<0x%02X>", b);
+            vocab.push_back(buf);
+            ttypes.push_back(6.0);
+        }
+        vocab.push_back("\xE2\x96\x81"); ttypes.push_back(1.0);
+        static const std::vector<std::string> kNoMerges;
+        tok.load_from_vocab(vocab, &ttypes, kNoMerges, true, nullptr, true);
+        tok.set_chat_template(ink::Tokenizer::ChatTemplate::Gemma);
+        EXPECT_EQ(tok.invoke_tool_id, -1);
+
+        const auto req = json::parse(R"({
+            "tools": [
+                {"type": "function", "function": {"name": "read", "description": "Read a file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}
+            ],
+            "messages": [
+                {"role": "system", "content": "Be concise."},
+                {"role": "user", "content": "Read README"},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"README.md\"}"}}]},
+                {"role": "tool", "tool_call_id": "call_1", "content": "hello readme"}
+            ]
+        })");
+        const auto prompt_ids = tok.encode_chat(req);
+        const std::string prompt_txt = tok.decode(prompt_ids, false);
+        EXPECT_TRUE(prompt_txt.find("Be concise.") != std::string::npos);
+        EXPECT_TRUE(prompt_txt.find("<tool_call>") != std::string::npos);
+        EXPECT_TRUE(prompt_txt.find("\"read\"") != std::string::npos);
+        EXPECT_TRUE(prompt_txt.find("<tool_response>\nhello readme\n</tool_response>") != std::string::npos);
+
+        // 2) Verify OpenAIServer text-level <tool_call>...</tool_call> parsing split byte-by-byte.
+        const std::string path = e7::tmp_path("gemma_tool_scripted.gguf");
+        e7::TinySpec spec;
+        e7::build_tiny_gguf(spec, path);
+        cov::ScriptedModel model;
+        model.quiet = true;
+        model.n_threads = 1;
+        model.load(path, 1024, 64, 2);
+        std::remove(path.c_str());
+
+        const int port = e7::free_tcp_port();
+        ink::OpenAIServer<cov::ScriptedModel> srv(model, tok, "gemma-tools", port, "", "", 0.0f, 1.0f,
+                                                  /*verbose=*/false, /*loop_stop=*/false);
+        std::thread srv_thread([&] { srv.run(); });
+        struct StopGuard {
+            ink::OpenAIServer<cov::ScriptedModel>& s;
+            std::thread& t;
+            ~StopGuard() { s.request_stop(); if (t.joinable()) t.join(); }
+        } guard{srv, srv_thread};
+        std::vector<int32_t> script;
+        auto add_bytes = [&](const std::string& s) {
+            for (unsigned char c : s) script.push_back(5 + (int32_t)c);
+        };
+        add_bytes("Sure.<tool_call>\n{\"name\":\"read\",\"arguments\":{\"path\":\"/tmp/a\"}}\n</tool_call>");
+        script.push_back(4); // <end_of_turn>
+        model.set_script(script);
+
+        const std::string body_sync = R"({
+            "model": "gemma-tools",
+            "temperature": 0,
+            "max_tokens": 200,
+            "tools": [{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}],
+            "messages": [{"role":"user","content":"read /tmp/a"}]
+        })";
+        auto r = cov::http_req(port, "POST", "/v1/chat/completions", body_sync);
+        EXPECT_EQ(r.status, 200);
+        auto j = json::parse(r.body);
+        const auto& c0 = j["choices"].arr.at(0);
+        EXPECT_EQ(c0["finish_reason"].as_str(), std::string("tool_calls"));
+        EXPECT_EQ(c0["message"]["content"].as_str(), std::string("Sure."));
+        EXPECT_EQ(c0["message"]["tool_calls"].arr.size(), (size_t)1);
+        EXPECT_EQ(c0["message"]["tool_calls"].arr[0]["function"]["name"].as_str(), std::string("read"));
+        EXPECT_EQ(json::parse(c0["message"]["tool_calls"].arr[0]["function"]["arguments"].as_str())["path"].as_str(),
+                  std::string("/tmp/a"));
+
+        // Streaming check with the exact same byte-split script.
+        const std::string body_stream = R"({
+            "model": "gemma-tools",
+            "stream": true,
+            "temperature": 0,
+            "max_tokens": 200,
+            "tools": [{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}],
+            "messages": [{"role":"user","content":"read /tmp/a"}]
+        })";
+        auto s = cov::http_req(port, "POST", "/v1/chat/completions", body_stream);
+        EXPECT_EQ(s.status, 200);
+        bool done = false;
+        auto frames = cov::sse_frames(s.body, &done);
+        EXPECT_TRUE(done);
+        std::string s_content, s_finish;
+        int s_tool_chunks = 0;
+        for (const auto& f : frames) {
+            const auto& fc = f["choices"].arr.at(0);
+            const auto& d = fc["delta"];
+            if (d.contains("content")) s_content += d["content"].as_str();
+            if (d.contains("tool_calls")) {
+                ++s_tool_chunks;
+                EXPECT_EQ(d["tool_calls"].arr.at(0)["function"]["name"].as_str(), std::string("read"));
+            }
+            if (fc.contains("finish_reason") && fc["finish_reason"].is_string()) {
+                s_finish = fc["finish_reason"].as_str();
+            }
+        }
+        EXPECT_EQ(s_content, std::string("Sure."));
+        EXPECT_EQ(s_tool_chunks, 1);
+        EXPECT_EQ(s_finish, std::string("tool_calls"));
+
+        // Fenced ```tool_call ... ``` variant (emitted by Gemma 3 4B in the wild).
+        std::vector<int32_t> fence_script;
+        for (unsigned char c : std::string("```tool_call\n{\"name\":\"read\",\"arguments\":{\"path\":\"/tmp/b\"}}\n```")) {
+            fence_script.push_back(5 + (int32_t)c);
+        }
+        fence_script.push_back(4); // <end_of_turn>
+        model.set_script(fence_script);
+        auto rf = cov::http_req(port, "POST", "/v1/chat/completions", body_sync);
+        EXPECT_EQ(rf.status, 200);
+        auto jf = json::parse(rf.body);
+        const auto& cf = jf["choices"].arr.at(0);
+        EXPECT_EQ(cf["finish_reason"].as_str(), std::string("tool_calls"));
+        EXPECT_EQ(cf["message"]["tool_calls"].arr.size(), (size_t)1);
+        EXPECT_EQ(cf["message"]["tool_calls"].arr[0]["function"]["name"].as_str(), std::string("read"));
+        EXPECT_EQ(json::parse(cf["message"]["tool_calls"].arr[0]["function"]["arguments"].as_str())["path"].as_str(),
+                  std::string("/tmp/b"));
+    });
+
+    run_test("mobile_lan_server_kv_trim_thermal_and_litert_probe", [] {
+        const auto npu = json::parse(wg_mobile_probe_litert_npu(
+            "/nonexistent/libLiteRtRuntimeCApi.so", "/nonexistent/vendor/lib64"));
+        EXPECT_TRUE(!npu["available"].b);
+        EXPECT_EQ(npu["fallback_backend"].str, std::string("vulkan_or_neon"));
+
+        const std::string path = e7::tmp_path("tiny_mobile_trim_srv.gguf");
+        e7::TinySpec spec;
+        spec.bias = false;
+        spec.seed = 9101;
+        (void)e7::build_tiny_gguf(spec, path);
+
+        EXPECT_EQ(wg_mobile_init(), WG_MOBILE_OK);
+        wg_mobile_clear_memory_pressure();
+        wg_mobile_set_memory_budget_override(0);
+        wg_mobile_set_thermal_state(0);
+        EXPECT_EQ(wg_mobile_load_model(path.c_str(), 512, 2, 0, 1), WG_MOBILE_OK);
+        EXPECT_EQ(wg_mobile_server_start("127.0.0.1", 0, "wg-test-trim-key", 1), WG_MOBILE_OK);
+
+        const auto st = json::parse(wg_mobile_server_status_json());
+        EXPECT_TRUE(st["running"].b);
+        EXPECT_TRUE(st.contains("last_prefill_tps"));
+        EXPECT_TRUE(st.contains("last_decode_tps"));
+
+        wg_mobile_set_thermal_state(4);
+        EXPECT_EQ(wg_mobile_on_memory_pressure(10), static_cast<int>(ink::MobilePressureAction::ShrinkKvCache));
+        EXPECT_EQ(wg_mobile_server_is_running(), 1);
+
+        wg_mobile_set_thermal_state(0);
+        wg_mobile_clear_memory_pressure();
+        wg_mobile_server_stop();
+        wg_mobile_unload();
+        std::remove(path.c_str());
+    });
     run_test("cache_reclaim_manifest_tracking_and_preserve_non_cache", [] {
         namespace fs = std::filesystem;
         std::error_code ec;

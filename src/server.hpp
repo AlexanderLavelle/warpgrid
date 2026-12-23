@@ -28,6 +28,35 @@ template <typename C, typename R, typename... A>
 struct member_fn_owner<R (C::*)(A...)> { using type = C; };
 
 template <typename M>
+inline bool try_forward_and_sample_tail_compat(M& model, const int32_t* toks, int len, int pos,
+                                               float temp, float top_p, int top_k, float min_p,
+                                               std::mt19937& rng, int slot, int32_t& out_tok) {
+    if constexpr (requires(M& m, const int32_t* t, int l, int p,
+                           float te, float tp, int tk, float mp,
+                           std::mt19937& g, int s) {
+        { m.supports_tail_sampling() } -> std::convertible_to<bool>;
+        { m.forward_and_sample(t, l, p, te, tp, tk, mp, g, s) } -> std::convertible_to<int32_t>;
+    }) {
+        if (model.supports_tail_sampling()) {
+            out_tok = model.forward_and_sample(toks, len, pos, temp, top_p, top_k, min_p, rng, slot);
+            return true;
+        }
+    }
+    return false;
+}
+
+template <typename M, typename ImagesT>
+inline void try_prepare_slot_mrope(M& model, int slot_id, const ImagesT& images,
+                                   const std::vector<int32_t>& prompt_ids, int32_t image_token_id) {
+    if constexpr (requires(M& m, int s, const ImagesT& imgs,
+                           const std::vector<int32_t>& pids, int32_t itok) {
+        m.prepare_slot_mrope(s, imgs, pids, itok);
+    }) {
+        model.prepare_slot_mrope(slot_id, images, prompt_ids, image_token_id);
+    }
+}
+
+template <typename M>
 inline int apply_pp_spec_gate_compat(M& model, int slot_id, int requested_k) {
     if (requested_k <= 0) return 0;
     if constexpr (requires { model.effective_pp_spec_draft_k(slot_id, requested_k); }) {
@@ -205,6 +234,10 @@ class OpenAIServer : public HttpServerBase {
     std::deque<std::shared_ptr<RequestState>> pending_;
     std::deque<std::shared_ptr<ReapDumpRequest>> pending_reap_;
     std::atomic<bool> stop_worker_{false};
+    std::atomic<bool> kv_trim_requested_{false};
+    std::atomic<int> dynamic_prefill_chunk_cap_{0};
+    std::atomic<double> last_prefill_tps_{0.0};
+    std::atomic<double> last_decode_tps_{0.0};
     std::thread worker_;
 
     void drain_pending_reap_requests(const std::string& reason) {
@@ -228,7 +261,7 @@ class OpenAIServer : public HttpServerBase {
         int max_slots = model_.max_slots;
         const bool use_inplace_cache = (model_.num_snapshots == 0);
         int inplace_max_trunc = 0;
-        if constexpr (requires { model_.inplace_prefix_max_truncate(); }) {
+        if constexpr (requires(const ModelT& m) { m.inplace_prefix_max_truncate(); }) {
             inplace_max_trunc = model_.inplace_prefix_max_truncate();
         }
         std::vector<bool> slot_used(max_slots, false);
@@ -395,7 +428,7 @@ class OpenAIServer : public HttpServerBase {
                     std::string tsv;
                     std::string err;
                     try {
-                        if constexpr (requires { model_.dump_reap_profile_tsv(rr->reset); }) {
+                        if constexpr (requires(ModelT& m, bool rst) { m.dump_reap_profile_tsv(rst); }) {
                             tsv = model_.dump_reap_profile_tsv(rr->reset);
                         } else {
                             err = "reap profiling not supported";
@@ -414,8 +447,31 @@ class OpenAIServer : public HttpServerBase {
             {
                 std::unique_lock<std::mutex> lk(sched_mu_);
                 if (active.empty() && pending_.empty() && pending_reap_.empty()) {
-                    sched_cv_.wait(lk, [&]() { return stop_worker_ || !pending_.empty() || !pending_reap_.empty(); });
+                    sched_cv_.wait(lk, [&]() {
+                        return stop_worker_ || !pending_.empty() || !pending_reap_.empty() ||
+                               kv_trim_requested_.load(std::memory_order_acquire);
+                    });
                     if (stop_worker_) break;
+                }
+                if (active.empty() && kv_trim_requested_.exchange(false, std::memory_order_acq_rel)) {
+                    for (int s = 0; s < max_slots; ++s) {
+                        slot_used[s] = false;
+                        slot_blocks[s].clear();
+                        slot_inplace_toks[s].clear();
+                        slot_inplace_hwm[s] = 0;
+                        slot_dspark_valid[s] = false;
+                        slot_dspark_written[s] = 0;
+                        if constexpr (requires(ModelT& m, int slot) { m.clear_slot_block_table(slot); }) {
+                            model_.clear_slot_block_table(s);
+                        }
+                        model_.reset_cache(s);
+                    }
+                    if constexpr (requires(ModelT& m) { m.clear_boundary_snapshots(); }) {
+                        model_.clear_boundary_snapshots();
+                    }
+                    prefix_cache.init(model_.num_kv_blocks, model_.num_snapshots);
+                    metrics_.update_kv_usage(prefix_cache.total_blocks() - prefix_cache.free_block_count(),
+                                             prefix_cache.total_blocks());
                 }
                 if (active.empty() && pending_.empty() && !pending_reap_.empty()) continue;
                 prune_cancelled_pending_locked(pending_);
@@ -555,6 +611,8 @@ class OpenAIServer : public HttpServerBase {
             //    - Otherwise run ONE prefill chunk (max_chunk) on ONE prefilling request (leader first),
             //      then interleave batched decode steps for all ready-to-decode slots!
             int chunk = model_.max_batch_tokens;
+            const int dyn_cap = dynamic_prefill_chunk_cap_.load(std::memory_order_acquire);
+            if (dyn_cap > 0 && dyn_cap < chunk) chunk = dyn_cap;
             bool defer_heavy_for_ttft = false;
             size_t prefilling_cnt = 0;
             size_t decoding_cnt = 0;
@@ -622,7 +680,7 @@ class OpenAIServer : public HttpServerBase {
                         r->pos = 0;
                     } else {
                         bool is_ngram_spec = false;
-                        if constexpr (requires { model_.spec_ngram; }) {
+                        if constexpr (requires(const ModelT& m) { m.spec_ngram; }) {
                             is_ngram_spec = model_.spec_ngram && model_.dflash2_dir.empty();
                         }
                         restored_df2 = is_ngram_spec
@@ -646,7 +704,7 @@ class OpenAIServer : public HttpServerBase {
                     model_.reset_cache(r->slot_id);
                     r->pos = 0;
                 }
-                if constexpr (requires { model_.spec_seed_history(r->slot_id, r->prompt_ids.data(), r->cached_tokens); }) {
+                if constexpr (requires(ModelT& m, int slot, const int32_t* p, int n) { m.spec_seed_history(slot, p, n); }) {
                     if (r->cached_tokens > 0 &&
                         model_.spec_seed_history(r->slot_id, r->prompt_ids.data(), r->cached_tokens)) {
                         restored_df2 = true;
@@ -666,11 +724,7 @@ class OpenAIServer : public HttpServerBase {
                 } else {
                     model_.clear_slot_vision(r->slot_id);
                     if (!r->images.empty()) {
-                        if constexpr (requires(ModelT& m) {
-                            m.prepare_slot_mrope(r->slot_id, r->images, r->prompt_ids, tok_.image_token_id);
-                        }) {
-                            model_.prepare_slot_mrope(r->slot_id, r->images, r->prompt_ids, tok_.image_token_id);
-                        }
+                        try_prepare_slot_mrope(model_, r->slot_id, r->images, r->prompt_ids, tok_.image_token_id);
                     }
                 }
                 r->can_commit_ds = false;
@@ -925,18 +979,10 @@ class OpenAIServer : public HttpServerBase {
                 }
                 int32_t first_tok = 0;
                 bool used_tail_sample = false;
-                if constexpr (requires(ModelT& m, const int32_t* toks, int len, int pos,
-                                       float temp, float top_p, int top_k, float min_p,
-                                       std::mt19937& rng, int slot) {
-                    { m.supports_tail_sampling() } -> std::convertible_to<bool>;
-                    { m.forward_and_sample(toks, len, pos, temp, top_p, top_k, min_p, rng, slot) } -> std::convertible_to<int32_t>;
-                }) {
-                    if (last && r->temperature > 0.0f && !r->grammar_constraining() && model_.supports_tail_sampling()) {
-                        first_tok = model_.forward_and_sample(
-                            r->prompt_ids.data() + p, n, p,
-                            r->temperature, r->top_p, r->top_k, r->min_p, r->rng, r->slot_id);
-                        used_tail_sample = true;
-                    }
+                if (last && r->temperature > 0.0f && !r->grammar_constraining()) {
+                    used_tail_sample = try_forward_and_sample_tail_compat(
+                        model_, r->prompt_ids.data() + p, n, p,
+                        r->temperature, r->top_p, r->top_k, r->min_p, r->rng, r->slot_id, first_tok);
                 }
                 if (!used_tail_sample) {
                     if (last && (r->temperature > 0.0f || r->grammar_constraining())) {
@@ -2334,7 +2380,7 @@ class OpenAIServer : public HttpServerBase {
             drain_all_requests("server shutting down", 503, "server_error", "service_unavailable");
         }
         }, [&](const std::string& reason) {
-            if constexpr (requires { model_.abort_tp(); }) {
+            if constexpr (requires(ModelT& m) { m.abort_tp(); }) {
                 model_.abort_tp();
             }
             if (admitting_req) {
@@ -2653,6 +2699,13 @@ class OpenAIServer : public HttpServerBase {
         int completion_tokens = 0;
         std::string finish_reason = "length";
         const json::Value* req_tools = (req.contains("tools") && req["tools"].is_array()) ? &req["tools"] : nullptr;
+        const bool text_tool_tags = (req_tools != nullptr && !req_tools->arr.empty() && tok_.invoke_tool_id < 0);
+        std::string text_tool_open_buf;
+        static constexpr std::string_view kOpenToolTag = "<tool_call>";
+        static constexpr std::string_view kCloseToolTag = "</tool_call>";
+        static constexpr std::string_view kOpenFenceTag = "```tool_call";
+        static constexpr std::string_view kCloseFenceTag = "```";
+        std::string_view active_close_tag = kCloseToolTag;
 
         auto parse_mode_name = [](ParseMode m) -> const char* {
             switch (m) {
@@ -2689,6 +2742,19 @@ class OpenAIServer : public HttpServerBase {
 
         auto flush_pending_utf8 = [&]() -> bool {
             bool ok = true;
+            if (!text_tool_open_buf.empty()) {
+                if (mode == ParseMode::ToolJson) {
+                    tool_buf += text_tool_open_buf;
+                    text_tool_open_buf.clear();
+                } else {
+                    auto sr = stop_matcher.push(text_tool_open_buf);
+                    text_tool_open_buf.clear();
+                    if (!sr.emit.empty()) {
+                        ok = sse.push_utf8("content", pending_content_utf8, sr.emit, full_content) && ok;
+                    }
+                    if (sr.matched) stop_triggered = true;
+                }
+            }
             if (!pending_reasoning_utf8.empty()) {
                 ok = sse.flush_utf8("reasoning", pending_reasoning_utf8, full_reasoning) && ok;
             }
@@ -3003,15 +3069,89 @@ class OpenAIServer : public HttpServerBase {
                             }
                         }
                         if (stop_triggered) break;
+                    } else if (text_tool_tags) {
+                        text_tool_open_buf += piece;
+                        while (!text_tool_open_buf.empty() && !stop_triggered && client_ok) {
+                            if (mode == ParseMode::ToolJson) {
+                                size_t close_pos = text_tool_open_buf.find(active_close_tag);
+                                if (close_pos != std::string::npos) {
+                                    tool_buf.append(text_tool_open_buf, 0, close_pos);
+                                    text_tool_open_buf.erase(0, close_pos + active_close_tag.size());
+                                    finish_tool_buf();
+                                    set_mode(ParseMode::Content);
+                                    continue;
+                                }
+                                if (text_tool_open_buf.size() >= active_close_tag.size()) {
+                                    size_t keep = active_close_tag.size() - 1;
+                                    tool_buf.append(text_tool_open_buf, 0, text_tool_open_buf.size() - keep);
+                                    text_tool_open_buf.erase(0, text_tool_open_buf.size() - keep);
+                                }
+                                break;
+                            }
+                            const size_t xml_pos = text_tool_open_buf.find(kOpenToolTag);
+                            const size_t fence_pos = text_tool_open_buf.find(kOpenFenceTag);
+                            size_t open_pos = std::string::npos;
+                            size_t open_len = 0;
+                            std::string_view close_tag = kCloseToolTag;
+                            if (xml_pos != std::string::npos && (fence_pos == std::string::npos || xml_pos <= fence_pos)) {
+                                open_pos = xml_pos; open_len = kOpenToolTag.size(); close_tag = kCloseToolTag;
+                            } else if (fence_pos != std::string::npos) {
+                                open_pos = fence_pos; open_len = kOpenFenceTag.size(); close_tag = kCloseFenceTag;
+                            }
+                            if (open_pos != std::string::npos) {
+                                if (open_pos > 0) {
+                                    client_ok = emit_content_piece(text_tool_open_buf.substr(0, open_pos));
+                                }
+                                text_tool_open_buf.erase(0, open_pos + open_len);
+                                if (stop_triggered || !client_ok) break;
+                                tool_buf.clear();
+                                active_close_tag = close_tag;
+                                set_mode(ParseMode::ToolJson);
+                                continue;
+                            }
+                            size_t hold = 0;
+                            for (std::string_view tag : {kOpenToolTag, kOpenFenceTag}) {
+                                const size_t max_hold = std::min(text_tool_open_buf.size(), tag.size() - 1);
+                                for (size_t k = max_hold; k > hold; --k) {
+                                    if (text_tool_open_buf.compare(text_tool_open_buf.size() - k, k,
+                                                                   tag.data(), k) == 0) {
+                                        hold = k;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (text_tool_open_buf.size() > hold) {
+                                size_t emit_n = text_tool_open_buf.size() - hold;
+                                client_ok = emit_content_piece(text_tool_open_buf.substr(0, emit_n));
+                                text_tool_open_buf.erase(0, emit_n);
+                            }
+                            break;
+                        }
+                        if (stop_triggered) break;
                     } else {
                         client_ok = emit_content_piece(piece);
                         if (stop_triggered) break;
                     }
                 } else if (mode == ParseMode::ToolJson) {
-                    tool_buf += (tok_.chat_template == Tokenizer::ChatTemplate::Gemma4 ||
-                                 tok_.chat_template == Tokenizer::ChatTemplate::Mistral5)
-                                    ? tok_.decode_token(tid, false)
-                                    : piece;
+                    if (text_tool_tags) {
+                        text_tool_open_buf += piece;
+                        size_t close_pos = text_tool_open_buf.find(active_close_tag);
+                        if (close_pos != std::string::npos) {
+                            tool_buf.append(text_tool_open_buf, 0, close_pos);
+                            text_tool_open_buf.erase(0, close_pos + active_close_tag.size());
+                            finish_tool_buf();
+                            set_mode(ParseMode::Content);
+                        } else if (text_tool_open_buf.size() >= active_close_tag.size()) {
+                            size_t keep = active_close_tag.size() - 1;
+                            tool_buf.append(text_tool_open_buf, 0, text_tool_open_buf.size() - keep);
+                            text_tool_open_buf.erase(0, text_tool_open_buf.size() - keep);
+                        }
+                    } else {
+                        tool_buf += (tok_.chat_template == Tokenizer::ChatTemplate::Gemma4 ||
+                                     tok_.chat_template == Tokenizer::ChatTemplate::Mistral5)
+                                        ? tok_.decode_token(tid, false)
+                                        : piece;
+                    }
                 }
                 if (completion_tokens == 1 || (completion_tokens & 15) == 0) {
                     publish_stream_state();
@@ -3061,6 +3201,17 @@ class OpenAIServer : public HttpServerBase {
             tin.finish_reason = fin_reason;
             tin.error = worker_err.message;
             record_request_telemetry(tin);
+            const double total_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - st->t_start).count();
+            const int uncached_prompt = std::max(0, tin.prompt_tokens - tin.cached_tokens);
+            if (uncached_prompt > 0 && ttft_ms > 1e-6) {
+                last_prefill_tps_.store((double)uncached_prompt * 1000.0 / ttft_ms, std::memory_order_release);
+            }
+            const double decode_ms = std::max(0.0, total_ms - ttft_ms);
+            const int decode_steps = std::max(0, completion_tokens - 1);
+            if (decode_steps > 0 && decode_ms > 1e-6) {
+                last_decode_tps_.store((double)decode_steps * 1000.0 / decode_ms, std::memory_order_release);
+            }
         };
 
         if (!client_ok) {
@@ -3184,8 +3335,15 @@ class OpenAIServer : public HttpServerBase {
     }
 
     void on_request_stop() override {
-        stop_worker_.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(sched_mu_);
+            stop_worker_.store(true, std::memory_order_release);
+        }
         sched_cv_.notify_all();
+    }
+
+    void on_after_stop() override {
+        if (worker_.joinable()) worker_.join();
     }
 
     void log_listening() const override {
@@ -3260,6 +3418,26 @@ public:
 
     void set_prefill_scout(const PrefillScoutConfig& cfg) {
         prefill_scout_.configure(cfg);
+    }
+
+    void request_kv_trim() {
+        {
+            std::lock_guard<std::mutex> lk(sched_mu_);
+            kv_trim_requested_.store(true, std::memory_order_release);
+        }
+        sched_cv_.notify_all();
+    }
+
+    void set_dynamic_prefill_chunk_cap(int cap) {
+        dynamic_prefill_chunk_cap_.store(std::max(0, cap), std::memory_order_release);
+    }
+
+    double last_prefill_tps() const {
+        return last_prefill_tps_.load(std::memory_order_acquire);
+    }
+
+    double last_decode_tps() const {
+        return last_decode_tps_.load(std::memory_order_acquire);
     }
 };
 

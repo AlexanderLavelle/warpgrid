@@ -95,8 +95,9 @@
 #else
 #define WG_GGUF_SVE2 0
 #endif
-#if defined(__ARM_FEATURE_SME2)
-#include <arm_sme.h>
+#if defined(__ARM_FEATURE_SME2) || (!defined(_WIN32) && ((defined(__clang__) && __clang_major__ >= 17) || (defined(__GNUC__) && __GNUC__ >= 14)))
+// Runtime-guarded ARMv9.2 SME2 via inline `.arch_extension sme` (zero global -march bump,
+// zero <arm_sme.h> dependency, zero SIGILL on non-SME2 ARM64 CPUs).
 #define WG_GGUF_SME2 1
 #else
 #define WG_GGUF_SME2 0
@@ -2480,6 +2481,19 @@ inline void q8_gemm_decode_signed(const uint8_t* p, int8_t* wb, float* scl, floa
         }
         const uint8_t* qh = kQ5 ? p + 16 : nullptr;
         const uint8_t* ql = kQ5 ? p + 48 : p + 16;
+#if defined(__aarch64__) && !defined(WG_GGUF_NEON_EMULATE)
+        if constexpr (!kQ5) {
+            const uint8x16_t mask0f = vdupq_n_u8(0x0Fu);
+            for (int j = 0; j < 4; ++j) {
+                const uint8x16_t v0 = vld1q_u8(ql + 32 * j);
+                const uint8x16_t v1 = vld1q_u8(ql + 32 * j + 16);
+                vst1q_s8(wb + 64 * j,      vreinterpretq_s8_u8(vandq_u8(v0, mask0f)));
+                vst1q_s8(wb + 64 * j + 16, vreinterpretq_s8_u8(vandq_u8(v1, mask0f)));
+                vst1q_s8(wb + 64 * j + 32, vreinterpretq_s8_u8(vshrq_n_u8(v0, 4)));
+                vst1q_s8(wb + 64 * j + 48, vreinterpretq_s8_u8(vshrq_n_u8(v1, 4)));
+            }
+        } else
+#endif
         for (int j = 0; j < 4; ++j) {
             for (int l = 0; l < 32; ++l) {
                 uint8_t q0 = ql[32 * j + l] & 0x0Fu;
@@ -2780,9 +2794,525 @@ void q8_gemm_neon_sve2_entry(const uint8_t* const* rows, const Q8Panel& x, int64
 }
 #endif
 #if WG_GGUF_SME2
+// Runtime query of SME streaming vector length in bytes (only safe after cpu_has_neon_sme2() == true).
+__attribute__((noinline))
+inline int64_t sme2_svl_bytes_raw() {
+    int64_t svl = 0;
+    asm volatile(".arch_extension sme\n rdsvl %0, #1\n" : "=r"(svl));
+    return svl;
+}
+
+inline int64_t sme2_svl_bytes() {
+    static const int64_t kSvl = cpu_has_neon_sme2() ? sme2_svl_bytes_raw() : 0;
+    return kSvl;
+}
+
+// Real ARMv9.2 SME2 16x16 INT8 outer-product microkernel (SVL = 64 bytes = 512 bits).
+// Computes nblocks independent 16x16 int32 dot-product tiles over K=32 (8 x smopa of 4 bytes each)
+// inside a SINGLE smstart..smstop streaming-mode entry so streaming transition cost is <0.1%.
+// w_pack: nblocks * 8 * 64 bytes (for each block j, k4=0..7: 16 rows x 4 int8 bytes)
+// a_pack: nblocks * 8 * 64 bytes (for each block j, k4=0..7: 16 tokens x 4 int8 bytes)
+// lo_out: nblocks * 256 int32_t (for each block j: 16 rows x 16 tokens)
+__attribute__((noinline))
+inline void sme2_smopa_16x16_blocks(const int8_t* w_pack, const int8_t* a_pack, int32_t* lo_out, int64_t nblocks) {
+    asm volatile(
+        ".arch_extension sme\n"
+        "smstart\n"
+        "ptrue p0.b\n"
+        "ptrue p1.s\n"
+        "mov x9, %[nb]\n"
+        "mov x10, %[wp]\n"
+        "mov x11, %[ap]\n"
+        "mov x13, %[lo]\n"
+        "1:\n"
+        "zero {za}\n"
+        "ld1b {z0.b}, p0/z, [x10]\n"
+        "ld1b {z1.b}, p0/z, [x11]\n"
+        "smopa za0.s, p0/m, p0/m, z0.b, z1.b\n"
+        "ld1b {z2.b}, p0/z, [x10, #1, mul vl]\n"
+        "ld1b {z3.b}, p0/z, [x11, #1, mul vl]\n"
+        "smopa za0.s, p0/m, p0/m, z2.b, z3.b\n"
+        "ld1b {z0.b}, p0/z, [x10, #2, mul vl]\n"
+        "ld1b {z1.b}, p0/z, [x11, #2, mul vl]\n"
+        "smopa za0.s, p0/m, p0/m, z0.b, z1.b\n"
+        "ld1b {z2.b}, p0/z, [x10, #3, mul vl]\n"
+        "ld1b {z3.b}, p0/z, [x11, #3, mul vl]\n"
+        "smopa za0.s, p0/m, p0/m, z2.b, z3.b\n"
+        "ld1b {z0.b}, p0/z, [x10, #4, mul vl]\n"
+        "ld1b {z1.b}, p0/z, [x11, #4, mul vl]\n"
+        "smopa za0.s, p0/m, p0/m, z0.b, z1.b\n"
+        "ld1b {z2.b}, p0/z, [x10, #5, mul vl]\n"
+        "ld1b {z3.b}, p0/z, [x11, #5, mul vl]\n"
+        "smopa za0.s, p0/m, p0/m, z2.b, z3.b\n"
+        "ld1b {z0.b}, p0/z, [x10, #6, mul vl]\n"
+        "ld1b {z1.b}, p0/z, [x11, #6, mul vl]\n"
+        "smopa za0.s, p0/m, p0/m, z0.b, z1.b\n"
+        "ld1b {z2.b}, p0/z, [x10, #7, mul vl]\n"
+        "ld1b {z3.b}, p0/z, [x11, #7, mul vl]\n"
+        "smopa za0.s, p0/m, p0/m, z2.b, z3.b\n"
+        "mov w12, #0\n"
+        "2:\n"
+        "st1w {za0h.s[w12, 0]}, p1, [x13]\n"
+        "add x13, x13, #64\n"
+        "add w12, w12, #1\n"
+        "cmp w12, #16\n"
+        "b.lo 2b\n"
+        "add x10, x10, #512\n"
+        "add x11, x11, #512\n"
+        "subs x9, x9, #1\n"
+        "b.ne 1b\n"
+        "smstop\n"
+        :
+        : [wp] "r"(w_pack), [ap] "r"(a_pack), [lo] "r"(lo_out), [nb] "r"(nblocks)
+        : "x9", "x10", "x11", "x12", "x13", "cc", "memory",
+          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+          "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15",
+          "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
+          "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31"
+    );
+}
+
+// 16x64 variant: uses ALL FOUR 16x16 int32 ZA tiles (za0..za3) simultaneously so each decoded
+// weight block is amortized across 64 tokens (4x fewer Q4_K decodes & 4x fewer smstart/smstop!).
+// w_pack: nblocks * 8 * 64 bytes
+// a_pack: 4 * nblocks * 8 * 64 bytes (4 contiguous 16-token slices: slice s at a_pack + s * nblocks * 512)
+// lo_out: 4 * nblocks * 256 int32_t  (slice s at lo_out + s * nblocks * 256)
+__attribute__((noinline))
+inline void sme2_smopa_16x64_blocks(const int8_t* w_pack, const int8_t* a0, const int8_t* a1,
+                                    const int8_t* a2, const int8_t* a3,
+                                    int32_t* o0, int32_t* o1, int32_t* o2, int32_t* o3,
+                                    int64_t nblocks) {
+    asm volatile(
+        ".arch_extension sme\n"
+        "smstart\n"
+        "ptrue p0.b\n"
+        "ptrue p1.s\n"
+        "mov x9, %[nb]\n"
+        "mov x10, %[wp]\n"
+        "mov x11, %[a0]\n"
+        "mov x20, %[a1]\n"
+        "mov x13, %[a2]\n"
+        "mov x14, %[a3]\n"
+        "mov x15, %[o0]\n"
+        "mov x16, %[o1]\n"
+        "mov x17, %[o2]\n"
+        "mov x19, %[o3]\n"
+        "1:\n"
+        "zero {za}\n"
+        "mov x21, #0\n"
+        "2:\n"
+        "ld1b {z0.b}, p0/z, [x10, x21]\n"
+        "ld1b {z1.b}, p0/z, [x11, x21]\n"
+        "ld1b {z2.b}, p0/z, [x20, x21]\n"
+        "ld1b {z3.b}, p0/z, [x13, x21]\n"
+        "ld1b {z4.b}, p0/z, [x14, x21]\n"
+        "smopa za0.s, p0/m, p0/m, z0.b, z1.b\n"
+        "smopa za1.s, p0/m, p0/m, z0.b, z2.b\n"
+        "smopa za2.s, p0/m, p0/m, z0.b, z3.b\n"
+        "smopa za3.s, p0/m, p0/m, z0.b, z4.b\n"
+        "add x21, x21, #64\n"
+        "cmp x21, #512\n"
+        "b.lo 2b\n"
+        "mov w12, #0\n"
+        "3:\n"
+        "st1w {za0h.s[w12, 0]}, p1, [x15]\n"
+        "st1w {za1h.s[w12, 0]}, p1, [x16]\n"
+        "st1w {za2h.s[w12, 0]}, p1, [x17]\n"
+        "st1w {za3h.s[w12, 0]}, p1, [x19]\n"
+        "add x15, x15, #64\n"
+        "add x16, x16, #64\n"
+        "add x17, x17, #64\n"
+        "add x19, x19, #64\n"
+        "add w12, w12, #1\n"
+        "cmp w12, #16\n"
+        "b.lo 3b\n"
+        "add x10, x10, #512\n"
+        "add x11, x11, #512\n"
+        "add x20, x20, #512\n"
+        "add x13, x13, #512\n"
+        "add x14, x14, #512\n"
+        "subs x9, x9, #1\n"
+        "b.ne 1b\n"
+        "smstop\n"
+        :
+        : [wp] "r"(w_pack), [a0] "r"(a0), [a1] "r"(a1), [a2] "r"(a2), [a3] "r"(a3),
+          [o0] "r"(o0), [o1] "r"(o1), [o2] "r"(o2), [o3] "r"(o3), [nb] "r"(nblocks)
+        : "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x19", "x20", "x21", "cc", "memory",
+          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+          "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15",
+          "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
+          "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31"
+    );
+}
+
+// Q6_K variant: splits each 32-element sub-block into lo (k4=0..3 -> za0) and hi (k4=4..7 -> za1)
+// so separate 16-element int8 scales sc6[r][2*j] and sc6[r][2*j+1] apply bit-identically.
+__attribute__((noinline))
+inline void sme2_smopa_16x16_q6k_blocks(const int8_t* w_pack, const int8_t* a_pack,
+                                        int32_t* lo_out, int32_t* hi_out, int64_t nblocks) {
+    asm volatile(
+        ".arch_extension sme\n"
+        "smstart\n"
+        "ptrue p0.b\n"
+        "ptrue p1.s\n"
+        "mov x9, %[nb]\n"
+        "mov x10, %[wp]\n"
+        "mov x11, %[ap]\n"
+        "mov x13, %[lo]\n"
+        "mov x14, %[hi]\n"
+        "1:\n"
+        "zero {za}\n"
+        "ld1b {z0.b}, p0/z, [x10]\n"
+        "ld1b {z1.b}, p0/z, [x11]\n"
+        "smopa za0.s, p0/m, p0/m, z0.b, z1.b\n"
+        "ld1b {z2.b}, p0/z, [x10, #1, mul vl]\n"
+        "ld1b {z3.b}, p0/z, [x11, #1, mul vl]\n"
+        "smopa za0.s, p0/m, p0/m, z2.b, z3.b\n"
+        "ld1b {z0.b}, p0/z, [x10, #2, mul vl]\n"
+        "ld1b {z1.b}, p0/z, [x11, #2, mul vl]\n"
+        "smopa za0.s, p0/m, p0/m, z0.b, z1.b\n"
+        "ld1b {z2.b}, p0/z, [x10, #3, mul vl]\n"
+        "ld1b {z3.b}, p0/z, [x11, #3, mul vl]\n"
+        "smopa za0.s, p0/m, p0/m, z2.b, z3.b\n"
+        "ld1b {z0.b}, p0/z, [x10, #4, mul vl]\n"
+        "ld1b {z1.b}, p0/z, [x11, #4, mul vl]\n"
+        "smopa za1.s, p0/m, p0/m, z0.b, z1.b\n"
+        "ld1b {z2.b}, p0/z, [x10, #5, mul vl]\n"
+        "ld1b {z3.b}, p0/z, [x11, #5, mul vl]\n"
+        "smopa za1.s, p0/m, p0/m, z2.b, z3.b\n"
+        "ld1b {z0.b}, p0/z, [x10, #6, mul vl]\n"
+        "ld1b {z1.b}, p0/z, [x11, #6, mul vl]\n"
+        "smopa za1.s, p0/m, p0/m, z0.b, z1.b\n"
+        "ld1b {z2.b}, p0/z, [x10, #7, mul vl]\n"
+        "ld1b {z3.b}, p0/z, [x11, #7, mul vl]\n"
+        "smopa za1.s, p0/m, p0/m, z2.b, z3.b\n"
+        "mov w12, #0\n"
+        "2:\n"
+        "st1w {za0h.s[w12, 0]}, p1, [x13]\n"
+        "st1w {za1h.s[w12, 0]}, p1, [x14]\n"
+        "add x13, x13, #64\n"
+        "add x14, x14, #64\n"
+        "add w12, w12, #1\n"
+        "cmp w12, #16\n"
+        "b.lo 2b\n"
+        "add x10, x10, #512\n"
+        "add x11, x11, #512\n"
+        "subs x9, x9, #1\n"
+        "b.ne 1b\n"
+        "smstop\n"
+        :
+        : [wp] "r"(w_pack), [ap] "r"(a_pack), [lo] "r"(lo_out), [hi] "r"(hi_out), [nb] "r"(nblocks)
+        : "x9", "x10", "x11", "x12", "x13", "x14", "cc", "memory",
+          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+          "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15",
+          "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
+          "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31"
+    );
+}
+
+template <int kType>
+inline void q8_gemm_16x16_sme2_kernel(const uint8_t* const* rows, const Q8Panel& x0, const Q8Panel& x1,
+                                      int64_t K, float* out) {
+    constexpr bool kQK = kType == GGML_Q4_K || kType == GGML_Q5_K;
+    constexpr bool kQ6 = kType == GGML_Q6_K;
+    constexpr int G = (kQK || kQ6) ? 8 : 1;
+    constexpr size_t kGB = q8_gemm_group_bytes<kType>();
+    constexpr bool kMin = kQK || kType == GGML_Q4_1 || kType == GGML_Q5_1;
+    constexpr int kBatchB = 8; // Always run 8 x 32-K blocks (256 K) per smstart..smstop
+    alignas(64) int8_t wb[16][G * 32];
+    alignas(64) int8_t w_pack[kBatchB * 8 * 64];
+    alignas(64) int8_t a_pack[kBatchB * 8 * 64];
+    alignas(64) int32_t lo[kBatchB * 16 * 16];
+    alignas(64) int32_t hi[kQ6 ? (kBatchB * 16 * 16) : 1];
+    float scl[16][kBatchB], mnc[16][kBatchB];
+    int32_t sc6[16][16];
+    alignas(16) float acc[16][16] = {};
+    alignas(16) float mins[16][16] = {};
+    const int64_t ngroups = K / (32 * G);
+
+    auto accumulate_blocks = [&](int nb, int64_t b0) {
+        if constexpr (kQ6) {
+            sme2_smopa_16x16_q6k_blocks(w_pack, a_pack, lo, hi, nb);
+        } else {
+            sme2_smopa_16x16_blocks(w_pack, a_pack, lo, nb);
+        }
+        for (int j = 0; j < nb; ++j) {
+            const int64_t b = b0 + j;
+            alignas(16) float dv[16], sv[16];
+            std::memcpy(dv,     x0.d + b * 8, 8 * sizeof(float));
+            std::memcpy(dv + 8, x1.d + b * 8, 8 * sizeof(float));
+            const float32x4_t dv0 = vld1q_f32(dv + 0), dv1 = vld1q_f32(dv + 4);
+            const float32x4_t dv2 = vld1q_f32(dv + 8), dv3 = vld1q_f32(dv + 12);
+            float32x4_t sv0{}, sv1{}, sv2{}, sv3{};
+            if constexpr (kMin) {
+                std::memcpy(sv,     x0.s + b * 8, 8 * sizeof(float));
+                std::memcpy(sv + 8, x1.s + b * 8, 8 * sizeof(float));
+                sv0 = vld1q_f32(sv + 0); sv1 = vld1q_f32(sv + 4);
+                sv2 = vld1q_f32(sv + 8); sv3 = vld1q_f32(sv + 12);
+            }
+            const int32_t* loj = lo + (size_t)j * 256;
+            const int32_t* hij = kQ6 ? (hi + (size_t)j * 256) : nullptr;
+            for (int r = 0; r < 16; ++r) {
+                const float32x4_t vsc = vdupq_n_f32(scl[r][j]);
+                const int32_t* lr = loj + r * 16;
+                float32x4_t a0 = vld1q_f32(acc[r] + 0), a1 = vld1q_f32(acc[r] + 4);
+                float32x4_t a2 = vld1q_f32(acc[r] + 8), a3 = vld1q_f32(acc[r] + 12);
+                if constexpr (kQ6) {
+                    const int32_t* hr = hij + r * 16;
+                    const int32x4_t s0 = vdupq_n_s32(sc6[r][2 * j]);
+                    const int32x4_t s1 = vdupq_n_s32(sc6[r][2 * j + 1]);
+                    const float32x4_t f0 = vcvtq_f32_s32(vmlaq_s32(vmulq_s32(vld1q_s32(lr + 0),  s0), vld1q_s32(hr + 0),  s1));
+                    const float32x4_t f1 = vcvtq_f32_s32(vmlaq_s32(vmulq_s32(vld1q_s32(lr + 4),  s0), vld1q_s32(hr + 4),  s1));
+                    const float32x4_t f2 = vcvtq_f32_s32(vmlaq_s32(vmulq_s32(vld1q_s32(lr + 8),  s0), vld1q_s32(hr + 8),  s1));
+                    const float32x4_t f3 = vcvtq_f32_s32(vmlaq_s32(vmulq_s32(vld1q_s32(lr + 12), s0), vld1q_s32(hr + 12), s1));
+                    a0 = vfmaq_f32(a0, vmulq_f32(vsc, dv0), f0);
+                    a1 = vfmaq_f32(a1, vmulq_f32(vsc, dv1), f1);
+                    a2 = vfmaq_f32(a2, vmulq_f32(vsc, dv2), f2);
+                    a3 = vfmaq_f32(a3, vmulq_f32(vsc, dv3), f3);
+                } else {
+                    a0 = vfmaq_f32(a0, vmulq_f32(vsc, dv0), vcvtq_f32_s32(vld1q_s32(lr + 0)));
+                    a1 = vfmaq_f32(a1, vmulq_f32(vsc, dv1), vcvtq_f32_s32(vld1q_s32(lr + 4)));
+                    a2 = vfmaq_f32(a2, vmulq_f32(vsc, dv2), vcvtq_f32_s32(vld1q_s32(lr + 8)));
+                    a3 = vfmaq_f32(a3, vmulq_f32(vsc, dv3), vcvtq_f32_s32(vld1q_s32(lr + 12)));
+                }
+                vst1q_f32(acc[r] + 0, a0); vst1q_f32(acc[r] + 4, a1);
+                vst1q_f32(acc[r] + 8, a2); vst1q_f32(acc[r] + 12, a3);
+                if constexpr (kMin) {
+                    const float32x4_t vm = vdupq_n_f32(mnc[r][j]);
+                    vst1q_f32(mins[r] + 0,  vfmaq_f32(vld1q_f32(mins[r] + 0),  vm, sv0));
+                    vst1q_f32(mins[r] + 4,  vfmaq_f32(vld1q_f32(mins[r] + 4),  vm, sv1));
+                    vst1q_f32(mins[r] + 8,  vfmaq_f32(vld1q_f32(mins[r] + 8),  vm, sv2));
+                    vst1q_f32(mins[r] + 12, vfmaq_f32(vld1q_f32(mins[r] + 12), vm, sv3));
+                }
+            }
+        }
+    };
+
+    if constexpr (G == 8) {
+        for (int64_t g = 0; g < ngroups; ++g) {
+            for (int r = 0; r < 16; ++r) {
+                q8_gemm_decode_signed<kType>(rows[r] + (size_t)g * kGB, wb[r], scl[r], mnc[r], sc6[r]);
+            }
+            for (int j = 0; j < 8; ++j) {
+                const int64_t b = g * 8 + j;
+                const int8_t* aq0 = x0.q + b * 256;
+                const int8_t* aq1 = x1.q + b * 256;
+                int8_t* wpj = w_pack + j * 512;
+                int8_t* apj = a_pack + j * 512;
+                for (int k = 0; k < 8; ++k) {
+                    std::memcpy(apj + k * 64,      aq0 + 32 * k, 32);
+                    std::memcpy(apj + k * 64 + 32, aq1 + 32 * k, 32);
+                    int8_t* wpk = wpj + k * 64;
+                    for (int r = 0; r < 16; ++r) {
+                        std::memcpy(wpk + 4 * r, &wb[r][32 * j + 4 * k], 4);
+                    }
+                }
+            }
+            accumulate_blocks(8, g * 8);
+        }
+    } else {
+        for (int64_t g = 0; g < ngroups; g += kBatchB) {
+            const int nb = (int)std::min<int64_t>(kBatchB, ngroups - g);
+            for (int j = 0; j < nb; ++j) {
+                const int64_t b = g + j;
+                for (int r = 0; r < 16; ++r) {
+                    float s0 = 0.0f, m0 = 0.0f;
+                    q8_gemm_decode_signed<kType>(rows[r] + (size_t)b * kGB, wb[r], &s0, &m0, sc6[r]);
+                    scl[r][j] = s0;
+                    mnc[r][j] = m0;
+                }
+                const int8_t* aq0 = x0.q + b * 256;
+                const int8_t* aq1 = x1.q + b * 256;
+                int8_t* wpj = w_pack + j * 512;
+                int8_t* apj = a_pack + j * 512;
+                for (int k = 0; k < 8; ++k) {
+                    std::memcpy(apj + k * 64,      aq0 + 32 * k, 32);
+                    std::memcpy(apj + k * 64 + 32, aq1 + 32 * k, 32);
+                    int8_t* wpk = wpj + k * 64;
+                    for (int r = 0; r < 16; ++r) {
+                        std::memcpy(wpk + 4 * r, &wb[r][4 * k], 4);
+                    }
+                }
+            }
+            accumulate_blocks(nb, g);
+        }
+    }
+    for (int r = 0; r < 16; ++r) {
+        for (int t = 0; t < 16; ++t) {
+            out[16 * r + t] = kQK ? (acc[r][t] - mins[r][t]) : kQ6 ? acc[r][t] : (acc[r][t] + mins[r][t]);
+        }
+    }
+}
+
+using Q8Gemm16x16Fn = void (*)(const uint8_t* const* rows, const Q8Panel& x0, const Q8Panel& x1,
+                               int64_t K, float* out);
+using Q8Gemm16x64Fn = void (*)(const uint8_t* const* rows, const Q8Panel* xp8, int64_t K, float* out);
+
+template <int kType>
+inline void q8_gemm_16x64_sme2_kernel(const uint8_t* const* rows, const Q8Panel* xp8, int64_t K, float* out) {
+    constexpr bool kQK = kType == GGML_Q4_K || kType == GGML_Q5_K;
+    constexpr bool kQ6 = kType == GGML_Q6_K;
+    constexpr int G = (kQK || kQ6) ? 8 : 1;
+    constexpr size_t kGB = q8_gemm_group_bytes<kType>();
+    constexpr bool kMin = kQK || kType == GGML_Q4_1 || kType == GGML_Q5_1;
+    constexpr int kBatchB = 8;
+    alignas(64) int8_t wb[16][G * 32];
+    alignas(64) int8_t w_pack[kBatchB * 8 * 64];
+    alignas(64) int8_t a_pack[4][kBatchB * 8 * 64];
+    alignas(64) int32_t lo[4][kBatchB * 16 * 16];
+    alignas(64) int32_t hi[kQ6 ? 4 : 1][kQ6 ? (kBatchB * 16 * 16) : 1];
+    float scl[16][kBatchB], mnc[16][kBatchB];
+    int32_t sc6[16][16];
+    alignas(16) float acc[16][64] = {};
+    alignas(16) float mins[16][64] = {};
+    const int64_t ngroups = K / (32 * G);
+
+    auto accumulate_blocks = [&](int nb, int64_t b0) {
+        if constexpr (kQ6) {
+            for (int s = 0; s < 4; ++s) {
+                sme2_smopa_16x16_q6k_blocks(w_pack, a_pack[s], lo[s], hi[s], nb);
+            }
+        } else {
+            sme2_smopa_16x64_blocks(w_pack, a_pack[0], a_pack[1], a_pack[2], a_pack[3],
+                                    lo[0], lo[1], lo[2], lo[3], nb);
+        }
+        for (int s = 0; s < 4; ++s) {
+            const Q8Panel& p0 = xp8[2 * s];
+            const Q8Panel& p1 = xp8[2 * s + 1];
+            const int t_off = 16 * s;
+            for (int j = 0; j < nb; ++j) {
+                const int64_t b = b0 + j;
+                alignas(16) float dv[16], sv[16];
+                std::memcpy(dv,     p0.d + b * 8, 8 * sizeof(float));
+                std::memcpy(dv + 8, p1.d + b * 8, 8 * sizeof(float));
+                const float32x4_t dv0 = vld1q_f32(dv + 0), dv1 = vld1q_f32(dv + 4);
+                const float32x4_t dv2 = vld1q_f32(dv + 8), dv3 = vld1q_f32(dv + 12);
+                float32x4_t sv0{}, sv1{}, sv2{}, sv3{};
+                if constexpr (kMin) {
+                    std::memcpy(sv,     p0.s + b * 8, 8 * sizeof(float));
+                    std::memcpy(sv + 8, p1.s + b * 8, 8 * sizeof(float));
+                    sv0 = vld1q_f32(sv + 0); sv1 = vld1q_f32(sv + 4);
+                    sv2 = vld1q_f32(sv + 8); sv3 = vld1q_f32(sv + 12);
+                }
+                const int32_t* loj = lo[s] + (size_t)j * 256;
+                const int32_t* hij = kQ6 ? (hi[s] + (size_t)j * 256) : nullptr;
+                for (int r = 0; r < 16; ++r) {
+                    const float32x4_t vsc = vdupq_n_f32(scl[r][j]);
+                    const int32_t* lr = loj + r * 16;
+                    float* ar = acc[r] + t_off;
+                    float32x4_t a0 = vld1q_f32(ar + 0), a1 = vld1q_f32(ar + 4);
+                    float32x4_t a2 = vld1q_f32(ar + 8), a3 = vld1q_f32(ar + 12);
+                    if constexpr (kQ6) {
+                        const int32_t* hr = hij + r * 16;
+                        const int32x4_t s0 = vdupq_n_s32(sc6[r][2 * j]);
+                        const int32x4_t s1 = vdupq_n_s32(sc6[r][2 * j + 1]);
+                        const float32x4_t f0 = vcvtq_f32_s32(vmlaq_s32(vmulq_s32(vld1q_s32(lr + 0),  s0), vld1q_s32(hr + 0),  s1));
+                        const float32x4_t f1 = vcvtq_f32_s32(vmlaq_s32(vmulq_s32(vld1q_s32(lr + 4),  s0), vld1q_s32(hr + 4),  s1));
+                        const float32x4_t f2 = vcvtq_f32_s32(vmlaq_s32(vmulq_s32(vld1q_s32(lr + 8),  s0), vld1q_s32(hr + 8),  s1));
+                        const float32x4_t f3 = vcvtq_f32_s32(vmlaq_s32(vmulq_s32(vld1q_s32(lr + 12), s0), vld1q_s32(hr + 12), s1));
+                        a0 = vfmaq_f32(a0, vmulq_f32(vsc, dv0), f0);
+                        a1 = vfmaq_f32(a1, vmulq_f32(vsc, dv1), f1);
+                        a2 = vfmaq_f32(a2, vmulq_f32(vsc, dv2), f2);
+                        a3 = vfmaq_f32(a3, vmulq_f32(vsc, dv3), f3);
+                    } else {
+                        a0 = vfmaq_f32(a0, vmulq_f32(vsc, dv0), vcvtq_f32_s32(vld1q_s32(lr + 0)));
+                        a1 = vfmaq_f32(a1, vmulq_f32(vsc, dv1), vcvtq_f32_s32(vld1q_s32(lr + 4)));
+                        a2 = vfmaq_f32(a2, vmulq_f32(vsc, dv2), vcvtq_f32_s32(vld1q_s32(lr + 8)));
+                        a3 = vfmaq_f32(a3, vmulq_f32(vsc, dv3), vcvtq_f32_s32(vld1q_s32(lr + 12)));
+                    }
+                    vst1q_f32(ar + 0, a0); vst1q_f32(ar + 4, a1);
+                    vst1q_f32(ar + 8, a2); vst1q_f32(ar + 12, a3);
+                    if constexpr (kMin) {
+                        const float32x4_t vm = vdupq_n_f32(mnc[r][j]);
+                        float* mr = mins[r] + t_off;
+                        vst1q_f32(mr + 0,  vfmaq_f32(vld1q_f32(mr + 0),  vm, sv0));
+                        vst1q_f32(mr + 4,  vfmaq_f32(vld1q_f32(mr + 4),  vm, sv1));
+                        vst1q_f32(mr + 8,  vfmaq_f32(vld1q_f32(mr + 8),  vm, sv2));
+                        vst1q_f32(mr + 12, vfmaq_f32(vld1q_f32(mr + 12), vm, sv3));
+                    }
+                }
+            }
+        }
+    };
+
+    if constexpr (G == 8) {
+        for (int64_t g = 0; g < ngroups; ++g) {
+            for (int r = 0; r < 16; ++r) {
+                q8_gemm_decode_signed<kType>(rows[r] + (size_t)g * kGB, wb[r], scl[r], mnc[r], sc6[r]);
+            }
+            for (int j = 0; j < 8; ++j) {
+                const int64_t b = g * 8 + j;
+                int8_t* wpj = w_pack + j * 512;
+                for (int k = 0; k < 8; ++k) {
+                    int8_t* wpk = wpj + k * 64;
+                    for (int r = 0; r < 16; ++r) {
+                        std::memcpy(wpk + 4 * r, &wb[r][32 * j + 4 * k], 4);
+                    }
+                }
+                for (int s = 0; s < 4; ++s) {
+                    const int8_t* aq0 = xp8[2 * s].q + b * 256;
+                    const int8_t* aq1 = xp8[2 * s + 1].q + b * 256;
+                    int8_t* apj = a_pack[s] + j * 512;
+                    for (int k = 0; k < 8; ++k) {
+                        std::memcpy(apj + k * 64,      aq0 + 32 * k, 32);
+                        std::memcpy(apj + k * 64 + 32, aq1 + 32 * k, 32);
+                    }
+                }
+            }
+            accumulate_blocks(8, g * 8);
+        }
+    } else {
+        for (int64_t g = 0; g < ngroups; g += kBatchB) {
+            const int nb = (int)std::min<int64_t>(kBatchB, ngroups - g);
+            for (int j = 0; j < nb; ++j) {
+                const int64_t b = g + j;
+                for (int r = 0; r < 16; ++r) {
+                    float s0 = 0.0f, m0 = 0.0f;
+                    q8_gemm_decode_signed<kType>(rows[r] + (size_t)b * kGB, wb[r], &s0, &m0, sc6[r]);
+                    scl[r][j] = s0;
+                    mnc[r][j] = m0;
+                }
+                int8_t* wpj = w_pack + j * 512;
+                for (int k = 0; k < 8; ++k) {
+                    int8_t* wpk = wpj + k * 64;
+                    for (int r = 0; r < 16; ++r) {
+                        std::memcpy(wpk + 4 * r, &wb[r][4 * k], 4);
+                    }
+                }
+                for (int s = 0; s < 4; ++s) {
+                    const int8_t* aq0 = xp8[2 * s].q + b * 256;
+                    const int8_t* aq1 = xp8[2 * s + 1].q + b * 256;
+                    int8_t* apj = a_pack[s] + j * 512;
+                    for (int k = 0; k < 8; ++k) {
+                        std::memcpy(apj + k * 64,      aq0 + 32 * k, 32);
+                        std::memcpy(apj + k * 64 + 32, aq1 + 32 * k, 32);
+                    }
+                }
+            }
+            accumulate_blocks(nb, g);
+        }
+    }
+    for (int r = 0; r < 16; ++r) {
+        for (int t = 0; t < 64; ++t) {
+            out[64 * r + t] = kQK ? (acc[r][t] - mins[r][t]) : kQ6 ? acc[r][t] : (acc[r][t] + mins[r][t]);
+        }
+    }
+}
+
+template <int kType>
+void q8_gemm_16x64_sme2_entry(const uint8_t* const* rows, const Q8Panel* xp8, int64_t K, float* out) {
+    q8_gemm_16x64_sme2_kernel<kType>(rows, xp8, K, out);
+}
+
+template <int kType>
+void q8_gemm_16x16_sme2_entry(const uint8_t* const* rows, const Q8Panel& x0, const Q8Panel& x1,
+                              int64_t K, float* out) {
+    q8_gemm_16x16_sme2_kernel<kType>(rows, x0, x1, K, out);
+}
+
 template <int kType>
 void q8_gemm_neon_sme2_entry(const uint8_t* const* rows, const Q8Panel& x, int64_t K, float* out) {
-    // Runtime-guarded SME2 entry: dispatches to the highest compiled bit-exact tile kernel safely (no SIGILL).
+    // 4x8 fallback entry (e.g. direct unit-test calls or non-512b SVL); main prefill uses q8_gemm_16x16_sme2_fn.
 #if WG_GGUF_SVE2
     q8_gemm_4x8_sve2_kernel<kType>(rows, x, K, out);
 #elif WG_GGUF_NEON_I8MM
@@ -2793,6 +3323,10 @@ void q8_gemm_neon_sme2_entry(const uint8_t* const* rows, const Q8Panel& x, int64
     (void)rows; (void)x; (void)K; (void)out;
 #endif
 }
+#else
+using Q8Gemm16x16Fn = void (*)(const uint8_t* const* rows, const Q8Panel& x0, const Q8Panel& x1,
+                               int64_t K, float* out);
+using Q8Gemm16x64Fn = void (*)(const uint8_t* const* rows, const Q8Panel* xp8, int64_t K, float* out);
 #endif
 #if WG_GGUF_NEON_DOT || WG_GGUF_NEON_I8MM || WG_GGUF_SVE2 || WG_GGUF_SME2
 template <int kType>
@@ -2861,6 +3395,55 @@ inline Q8GemmFn q8_gemm_4x8_fn(uint32_t type, Q8Isa isa) {
 #endif
 }
 inline Q8GemmFn q8_gemm_4x8_fn(uint32_t type) { return q8_gemm_4x8_fn(type, q8_active_isa()); }
+
+// Real ARMv9.2 SME2 16x16 GEMM dispatcher (returns nullptr unless SME2 + 512-bit SVL active).
+inline Q8Gemm16x16Fn q8_gemm_16x16_sme2_fn(uint32_t type, Q8Isa isa) {
+    isa = q8_resolve_isa((int)isa, q8_isa_caps());
+#if WG_GGUF_SME2
+    if (isa == Q8Isa::NeonSme2 && sme2_svl_bytes() == 64) {
+        switch (type) {
+            case GGML_Q4_0: return &q8_gemm_16x16_sme2_entry<GGML_Q4_0>;
+            case GGML_Q4_1: return &q8_gemm_16x16_sme2_entry<GGML_Q4_1>;
+            case GGML_Q5_0: return &q8_gemm_16x16_sme2_entry<GGML_Q5_0>;
+            case GGML_Q5_1: return &q8_gemm_16x16_sme2_entry<GGML_Q5_1>;
+            case GGML_Q8_0: return &q8_gemm_16x16_sme2_entry<GGML_Q8_0>;
+            case GGML_Q4_K: return &q8_gemm_16x16_sme2_entry<GGML_Q4_K>;
+            case GGML_Q5_K: return &q8_gemm_16x16_sme2_entry<GGML_Q5_K>;
+            case GGML_Q6_K: return &q8_gemm_16x16_sme2_entry<GGML_Q6_K>;
+            default: return nullptr;
+        }
+    }
+#else
+    (void)type;
+    (void)isa;
+#endif
+    return nullptr;
+}
+inline Q8Gemm16x16Fn q8_gemm_16x16_sme2_fn(uint32_t type) { return q8_gemm_16x16_sme2_fn(type, q8_active_isa()); }
+
+inline Q8Gemm16x64Fn q8_gemm_16x64_sme2_fn(uint32_t type, Q8Isa isa) {
+    isa = q8_resolve_isa((int)isa, q8_isa_caps());
+#if WG_GGUF_SME2
+    if (isa == Q8Isa::NeonSme2 && sme2_svl_bytes() == 64) {
+        switch (type) {
+            case GGML_Q4_0: return &q8_gemm_16x64_sme2_entry<GGML_Q4_0>;
+            case GGML_Q4_1: return &q8_gemm_16x64_sme2_entry<GGML_Q4_1>;
+            case GGML_Q5_0: return &q8_gemm_16x64_sme2_entry<GGML_Q5_0>;
+            case GGML_Q5_1: return &q8_gemm_16x64_sme2_entry<GGML_Q5_1>;
+            case GGML_Q8_0: return &q8_gemm_16x64_sme2_entry<GGML_Q8_0>;
+            case GGML_Q4_K: return &q8_gemm_16x64_sme2_entry<GGML_Q4_K>;
+            case GGML_Q5_K: return &q8_gemm_16x64_sme2_entry<GGML_Q5_K>;
+            case GGML_Q6_K: return &q8_gemm_16x64_sme2_entry<GGML_Q6_K>;
+            default: return nullptr;
+        }
+    }
+#else
+    (void)type;
+    (void)isa;
+#endif
+    return nullptr;
+}
+inline Q8Gemm16x64Fn q8_gemm_16x64_sme2_fn(uint32_t type) { return q8_gemm_16x64_sme2_fn(type, q8_active_isa()); }
 
 // ---------------------------------------------------------------------------
 // Reference quantizers (round-to-nearest; not imatrix-optimal, but exact block formats)

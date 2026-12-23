@@ -27,6 +27,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -209,6 +210,9 @@ protected:
     std::string served_name_;
     int port_;
     std::string bind_host_ = "127.0.0.1";
+    std::atomic<int> bound_port_{0};
+    std::function<void(int)> on_listening_cb_;
+    bool install_sigpipe_ignore_ = true;
     std::string api_key_;
     bool dashboard_enabled_ = false;
     std::string dashboard_cors_origin_;
@@ -328,6 +332,26 @@ public:
     int active_connections() {
         std::lock_guard<std::mutex> lk(conn_mu_);
         return active_connections_;
+    }
+
+    int bound_port() const {
+        return bound_port_.load(std::memory_order_acquire);
+    }
+
+    void set_on_listening_callback(std::function<void(int)> cb) {
+        on_listening_cb_ = std::move(cb);
+    }
+
+    void set_install_sigpipe_ignore(bool enable) {
+        install_sigpipe_ignore_ = enable;
+    }
+
+    int64_t active_requests() const {
+        return metrics_.active_requests();
+    }
+
+    uint64_t total_requests() const {
+        return metrics_.total_requests();
     }
 
     void set_keepalive_interval_ms(int ms) {
@@ -631,42 +655,98 @@ public:
 #ifdef _WIN32
         ink::win32::ensure_winsock();
 #else
-        std::signal(SIGPIPE, SIG_IGN);
+        if (install_sigpipe_ignore_) {
+            std::signal(SIGPIPE, SIG_IGN);
+        }
 #endif
         on_before_start();
-        socket_t sfd = ::socket(AF_INET, SOCK_STREAM, 0);
+        const std::string effective_host =
+            (bind_host_.empty()) ? std::string("0.0.0.0")
+                                 : (ascii_iequals(bind_host_, "localhost") ? std::string("127.0.0.1") : bind_host_);
+        sockaddr_storage ss{};
+        socklen_t ss_len = 0;
+        int family = AF_INET;
+        in_addr v4{};
+        in6_addr v6{};
+        if (::inet_pton(AF_INET, effective_host.c_str(), &v4) == 1) {
+            auto* a4 = reinterpret_cast<sockaddr_in*>(&ss);
+            a4->sin_family = AF_INET;
+            a4->sin_addr = v4;
+            a4->sin_port = htons(static_cast<uint16_t>(port_));
+            ss_len = sizeof(sockaddr_in);
+            family = AF_INET;
+        } else if (::inet_pton(AF_INET6, effective_host.c_str(), &v6) == 1) {
+            auto* a6 = reinterpret_cast<sockaddr_in6*>(&ss);
+            a6->sin6_family = AF_INET6;
+            a6->sin6_addr = v6;
+            a6->sin6_port = htons(static_cast<uint16_t>(port_));
+            ss_len = sizeof(sockaddr_in6);
+            family = AF_INET6;
+        } else {
+            on_request_stop();
+            on_after_stop();
+            throw std::runtime_error("invalid bind_host: " + bind_host_);
+        }
+
+        socket_t sfd = ::socket(family, SOCK_STREAM, 0);
         if (sfd == kInvalidSocket) {
-            throw std::runtime_error("socket creation failed on port " + std::to_string(port_));
+            on_request_stop();
+            on_after_stop();
+            throw std::runtime_error("socket creation failed on " + bind_host_ + ":" + std::to_string(port_));
         }
         int opt = 1;
 #ifdef _WIN32
-        // On Windows SO_REUSEADDR allows another local process to bind the same port (hijacking);
-        // use SO_EXCLUSIVEADDRUSE instead to prevent port theft.
         ::setsockopt(sfd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&opt), sizeof(opt));
 #else
         ::setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&opt), sizeof(opt));
 #endif
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        uint32_t bind_addr = static_cast<uint32_t>(INADDR_ANY);
-        std::string bind_err;
-        if (!parse_bind_ipv4_address(bind_host_, bind_addr, bind_err)) {
-            close_fd(sfd);
-            throw std::runtime_error(bind_err);
+        if (family == AF_INET6) {
+            int v6only = (effective_host == "::") ? 0 : 1;
+            ::setsockopt(sfd, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&v6only), sizeof(v6only));
         }
-        addr.sin_addr.s_addr = bind_addr;
-        addr.sin_port = htons(static_cast<uint16_t>(port_));
-        if (::bind(sfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+        if (::bind(sfd, reinterpret_cast<sockaddr*>(&ss), ss_len) < 0) {
             close_fd(sfd);
+            on_request_stop();
+            on_after_stop();
             throw std::runtime_error("bind failed on " + bind_host_ + ":" + std::to_string(port_));
         }
-        ::listen(sfd, 128);
+        if (::listen(sfd, 128) < 0) {
+            close_fd(sfd);
+            on_request_stop();
+            on_after_stop();
+            throw std::runtime_error("listen failed on " + bind_host_ + ":" + std::to_string(port_));
+        }
+        sockaddr_storage bound_ss{};
+        socklen_t bound_len = sizeof(bound_ss);
+        if (::getsockname(sfd, reinterpret_cast<sockaddr*>(&bound_ss), &bound_len) == 0) {
+            if (bound_ss.ss_family == AF_INET) {
+                port_ = ntohs(reinterpret_cast<const sockaddr_in*>(&bound_ss)->sin_port);
+            } else if (bound_ss.ss_family == AF_INET6) {
+                port_ = ntohs(reinterpret_cast<const sockaddr_in6*>(&bound_ss)->sin6_port);
+            }
+        } else if (port_ == 0) {
+            close_fd(sfd);
+            on_request_stop();
+            on_after_stop();
+            throw std::runtime_error("getsockname failed on " + bind_host_);
+        }
+        if (port_ <= 0) {
+            close_fd(sfd);
+            on_request_stop();
+            on_after_stop();
+            throw std::runtime_error("failed to resolve bound port on " + bind_host_);
+        }
+        bound_port_.store(port_, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lk(listen_mu_);
             listen_fd_ = sfd;
         }
+        if (on_listening_cb_) {
+            on_listening_cb_(port_);
+        }
         log_listening();
         fflush(stderr);
+        try {
         while (!stop_requested_.load(std::memory_order_acquire)) {
             socket_t cfd = ::accept(sfd, nullptr, nullptr);
             if (cfd == kInvalidSocket) {
@@ -760,9 +840,16 @@ public:
                 close_fd(cfd);
             }
         }
+        } catch (...) {
+            request_stop();
+            join_client_threads();
+            on_after_stop();
+            throw;
+        }
         close_listen_socket();
         on_request_stop();
         join_client_threads();
+        on_after_stop();
     }
 
 protected:
@@ -1077,6 +1164,7 @@ protected:
     }
     virtual void on_before_start() {}
     virtual void on_request_stop() {}
+    virtual void on_after_stop() {}
     virtual void log_listening() const = 0;
 };
 

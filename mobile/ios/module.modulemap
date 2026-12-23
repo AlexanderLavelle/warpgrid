@@ -1,0 +1,4 @@
+module WarpGridMobile {
+    header "warpgrid_mobile_api.h"
+    export *
+}

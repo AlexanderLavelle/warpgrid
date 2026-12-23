@@ -1,8 +1,8 @@
-warpgrid
-warpgrid-nocuda
-warpgrid-tui
-warpgrid-dash
-warpgrid-android-*
+/warpgrid
+/warpgrid-nocuda
+/warpgrid-tui
+/warpgrid-dash
+/warpgrid-android-*
 libwarpgrid_android.so
 *.o
 *.air
@@ -41,5 +41,10 @@ tests/test_spec23_hicache_host_asan
 assets/demo-x/
 assets/qwen4-4way-demo.mov
 __pycache__/
+mobile/ios/build/
+mobile/android/.gradle/
+mobile/android/app/build/
+mobile/android/app/.cxx/
+mobile/android/build/
 configs/fleet_e2e.local.toml
 bench/fleet_e2e_results/

@@ -93,9 +93,33 @@ WG_MOBILE_API const char* wg_mobile_hw_info_json(void);
 // Backed by thread_local storage; valid until the next call on the same thread.
 WG_MOBILE_API const char* wg_mobile_metrics_json(void);
 
-// Returns the last error message (empty string if last call succeeded).
-// Backed by thread_local storage; valid until the next call on the same thread.
 WG_MOBILE_API const char* wg_mobile_last_error(void);
+
+WG_MOBILE_API int wg_mobile_server_start(const char* bind_host,
+                                         int port,
+                                         const char* api_key,
+                                         int max_slots);
+
+WG_MOBILE_API void wg_mobile_server_stop(void);
+
+WG_MOBILE_API int wg_mobile_server_is_running(void);
+
+WG_MOBILE_API const char* wg_mobile_server_status_json(void);
+
+WG_MOBILE_API int wg_mobile_on_memory_pressure(int trim_level);
+
+WG_MOBILE_API int wg_mobile_on_ios_memory_warning(void);
+
+WG_MOBILE_API void wg_mobile_clear_memory_pressure(void);
+
+WG_MOBILE_API void wg_mobile_set_thermal_state(int android_thermal_status);
+
+WG_MOBILE_API void wg_mobile_set_memory_budget_override(uint64_t budget_bytes);
+
+WG_MOBILE_API void wg_mobile_set_kv_spill_dir(const char* dir_path, double max_gb);
+
+WG_MOBILE_API const char* wg_mobile_probe_litert_npu(const char* runtime_lib_path,
+                                                     const char* dispatch_dir);
 
 WG_MOBILE_API int wg_mobile_set_spec_ngram(int enabled, int draft_k);
 
@@ -135,11 +159,15 @@ WG_MOBILE_API int wg_mobile_tokenize_draft_text(const char* text,
 // ============================================================================
 #if defined(__cplusplus) && defined(WARPGRID_MOBILE_API_IMPLEMENTATION)
 
+#include "litert_npu_plugin.hpp"
+#include "../auth.hpp"
 #include "../generic_model.hpp"
 #include "../hw_affinity.hpp"
 #include "../json.hpp"
+#include "../mobile_memory_policy.hpp"
 #include "../model_family.hpp"
 #include "../sampling.hpp"
+#include "../server.hpp"
 #include "../tokenizer.hpp"
 #include "../version_stamp.hpp"
 #ifdef WARPGRID_VULKAN
@@ -149,6 +177,7 @@ WG_MOBILE_API int wg_mobile_tokenize_draft_text(const char* text,
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -158,6 +187,9 @@ WG_MOBILE_API int wg_mobile_tokenize_draft_text(const char* text,
 #include <random>
 #include <sstream>
 #include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_set>
 #include <vector>
 
 #if defined(__ANDROID__)
@@ -337,6 +369,11 @@ inline MemStats read_mem_stats() {
             }
         }
     }
+#elif defined(__APPLE__)
+    const auto probe = ink::probe_mobile_memory_budget();
+    st.ram_total_mb = (double)probe.total_ram_bytes / (1024.0 * 1024.0);
+    st.ram_available_mb = (double)probe.available_bytes / (1024.0 * 1024.0);
+    st.process_rss_mb = (double)probe.process_rss_bytes / (1024.0 * 1024.0);
 #endif
     return st;
 }
@@ -469,7 +506,136 @@ struct LoadedModel {
     int vulkan_resident_layers = 0;
 };
 
+inline bool is_loopback_bind_host(std::string_view host) {
+    return host == "127.0.0.1" || host == "::1" || ink::ascii_iequals(host, "localhost");
+}
+
+inline bool is_valid_bind_host(std::string_view host) {
+    if (host.empty()) return false;
+    for (unsigned char c : host) {
+        if (c <= 0x20u || c == 0x7Fu) return false;
+    }
+    if (ink::ascii_iequals(host, "localhost")) return true;
+    const std::string s(host);
+    in_addr v4{};
+    if (::inet_pton(AF_INET, s.c_str(), &v4) == 1) return true;
+    in6_addr v6{};
+    if (::inet_pton(AF_INET6, s.c_str(), &v6) == 1) return true;
+    return false;
+}
+
+inline bool validate_server_api_key(const char* api_key,
+                                    bool is_loopback,
+                                    std::string& out_trimmed,
+                                    std::string& err_out) {
+    out_trimmed.clear();
+    err_out.clear();
+    if (!api_key || api_key[0] == '\0') {
+        if (!is_loopback) {
+            err_out = "non-loopback bind_host requires a non-empty api_key";
+            return false;
+        }
+        return true;
+    }
+    const std::string_view raw(api_key);
+    auto is_ascii_ws = [](unsigned char c) {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f';
+    };
+    size_t start = 0;
+    while (start < raw.size() && is_ascii_ws(static_cast<unsigned char>(raw[start]))) ++start;
+    size_t end = raw.size();
+    while (end > start && is_ascii_ws(static_cast<unsigned char>(raw[end - 1]))) --end;
+    if (start == end) {
+        err_out = is_loopback ? "api_key must not be whitespace-only"
+                              : "non-loopback bind_host requires a non-empty api_key";
+        return false;
+    }
+    for (unsigned char c : raw) {
+        if (c < 0x20u || c == 0x7Fu) {
+            err_out = "api_key contains invalid control characters";
+            return false;
+        }
+    }
+    out_trimmed.assign(raw.substr(start, end - start));
+    return true;
+}
+
+inline std::string resolve_mobile_model_id(const LoadedModel& lm) {
+    std::string raw;
+    if (!lm.model_name.empty()) {
+        raw = lm.model_name;
+    } else {
+        const size_t slash = lm.model_path.find_last_of("/\\");
+        raw = (slash == std::string::npos) ? lm.model_path : lm.model_path.substr(slash + 1);
+    }
+    if (raw.empty()) return "warpgrid-mobile";
+    Utf8StreamBuffer sb;
+    std::string sanitized = sb.push(raw);
+    sanitized += sb.flush();
+    return sanitized.empty() ? std::string("warpgrid-mobile") : sanitized;
+}
+
+struct MobileServerInstance {
+    std::mutex srv_mu;
+    std::shared_ptr<LoadedModel> model_ref;
+    std::unique_ptr<ink::OpenAIServer<ink::GenericTransformerModel>> server;
+    std::thread thread;
+    std::string bind_host;
+    std::string model_id;
+    int port = 0;
+    bool auth_required = false;
+    std::atomic<bool> running{false};
+    std::atomic<bool> exited{false};
+
+    void request_stop_nonblocking() {
+        std::lock_guard<std::mutex> lk(srv_mu);
+        if (server) {
+            server->request_stop();
+        }
+    }
+
+    void request_kv_trim_nonblocking() {
+        std::lock_guard<std::mutex> lk(srv_mu);
+        if (server) {
+            server->request_kv_trim();
+        }
+    }
+
+    void set_thermal_chunk_cap(int cap) {
+        std::lock_guard<std::mutex> lk(srv_mu);
+        if (server) {
+            server->set_dynamic_prefill_chunk_cap(cap);
+        }
+    }
+
+    bool read_counts(int64_t& active_out, uint64_t& total_out,
+                     double& prefill_tps_out, double& decode_tps_out) {
+        std::lock_guard<std::mutex> lk(srv_mu);
+        if (!running.load(std::memory_order_acquire) || !server) {
+            return false;
+        }
+        active_out = server->active_requests();
+        total_out = server->total_requests();
+        prefill_tps_out = server->last_prefill_tps();
+        decode_tps_out = server->last_decode_tps();
+        return true;
+    }
+
+    void stop_and_join() {
+        request_stop_nonblocking();
+        if (thread.joinable()) {
+            thread.join();
+        }
+        running.store(false, std::memory_order_release);
+    }
+
+    ~MobileServerInstance() {
+        stop_and_join();
+    }
+};
+
 struct MobileEngine {
+    std::mutex server_lifecycle_mu;
     std::mutex mu;
     std::mutex err_mu;
     std::atomic<bool> initialized{false};
@@ -477,15 +643,54 @@ struct MobileEngine {
     std::atomic<bool> loading{false};
     std::atomic<bool> generating{false};
     std::atomic<bool> unload_pending{false};
+    std::atomic<bool> trim_pending{false};
+    std::atomic<bool> pressure_from_ios_warning{false};
     std::atomic<bool> cancel_flag{false};
+    std::atomic<bool> server_starting{false};
+    std::atomic<bool> server_stopping{false};
+    std::atomic<int> thermal_state{static_cast<int>(ink::MobileThermalState::Nominal)};
+    std::atomic<int> memory_pressure{static_cast<int>(ink::MobileMemoryPressure::Normal)};
+    std::atomic<uint64_t> budget_override_bytes{0};
+    std::string kv_spill_dir;
+    double kv_spill_max_gb = 0.0;
+    ink::MobilePlatform detected_platform{ink::MobilePlatform::Unknown};
 
     std::shared_ptr<LoadedModel> active_model;
+    std::shared_ptr<MobileServerInstance> server_inst;
+    std::vector<std::shared_ptr<MobileServerInstance>> retired_servers;
     MobileMetrics metrics;
     bool spec_ngram_enabled = true;
     int spec_draft_k = 5;
     ExternalDrafterConfig external_drafter;
     std::atomic<bool> clear_drafter_pending{false};
     std::string last_error;
+
+    void reap_retired_servers() {
+        std::vector<std::shared_ptr<MobileServerInstance>> to_join;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            to_join.swap(retired_servers);
+        }
+        for (auto& srv : to_join) {
+            if (srv) srv->stop_and_join();
+        }
+    }
+
+    ~MobileEngine() {
+        std::shared_ptr<MobileServerInstance> srv;
+        std::vector<std::shared_ptr<MobileServerInstance>> retired;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            srv = std::move(server_inst);
+            retired.swap(retired_servers);
+        }
+        if (srv) {
+            srv->stop_and_join();
+        }
+        for (auto& r : retired) {
+            if (r) r->stop_and_join();
+        }
+    }
 
     void set_error(const std::string& msg) {
         std::lock_guard<std::mutex> lk(err_mu);
@@ -554,6 +759,7 @@ struct MobileEngine {
         MobileMetrics m_snap;
         bool is_gen = false;
         bool is_unloading = false;
+        bool srv_active = false;
         bool spec_en = false;
         int spec_k = 0;
         bool ext_active = false;
@@ -564,10 +770,22 @@ struct MobileEngine {
             m_snap = metrics;
             is_gen = generating.load(std::memory_order_acquire);
             is_unloading = unload_pending.load(std::memory_order_acquire);
+            srv_active = (server_inst != nullptr && server_inst->running.load(std::memory_order_acquire));
             spec_en = spec_ngram_enabled;
             spec_k = spec_draft_k;
             ext_active = (external_drafter.draft_fn != nullptr);
             ext_k = ext_active ? external_drafter.draft_k : 0;
+        }
+        if (srv_active && !is_gen && lm != nullptr && lm->model != nullptr) {
+            size_t live_kv_bytes = 0;
+            if (lm->model->try_kv_bytes_allocated(live_kv_bytes)) {
+                const double live_mb = static_cast<double>(live_kv_bytes) / (1024.0 * 1024.0);
+                m_snap.kv_allocated_mb = live_mb;
+                std::lock_guard<std::mutex> lk(mu);
+                if (active_model == lm) {
+                    metrics.kv_allocated_mb = live_mb;
+                }
+            }
         }
         const char* spec_mode = ext_active ? "external_tpu" : (spec_en ? "ngram" : "off");
 
@@ -628,6 +846,46 @@ struct MobileEngine {
         os << "}";
         return os.str();
     }
+
+    std::string build_server_status_json() {
+        std::shared_ptr<MobileServerInstance> inst;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            inst = server_inst;
+        }
+        int64_t active_reqs = 0;
+        uint64_t total_reqs = 0;
+        double prefill_tps = 0.0;
+        double decode_tps = 0.0;
+        const bool is_running = (inst != nullptr && inst->read_counts(active_reqs, total_reqs, prefill_tps, decode_tps));
+        std::ostringstream os;
+        os.setf(std::ios::fixed);
+        os.precision(2);
+        os << "{";
+        if (is_running) {
+            os << "\"running\":true,";
+            os << "\"bind_host\":\"" << json_escape(inst->bind_host) << "\",";
+            os << "\"port\":" << inst->port << ",";
+            os << "\"auth_required\":" << (inst->auth_required ? "true" : "false") << ",";
+            os << "\"active_requests\":" << active_reqs << ",";
+            os << "\"total_requests\":" << total_reqs << ",";
+            os << "\"last_prefill_tps\":" << prefill_tps << ",";
+            os << "\"last_decode_tps\":" << decode_tps << ",";
+            os << "\"model_id\":\"" << json_escape(inst->model_id) << "\"";
+        } else {
+            os << "\"running\":false,";
+            os << "\"bind_host\":\"\",";
+            os << "\"port\":0,";
+            os << "\"auth_required\":false,";
+            os << "\"active_requests\":0,";
+            os << "\"total_requests\":0,";
+            os << "\"last_prefill_tps\":0.00,";
+            os << "\"last_decode_tps\":0.00,";
+            os << "\"model_id\":\"\"";
+        }
+        os << "}";
+        return os.str();
+    }
 };
 
 inline MobileEngine& engine() {
@@ -683,8 +941,12 @@ WG_MOBILE_API int wg_mobile_load_model(const char* model_path,
     int eff_draft_k = 5;
     {
         std::lock_guard<std::mutex> lk(eng.mu);
-        if (eng.generating.load(std::memory_order_acquire) || eng.loading.load(std::memory_order_acquire)) {
-            eng.set_error("cannot load model while generation or another load is in progress");
+        if (eng.generating.load(std::memory_order_acquire) ||
+            eng.loading.load(std::memory_order_acquire) ||
+            eng.server_starting.load(std::memory_order_acquire) ||
+            eng.server_stopping.load(std::memory_order_acquire) ||
+            eng.server_inst != nullptr) {
+            eng.set_error("cannot load model while generation, another load, or LAN server is active");
             return WG_MOBILE_ERR_BUSY;
         }
         eng.loading.store(true, std::memory_order_release);
@@ -698,35 +960,209 @@ WG_MOBILE_API int wg_mobile_load_model(const char* model_path,
     struct LoadGuard {
         MobileEngine& e;
         ~LoadGuard() {
-            std::lock_guard<std::mutex> lk(e.mu);
-            e.loading.store(false, std::memory_order_release);
-            if (e.clear_drafter_pending.exchange(false, std::memory_order_acq_rel)) {
-                e.external_drafter = ExternalDrafterConfig{};
+            std::shared_ptr<LoadedModel> doomed;
+            {
+                std::lock_guard<std::mutex> lk(e.mu);
+                e.loading.store(false, std::memory_order_release);
+                if (e.clear_drafter_pending.exchange(false, std::memory_order_acq_rel)) {
+                    e.external_drafter = ExternalDrafterConfig{};
+                }
+                if (e.unload_pending.exchange(false, std::memory_order_acq_rel)) {
+                    doomed = std::move(e.active_model);
+                    e.loaded.store(false, std::memory_order_release);
+                }
             }
+            doomed.reset();
         }
     } load_guard{eng};
     prev_model.reset();  // free old mmap & KV outside engine mutex
 
-    const int eff_seq = (max_seq > 0) ? max_seq : 2048;
-    const int eff_chunk = std::min(256, eff_seq);
-    const ink::KvCacheType kv_type =
-        (kv_q8 >= 2) ? ink::KvCacheType::Q4 : ((kv_q8 == 1) ? ink::KvCacheType::Q8 : ink::KvCacheType::F16);
-
-    auto try_load = [&](bool enable_vk) -> std::unique_ptr<ink::GenericTransformerModel> {
-        auto m = std::make_unique<ink::GenericTransformerModel>();
-        m->quiet = true;
-        m->kv_type = kv_type;
-        m->n_threads = (threads > 0) ? threads : 0;
-        m->cpu_pin = true;
-        m->use_vulkan = enable_vk;
-        m->spec_ngram = use_spec_ngram;
-        m->draft_k = use_spec_ngram ? eff_draft_k : 0;
-        m->load(model_path, eff_seq, eff_chunk, /*n_slots=*/1);
-        return m;
-    };
+    const int req_seq = (max_seq > 0) ? max_seq : 2048;
+    const ink::MobileKvQuant pref_kv =
+        (kv_q8 >= 2) ? ink::MobileKvQuant::Q4_1
+                     : ((kv_q8 == 1) ? ink::MobileKvQuant::Q8_0 : ink::MobileKvQuant::F16);
 
     try {
         const auto t0 = std::chrono::steady_clock::now();
+        std::string resolved_path(model_path);
+        {
+            std::error_code ec;
+            if (std::filesystem::is_directory(resolved_path, ec) && !ec) {
+                resolved_path = ink::find_gguf_in_dir(resolved_path);
+            }
+        }
+        ink::MobileMemoryPlanInput plan_in;
+        const ink::MobileMemoryProbe probe = ink::probe_mobile_memory_budget();
+        eng.detected_platform = probe.platform;
+        if (eng.pressure_from_ios_warning.load(std::memory_order_acquire) && probe.probe_ok) {
+            constexpr uint64_t kIosRecoverHeadroomBytes = 512ull * 1024ull * 1024ull;
+            if (probe.available_bytes >= kIosRecoverHeadroomBytes &&
+                ink::mobile_pressure_from_ios_memory_warning(probe.available_bytes, probe.process_rss_bytes) !=
+                    ink::MobileMemoryPressure::Critical) {
+                eng.memory_pressure.store(static_cast<int>(ink::MobileMemoryPressure::Normal),
+                                          std::memory_order_release);
+                eng.pressure_from_ios_warning.store(false, std::memory_order_release);
+            }
+        }
+        plan_in.platform = probe.platform;
+        plan_in.total_ram_bytes = probe.total_ram_bytes;
+        plan_in.available_ram_bytes = probe.probe_ok ? probe.available_bytes : ink::kMobileRamUnknown;
+        plan_in.explicit_budget_bytes = eng.budget_override_bytes.load(std::memory_order_acquire);
+        plan_in.thermal_state = static_cast<ink::MobileThermalState>(
+            eng.thermal_state.load(std::memory_order_acquire));
+        plan_in.memory_pressure = static_cast<ink::MobileMemoryPressure>(
+            eng.memory_pressure.load(std::memory_order_acquire));
+        if (plan_in.memory_pressure == ink::MobileMemoryPressure::Critical) {
+            eng.loaded.store(false, std::memory_order_release);
+            eng.set_error("Critical OS memory pressure (Jetsam/LMK): unload model instead of allocating.");
+            return WG_MOBILE_ERR_LOAD;
+        }
+        if (probe.probe_ok && probe.available_bytes == 0) {
+            eng.loaded.store(false, std::memory_order_release);
+            eng.set_error("Measured available OS memory headroom is 0 bytes (Jetsam/LMK exhausted).");
+            return WG_MOBILE_ERR_LOAD;
+        }
+        const int eff_threads = (threads > 0)
+            ? threads
+            : std::max(1, ink::hw::host_cpu_topology().recommended_compute_threads());
+        plan_in.requested_seq_len = req_seq;
+        plan_in.min_seq_len = std::min(req_seq, 512);
+        plan_in.requested_chunk_size = std::min(256, req_seq);
+        plan_in.preferred_kv_quant = pref_kv;
+        plan_in.bounded_local_kv = false;
+        plan_in.allow_cold_moe = false;
+        plan_in.kv_page_tokens = 256;
+        plan_in.q4_sink_per_block = true;
+        plan_in.num_threads = eff_threads;
+        bool has_qkv_bias = false;
+        {
+            ink::gguf::GgufFile g_peek;
+            g_peek.open(resolved_path);
+            plan_in.model_file_bytes = static_cast<uint64_t>(g_peek.file_size());
+            const int n_layers = static_cast<int>(g_peek.arch_int("block_count", 0));
+            const int n_heads = static_cast<int>(g_peek.arch_int("attention.head_count", 0));
+            const int n_kv_heads = static_cast<int>(g_peek.arch_int("attention.head_count_kv", n_heads));
+            const int emb = static_cast<int>(g_peek.arch_int("embedding_length", 0));
+            int hdim = static_cast<int>(g_peek.arch_int("attention.key_length", 0));
+            if (hdim <= 0 && n_heads > 0 && emb > 0) hdim = emb / n_heads;
+            if (n_layers > 0) {
+                // Account for sliding-window attention (e.g. Gemma 3/4 5:1 local:global ratio):
+                // local layers cap KV at sliding_window tokens instead of full max_seq.
+                const int sw = static_cast<int>(g_peek.arch_int("attention.sliding_window", 0));
+                const std::string arch_str = g_peek.arch();
+                const bool is_gemma_swa = (sw > 0 && req_seq > sw &&
+                                           (arch_str == "gemma3" || arch_str == "gemma4" || arch_str == "gemma5"));
+                if (is_gemma_swa) {
+                    const int global_layers = std::max(1, n_layers / 6);
+                    const int local_layers = std::max(0, n_layers - global_layers);
+                    const int local_equiv = std::max(1, (local_layers * sw + req_seq - 1) / req_seq);
+                    plan_in.n_layers = std::min(n_layers, global_layers + local_equiv);
+                } else {
+                    plan_in.n_layers = n_layers;
+                }
+            }
+            if (n_heads > 0) plan_in.num_q_heads = n_heads;
+            if (n_kv_heads > 0) plan_in.num_kv_heads = n_kv_heads;
+            if (hdim > 0) plan_in.head_dim = hdim;
+
+            const int kv_lora = static_cast<int>(g_peek.arch_int("attention.kv_lora_rank", 0));
+            if (kv_lora > 0) {
+                const int rope_dim = static_cast<int>(g_peek.arch_int("rope.dimension_count", 64));
+                plan_in.mla_kv_dim = kv_lora + std::max(0, rope_dim);
+            }
+            has_qkv_bias = (g_peek.tensor("blk.0.attn_q.bias") != nullptr ||
+                            g_peek.tensor("blk.0.attn_k.bias") != nullptr ||
+                            g_peek.tensor("blk.0.attn_v.bias") != nullptr);
+            const int n_exp = static_cast<int>(g_peek.arch_int("expert_count", 0));
+            const int n_act = static_cast<int>(g_peek.arch_int("expert_used_count", 0));
+            if (n_exp > 0) {
+                uint64_t moe_sum = 0;
+                std::unordered_set<int> moe_layer_ids;
+                auto is_split_expert = [](const std::string& name, const char* prefix) -> bool {
+                    const size_t pos = name.find(prefix);
+                    if (pos == std::string::npos) return false;
+                    const size_t idx = pos + std::strlen(prefix);
+                    return idx < name.size() && name[idx] >= '0' && name[idx] <= '9';
+                };
+                for (const auto& t : g_peek.tensors()) {
+                    const bool packed =
+                        t.name.find("ffn_gate_exps") != std::string::npos ||
+                        t.name.find("ffn_up_exps") != std::string::npos ||
+                        t.name.find("ffn_down_exps") != std::string::npos;
+                    const bool split = !packed && (
+                        is_split_expert(t.name, "ffn_gate.") ||
+                        is_split_expert(t.name, "ffn_up.") ||
+                        is_split_expert(t.name, "ffn_down."));
+                    if (packed || split) {
+                        moe_sum += static_cast<uint64_t>(t.nbytes);
+                        if (t.name.rfind("blk.", 0) == 0) {
+                            moe_layer_ids.insert(std::atoi(t.name.c_str() + 4));
+                        }
+                    }
+                }
+                plan_in.moe_weight_bytes = moe_sum;
+                plan_in.n_experts_per_layer = n_exp;
+                plan_in.n_active_experts = n_act;
+                plan_in.n_moe_layers = moe_layer_ids.empty()
+                    ? plan_in.n_layers
+                    : static_cast<int>(moe_layer_ids.size());
+                const uint64_t denom = static_cast<uint64_t>(plan_in.n_moe_layers) * static_cast<uint64_t>(n_exp);
+                if (moe_sum > 0 && denom > 0) {
+                    plan_in.expert_bytes = std::max<uint64_t>(1ull, moe_sum / denom);
+                }
+            }
+        }
+        auto try_load = [&](bool enable_vk) -> std::unique_ptr<ink::GenericTransformerModel> {
+            if (eng.unload_pending.load(std::memory_order_acquire) ||
+                static_cast<ink::MobileMemoryPressure>(eng.memory_pressure.load(std::memory_order_acquire)) ==
+                    ink::MobileMemoryPressure::Critical) {
+                throw std::runtime_error("model load cancelled due to unload or critical memory pressure");
+            }
+            ink::MobileMemoryPlanInput backend_in = plan_in;
+            backend_in.memory_pressure = static_cast<ink::MobileMemoryPressure>(
+                eng.memory_pressure.load(std::memory_order_acquire));
+            backend_in.thermal_state = ink::MobileThermalState::Nominal;
+            backend_in.allow_q4_kv = !(enable_vk && has_qkv_bias);
+            backend_in.kv_copies = enable_vk ? 2 : 1;
+            const ink::MobileMemoryPlan mem_plan = ink::plan_mobile_memory(backend_in);
+            if (mem_plan.budget_impossible) {
+                throw std::runtime_error(mem_plan.reason);
+            }
+            const int eff_seq = mem_plan.final_seq_len;
+            const int eff_chunk = mem_plan.prefill_chunk_size;
+            const ink::KvCacheType kv_type =
+                (mem_plan.kv_quant == ink::MobileKvQuant::Q4_1)
+                    ? ink::KvCacheType::Q4
+                    : ((mem_plan.kv_quant == ink::MobileKvQuant::Q8_0) ? ink::KvCacheType::Q8 : ink::KvCacheType::F16);
+            auto m = std::make_unique<ink::GenericTransformerModel>();
+            m->quiet = true;
+            m->kv_type = kv_type;
+            m->n_threads = (threads > 0) ? threads : 0;
+#if defined(__ANDROID__)
+            // Android dynamically adjusts per-process cpusets (/background, /foreground, /top-app).
+            // Hard-pinning worker threads risks trapping them on LITTLE cores or stale masks.
+            m->cpu_pin = false;
+#else
+            m->cpu_pin = true;
+#endif
+            m->use_vulkan = enable_vk;
+            m->spec_ngram = use_spec_ngram;
+            m->draft_k = use_spec_ngram ? eff_draft_k : 0;
+            m->ram_budget_gb = static_cast<double>(mem_plan.safe_budget_bytes) / 1e9;
+            // Honor eff_seq already approved by plan_mobile_memory without double-shrinking
+            // via kv_pool_max_bytes on Gemma 3/4/5 sliding-window layer tables.
+            m->kv_pool_max_bytes = 0;
+            {
+                std::lock_guard<std::mutex> slk(eng.mu);
+                if (!eng.kv_spill_dir.empty() && eng.kv_spill_max_gb > 0.0) {
+                    m->ssd_cache_dir = eng.kv_spill_dir;
+                    m->ssd_cache_gb = eng.kv_spill_max_gb;
+                }
+            }
+            m->load(resolved_path, eff_seq, eff_chunk, 1);
+            return m;
+        };
+
         const bool vk_req = (use_vulkan != 0);
         bool vk_fallback = false;
         std::unique_ptr<ink::GenericTransformerModel> m;
@@ -736,6 +1172,11 @@ WG_MOBILE_API int wg_mobile_load_model(const char* model_path,
             try {
                 m = try_load(true);
             } catch (const std::exception& vk_err) {
+                if (eng.unload_pending.load(std::memory_order_acquire) ||
+                    static_cast<ink::MobileMemoryPressure>(eng.memory_pressure.load(std::memory_order_acquire)) ==
+                        ink::MobileMemoryPressure::Critical) {
+                    throw;
+                }
                 WG_MOBILE_LOGI("Vulkan load unavailable (%s); falling back to ARM/CPU backend", vk_err.what());
                 vk_fallback = true;
                 m = try_load(false);
@@ -827,6 +1268,12 @@ WG_MOBILE_API int wg_mobile_generate(const char* prompt,
     ExternalDrafterConfig ext_drafter;
     {
         std::lock_guard<std::mutex> lk(eng.mu);
+        if (eng.server_starting.load(std::memory_order_acquire) ||
+            eng.server_stopping.load(std::memory_order_acquire) ||
+            eng.server_inst != nullptr) {
+            eng.set_error("cannot generate while LAN server owns the active model");
+            return WG_MOBILE_ERR_BUSY;
+        }
         if (eng.generating.load(std::memory_order_acquire)) {
             eng.set_error("generation already in progress");
             return WG_MOBILE_ERR_BUSY;
@@ -897,6 +1344,11 @@ WG_MOBILE_API int wg_mobile_generate(const char* prompt,
                 if (eng.unload_pending.exchange(false, std::memory_order_acq_rel)) {
                     doomed = std::move(eng.active_model);
                     eng.loaded.store(false, std::memory_order_release);
+                    eng.trim_pending.store(false, std::memory_order_relaxed);
+                } else if (eng.trim_pending.exchange(false, std::memory_order_acq_rel) && local_lm && local_lm->model) {
+                    local_lm->model->reset_cache(0);
+                    eng.metrics.kv_allocated_mb =
+                        static_cast<double>(local_lm->model->kv_bytes_allocated()) / (1024.0 * 1024.0);
                 }
             }
             // Drop references outside `eng.mu` so model destruction never holds the lock.
@@ -955,7 +1407,11 @@ WG_MOBILE_API int wg_mobile_generate(const char* prompt,
                 cancelled = true;
                 break;
             }
-            const int n = std::min(model.max_batch_tokens, prompt_len - p);
+            const int therm_cap = ink::mobile_thermal_prefill_chunk(
+                model.max_batch_tokens,
+                static_cast<ink::MobileThermalState>(eng.thermal_state.load(std::memory_order_acquire)),
+                eng.detected_platform);
+            const int n = std::min(std::min(model.max_batch_tokens, therm_cap), prompt_len - p);
             const bool is_last_chunk = (p + n >= prompt_len);
             if (is_last_chunk && temp > 0.0f) {
                 model.forward_logits(ids.data() + p, n, p, logits, 0);
@@ -1186,17 +1642,26 @@ WG_MOBILE_API void wg_mobile_unload(void) {
     auto& eng = warpgrid::mobile::detail::engine();
     eng.cancel_flag.store(true, std::memory_order_release);
     std::shared_ptr<warpgrid::mobile::detail::LoadedModel> doomed;
+    std::shared_ptr<warpgrid::mobile::detail::MobileServerInstance> active_srv;
     {
         std::lock_guard<std::mutex> lk(eng.mu);
-        if (eng.generating.load(std::memory_order_acquire) || eng.loading.load(std::memory_order_acquire)) {
-            // Non-blocking: defer actual model destruction to wg_mobile_generate()/wg_mobile_load_model().
+        if (eng.generating.load(std::memory_order_acquire) ||
+            eng.loading.load(std::memory_order_acquire) ||
+            eng.server_starting.load(std::memory_order_acquire) ||
+            eng.server_stopping.load(std::memory_order_acquire) ||
+            eng.server_inst != nullptr) {
             eng.unload_pending.store(true, std::memory_order_release);
             eng.loaded.store(false, std::memory_order_release);
-            return;
+            active_srv = eng.server_inst;
+        } else {
+            doomed = std::move(eng.active_model);
+            eng.unload_pending.store(false, std::memory_order_relaxed);
+            eng.loaded.store(false, std::memory_order_release);
         }
-        doomed = std::move(eng.active_model);
-        eng.unload_pending.store(false, std::memory_order_relaxed);
-        eng.loaded.store(false, std::memory_order_release);
+    }
+    if (active_srv) {
+        active_srv->request_stop_nonblocking();
+        return;
     }
     doomed.reset();
     eng.set_error("");
@@ -1327,6 +1792,441 @@ WG_MOBILE_API int wg_mobile_tokenize_draft_text(const char* text,
         eng.set_error("unknown error in wg_mobile_tokenize_draft_text");
         return WG_MOBILE_ERR_RUNTIME;
     }
+}
+
+WG_MOBILE_API int wg_mobile_server_start(const char* bind_host,
+                                         int port,
+                                         const char* api_key,
+                                         int max_slots) {
+    using namespace warpgrid::mobile::detail;
+    auto& eng = engine();
+
+    if (port < 0 || port > 65535) {
+        eng.set_error("port must be in range 0..65535");
+        return WG_MOBILE_ERR_INVALID;
+    }
+    if (max_slots < 0) {
+        eng.set_error("max_slots must be >= 0");
+        return WG_MOBILE_ERR_INVALID;
+    }
+
+    const std::string host = (bind_host && bind_host[0] != '\0') ? std::string(bind_host) : std::string("127.0.0.1");
+    if (!is_valid_bind_host(host)) {
+        eng.set_error("invalid bind_host");
+        return WG_MOBILE_ERR_INVALID;
+    }
+
+    const bool loopback = is_loopback_bind_host(host);
+    std::string trimmed_key;
+    std::string key_err;
+    if (!validate_server_api_key(api_key, loopback, trimmed_key, key_err)) {
+        eng.set_error(key_err);
+        return WG_MOBILE_ERR_INVALID;
+    }
+
+    std::lock_guard<std::mutex> lifecycle_lk(eng.server_lifecycle_mu);
+    eng.reap_retired_servers();
+
+    std::shared_ptr<LoadedModel> lm;
+    {
+        std::lock_guard<std::mutex> lk(eng.mu);
+        if (eng.server_inst != nullptr ||
+            eng.server_starting.load(std::memory_order_acquire) ||
+            eng.server_stopping.load(std::memory_order_acquire)) {
+            eng.set_error("embedded server is already running");
+            return WG_MOBILE_ERR_BUSY;
+        }
+        if (eng.generating.load(std::memory_order_acquire) || eng.loading.load(std::memory_order_acquire)) {
+            eng.set_error("cannot start server while generation or model load is in progress");
+            return WG_MOBILE_ERR_BUSY;
+        }
+        if (!eng.active_model || eng.unload_pending.load(std::memory_order_acquire)) {
+            eng.set_error("no model loaded");
+            return WG_MOBILE_ERR_INVALID;
+        }
+        lm = eng.active_model;
+        eng.server_starting.store(true, std::memory_order_release);
+    }
+
+    struct StartGuard {
+        MobileEngine& e;
+        ~StartGuard() {
+            std::shared_ptr<LoadedModel> doomed;
+            {
+                std::lock_guard<std::mutex> lk(e.mu);
+                e.server_starting.store(false, std::memory_order_release);
+                if (e.server_inst == nullptr &&
+                    !e.generating.load(std::memory_order_acquire) &&
+                    !e.loading.load(std::memory_order_acquire) &&
+                    !e.server_stopping.load(std::memory_order_acquire) &&
+                    e.unload_pending.exchange(false, std::memory_order_acq_rel)) {
+                    doomed = std::move(e.active_model);
+                    e.loaded.store(false, std::memory_order_release);
+                }
+            }
+            doomed.reset();
+        }
+    } start_guard{eng};
+
+    struct StartSync {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool done = false;
+        int bound_port = 0;
+        std::string error;
+    };
+
+    try {
+        auto inst = std::make_shared<MobileServerInstance>();
+        inst->model_ref = lm;
+        inst->bind_host = host;
+        inst->model_id = resolve_mobile_model_id(*lm);
+        inst->auth_required = !trimmed_key.empty();
+
+        const int eff_slots = (max_slots > 0) ? std::clamp(max_slots, 1, 16) : 1;
+        lm->model->resize_slots(eff_slots);
+
+        inst->server = std::make_unique<ink::OpenAIServer<ink::GenericTransformerModel>>(
+            *lm->model, *lm->tok, inst->model_id, port, std::string(), trimmed_key);
+        inst->server->set_bind_host(host);
+        inst->server->set_install_sigpipe_ignore(false);
+        inst->server->set_max_connections(std::clamp(eff_slots * 8, 8, 64));
+        const int init_therm_cap = ink::mobile_thermal_prefill_chunk(
+            lm->model->max_batch_tokens,
+            static_cast<ink::MobileThermalState>(eng.thermal_state.load(std::memory_order_acquire)),
+            eng.detected_platform);
+        inst->server->set_dynamic_prefill_chunk_cap(init_therm_cap);
+
+        auto sync = std::make_shared<StartSync>();
+        std::weak_ptr<MobileServerInstance> weak_inst = inst;
+        inst->server->set_on_listening_callback([&eng, weak_inst, sync](int actual_port) {
+            bool cancel = false;
+            {
+                std::lock_guard<std::mutex> lk(eng.mu);
+                cancel = eng.unload_pending.load(std::memory_order_acquire);
+            }
+            if (cancel) {
+                if (auto locked = weak_inst.lock()) {
+                    locked->request_stop_nonblocking();
+                }
+            }
+            std::lock_guard<std::mutex> lk(sync->mu);
+            if (!sync->done) {
+                if (cancel) {
+                    sync->error = "server start cancelled by unload";
+                } else {
+                    sync->bound_port = actual_port;
+                }
+                sync->done = true;
+                sync->cv.notify_all();
+            }
+        });
+
+        inst->thread = std::thread([&eng, inst, sync]() {
+            try {
+                inst->server->run();
+            } catch (const std::exception& e) {
+                bool post_start = false;
+                {
+                    std::lock_guard<std::mutex> lk(sync->mu);
+                    if (!sync->done) {
+                        sync->error = e.what();
+                        sync->done = true;
+                        sync->cv.notify_all();
+                    } else {
+                        post_start = true;
+                    }
+                }
+                if (post_start) {
+                    eng.set_error(e.what());
+                }
+            } catch (...) {
+                bool post_start = false;
+                {
+                    std::lock_guard<std::mutex> lk(sync->mu);
+                    if (!sync->done) {
+                        sync->error = "unknown error in embedded OpenAI server";
+                        sync->done = true;
+                        sync->cv.notify_all();
+                    } else {
+                        post_start = true;
+                    }
+                }
+                if (post_start) {
+                    eng.set_error("unknown error in embedded OpenAI server");
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(sync->mu);
+                if (!sync->done) {
+                    sync->error = "embedded OpenAI server exited before listening";
+                    sync->done = true;
+                    sync->cv.notify_all();
+                }
+            }
+            inst->running.store(false, std::memory_order_release);
+            std::unique_ptr<ink::OpenAIServer<ink::GenericTransformerModel>> doomed_srv;
+            std::shared_ptr<LoadedModel> doomed_lm;
+            {
+                std::lock_guard<std::mutex> lk(inst->srv_mu);
+                doomed_srv = std::move(inst->server);
+            }
+            doomed_srv.reset();
+            {
+                std::lock_guard<std::mutex> lk(inst->srv_mu);
+                doomed_lm = std::move(inst->model_ref);
+            }
+            double post_kv_mb = 0.0;
+            bool have_post_kv = false;
+            if (doomed_lm && doomed_lm->model) {
+                for (int s = 0; s < doomed_lm->model->max_slots; ++s) {
+                    doomed_lm->model->clear_slot_block_table(s);
+                }
+                post_kv_mb = static_cast<double>(doomed_lm->model->kv_bytes_allocated()) / (1024.0 * 1024.0);
+                have_post_kv = true;
+            }
+            std::shared_ptr<LoadedModel> doomed_active;
+            {
+                std::lock_guard<std::mutex> lk(eng.mu);
+                if (have_post_kv && eng.active_model == doomed_lm) {
+                    eng.metrics.kv_allocated_mb = post_kv_mb;
+                }
+                inst->exited.store(true, std::memory_order_release);
+                if (eng.server_inst == inst) {
+                    eng.retired_servers.push_back(std::move(eng.server_inst));
+                }
+                if (!eng.generating.load(std::memory_order_acquire) &&
+                    !eng.loading.load(std::memory_order_acquire) &&
+                    !eng.server_starting.load(std::memory_order_acquire) &&
+                    !eng.server_stopping.load(std::memory_order_acquire) &&
+                    eng.unload_pending.exchange(false, std::memory_order_acq_rel)) {
+                    doomed_active = std::move(eng.active_model);
+                    eng.loaded.store(false, std::memory_order_release);
+                }
+            }
+            doomed_active.reset();
+            doomed_lm.reset();
+        });
+
+        {
+            std::unique_lock<std::mutex> lk(sync->mu);
+            sync->cv.wait(lk, [&]() { return sync->done; });
+        }
+
+        if (!sync->error.empty()) {
+            inst->stop_and_join();
+            eng.set_error(sync->error);
+            return WG_MOBILE_ERR_RUNTIME;
+        }
+
+        inst->port = sync->bound_port;
+        bool cancelled_by_unload = false;
+        bool exited_early = false;
+        {
+            std::lock_guard<std::mutex> lk(eng.mu);
+            if (inst->exited.load(std::memory_order_acquire)) {
+                exited_early = true;
+            } else if (eng.unload_pending.load(std::memory_order_acquire)) {
+                cancelled_by_unload = true;
+            } else {
+                inst->running.store(true, std::memory_order_release);
+                const int reconciled_cap = ink::mobile_thermal_prefill_chunk(
+                    lm->model->max_batch_tokens,
+                    static_cast<ink::MobileThermalState>(eng.thermal_state.load(std::memory_order_acquire)),
+                    eng.detected_platform);
+                inst->set_thermal_chunk_cap(reconciled_cap);
+                eng.server_inst = std::move(inst);
+            }
+        }
+        if (exited_early) {
+            inst->stop_and_join();
+            if (eng.get_error_copy().empty()) {
+                eng.set_error("embedded OpenAI server exited during startup");
+            }
+            return WG_MOBILE_ERR_RUNTIME;
+        }
+        if (cancelled_by_unload) {
+            inst->stop_and_join();
+            eng.set_error("server start cancelled by unload");
+            return WG_MOBILE_ERR_RUNTIME;
+        }
+        eng.set_error("");
+        WG_MOBILE_LOGI("Embedded OpenAI server listening on %s:%d (auth=%s)",
+                       host.c_str(), sync->bound_port, trimmed_key.empty() ? "OFF" : "ON");
+        return WG_MOBILE_OK;
+    } catch (const std::exception& e) {
+        eng.set_error(e.what());
+        return WG_MOBILE_ERR_RUNTIME;
+    } catch (...) {
+        eng.set_error("unknown error in wg_mobile_server_start");
+        return WG_MOBILE_ERR_RUNTIME;
+    }
+}
+
+WG_MOBILE_API void wg_mobile_server_stop(void) {
+    using namespace warpgrid::mobile::detail;
+    auto& eng = engine();
+    std::lock_guard<std::mutex> lifecycle_lk(eng.server_lifecycle_mu);
+    std::shared_ptr<MobileServerInstance> inst;
+    std::vector<std::shared_ptr<MobileServerInstance>> retired;
+    {
+        std::lock_guard<std::mutex> lk(eng.mu);
+        if (eng.server_inst == nullptr && eng.retired_servers.empty()) {
+            return;
+        }
+        eng.server_stopping.store(true, std::memory_order_release);
+        inst = std::move(eng.server_inst);
+        retired.swap(eng.retired_servers);
+    }
+    struct StopGuard {
+        MobileEngine& e;
+        ~StopGuard() {
+            std::shared_ptr<LoadedModel> doomed;
+            {
+                std::lock_guard<std::mutex> lk(e.mu);
+                e.server_stopping.store(false, std::memory_order_release);
+                if (!e.generating.load(std::memory_order_acquire) &&
+                    !e.loading.load(std::memory_order_acquire) &&
+                    !e.server_starting.load(std::memory_order_acquire) &&
+                    e.unload_pending.exchange(false, std::memory_order_acq_rel)) {
+                    doomed = std::move(e.active_model);
+                    e.loaded.store(false, std::memory_order_release);
+                }
+            }
+            doomed.reset();
+        }
+    } stop_guard{eng};
+    if (inst) {
+        inst->stop_and_join();
+    }
+    for (auto& r : retired) {
+        if (r) r->stop_and_join();
+    }
+}
+
+WG_MOBILE_API int wg_mobile_server_is_running(void) {
+    using namespace warpgrid::mobile::detail;
+    auto& eng = engine();
+    std::shared_ptr<MobileServerInstance> inst;
+    {
+        std::lock_guard<std::mutex> lk(eng.mu);
+        inst = eng.server_inst;
+    }
+    return (inst != nullptr && inst->running.load(std::memory_order_acquire)) ? 1 : 0;
+}
+
+WG_MOBILE_API const char* wg_mobile_server_status_json(void) {
+    static thread_local std::string tl_server_status;
+    tl_server_status = warpgrid::mobile::detail::engine().build_server_status_json();
+    return tl_server_status.c_str();
+}
+
+}  // extern "C"
+
+namespace warpgrid::mobile::detail {
+
+inline int apply_mobile_pressure(ink::MobileMemoryPressure p, bool from_ios_warning) {
+    auto& eng = engine();
+    const auto prev = static_cast<ink::MobileMemoryPressure>(
+        eng.memory_pressure.load(std::memory_order_acquire));
+    const ink::MobileMemoryPressure eff_p =
+        (prev == ink::MobileMemoryPressure::Critical &&
+         p != ink::MobileMemoryPressure::Normal)
+            ? ink::MobileMemoryPressure::Critical
+            : p;
+    eng.memory_pressure.store(static_cast<int>(eff_p), std::memory_order_release);
+    eng.pressure_from_ios_warning.store(from_ios_warning && eff_p == ink::MobileMemoryPressure::Critical,
+                                        std::memory_order_release);
+    ink::MobilePressureAction act = ink::mobile_pressure_action(eff_p);
+    if (act == ink::MobilePressureAction::EvictColdExperts) {
+        act = ink::MobilePressureAction::None;
+    }
+    if (act == ink::MobilePressureAction::UnloadModel) {
+        wg_mobile_unload();
+    } else if (act == ink::MobilePressureAction::ShrinkKvCache) {
+        std::shared_ptr<MobileServerInstance> srv_to_trim;
+        {
+            std::lock_guard<std::mutex> lk(eng.mu);
+            if (eng.server_inst != nullptr) {
+                srv_to_trim = eng.server_inst;
+            } else if (eng.generating.load(std::memory_order_acquire) ||
+                       eng.server_starting.load(std::memory_order_acquire) ||
+                       eng.server_stopping.load(std::memory_order_acquire)) {
+                eng.trim_pending.store(true, std::memory_order_release);
+            } else if (eng.active_model && eng.active_model->model) {
+                eng.active_model->model->reset_cache(0);
+                eng.metrics.kv_allocated_mb =
+                    static_cast<double>(eng.active_model->model->kv_bytes_allocated()) / (1024.0 * 1024.0);
+            }
+        }
+        if (srv_to_trim) {
+            srv_to_trim->request_kv_trim_nonblocking();
+        }
+    }
+    return static_cast<int>(act);
+}
+
+}  // namespace warpgrid::mobile::detail
+
+extern "C" {
+
+WG_MOBILE_API int wg_mobile_on_memory_pressure(int trim_level) {
+    return warpgrid::mobile::detail::apply_mobile_pressure(
+        ink::mobile_pressure_from_android_trim(trim_level), false);
+}
+
+WG_MOBILE_API int wg_mobile_on_ios_memory_warning(void) {
+    const ink::MobileMemoryProbe probe = ink::probe_mobile_memory_budget();
+    const uint64_t avail = probe.probe_ok ? probe.available_bytes : 0ull;
+    return warpgrid::mobile::detail::apply_mobile_pressure(
+        ink::mobile_pressure_from_ios_memory_warning(avail, probe.process_rss_bytes), true);
+}
+
+WG_MOBILE_API void wg_mobile_clear_memory_pressure(void) {
+    auto& eng = warpgrid::mobile::detail::engine();
+    eng.memory_pressure.store(static_cast<int>(ink::MobileMemoryPressure::Normal), std::memory_order_release);
+    eng.pressure_from_ios_warning.store(false, std::memory_order_release);
+}
+
+WG_MOBILE_API void wg_mobile_set_thermal_state(int android_thermal_status) {
+    auto& eng = warpgrid::mobile::detail::engine();
+    const ink::MobileThermalState st = ink::mobile_thermal_from_android_status(android_thermal_status);
+    eng.thermal_state.store(static_cast<int>(st), std::memory_order_release);
+    std::shared_ptr<warpgrid::mobile::detail::MobileServerInstance> srv;
+    int base_chunk = 256;
+    {
+        std::lock_guard<std::mutex> lk(eng.mu);
+        srv = eng.server_inst;
+        if (eng.active_model && eng.active_model->model) {
+            base_chunk = eng.active_model->model->max_batch_tokens;
+        }
+    }
+    if (srv) {
+        srv->set_thermal_chunk_cap(ink::mobile_thermal_prefill_chunk(base_chunk, st, eng.detected_platform));
+    }
+}
+
+WG_MOBILE_API void wg_mobile_set_memory_budget_override(uint64_t budget_bytes) {
+    warpgrid::mobile::detail::engine().budget_override_bytes.store(budget_bytes, std::memory_order_release);
+}
+
+WG_MOBILE_API void wg_mobile_set_kv_spill_dir(const char* dir_path, double max_gb) {
+    auto& eng = warpgrid::mobile::detail::engine();
+    std::lock_guard<std::mutex> lk(eng.mu);
+    eng.kv_spill_dir = (dir_path && dir_path[0]) ? std::string(dir_path) : std::string();
+    eng.kv_spill_max_gb = (max_gb > 0.0) ? max_gb : 0.0;
+}
+
+WG_MOBILE_API const char* wg_mobile_probe_litert_npu(const char* runtime_lib_path,
+                                                     const char* dispatch_dir) {
+    static thread_local std::string tl_npu;
+    warpgrid::android_npu::LiteRtProbeConfig cfg;
+    if (runtime_lib_path && runtime_lib_path[0] != '\0') cfg.runtime_lib_path = runtime_lib_path;
+    if (dispatch_dir && dispatch_dir[0] != '\0') cfg.dispatch_library_dir = dispatch_dir;
+    warpgrid::android_npu::LiteRtNpuRuntime rt;
+    (void)rt.probe(cfg);
+    tl_npu = rt.status_json();
+    return tl_npu.c_str();
 }
 
 }  // extern "C"

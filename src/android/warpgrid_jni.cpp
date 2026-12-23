@@ -383,6 +383,102 @@ Java_com_warpgrid_android_WarpGridNative_nativeLastError(JNIEnv* env, jobject /*
 }
 
 JNIEXPORT jint JNICALL
+Java_com_warpgrid_android_WarpGridNative_nativeServerStart(JNIEnv* env,
+                                                           jobject,
+                                                           jstring bind_host,
+                                                           jint port,
+                                                           jstring api_key,
+                                                           jint max_slots) {
+    std::string host_utf8;
+    if (bind_host != nullptr && !jstring_to_utf8(env, bind_host, host_utf8)) {
+        return static_cast<jint>(WG_MOBILE_ERR_INVALID);
+    }
+    if (host_utf8.find('\0') != std::string::npos) {
+        warpgrid::mobile::detail::engine().set_error("bind_host contains embedded NUL character");
+        return static_cast<jint>(WG_MOBILE_ERR_INVALID);
+    }
+    std::string key_utf8;
+    if (api_key != nullptr && !jstring_to_utf8(env, api_key, key_utf8)) {
+        return static_cast<jint>(WG_MOBILE_ERR_INVALID);
+    }
+    if (key_utf8.find('\0') != std::string::npos) {
+        warpgrid::mobile::detail::engine().set_error("api_key contains embedded NUL character");
+        return static_cast<jint>(WG_MOBILE_ERR_INVALID);
+    }
+    return static_cast<jint>(wg_mobile_server_start(
+        bind_host != nullptr ? host_utf8.c_str() : nullptr,
+        static_cast<int>(port),
+        api_key != nullptr ? key_utf8.c_str() : nullptr,
+        static_cast<int>(max_slots)));
+}
+
+JNIEXPORT void JNICALL
+Java_com_warpgrid_android_WarpGridNative_nativeServerStop(JNIEnv*, jobject) {
+    wg_mobile_server_stop();
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_warpgrid_android_WarpGridNative_nativeServerIsRunning(JNIEnv*, jobject) {
+    return wg_mobile_server_is_running() != 0 ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_warpgrid_android_WarpGridNative_nativeServerStatusJson(JNIEnv* env, jobject) {
+    return utf8_to_jstring(env, wg_mobile_server_status_json());
+}
+
+JNIEXPORT jint JNICALL
+Java_com_warpgrid_android_WarpGridNative_nativeOnMemoryPressure(JNIEnv*, jobject, jint trim_level) {
+    return static_cast<jint>(wg_mobile_on_memory_pressure(static_cast<int>(trim_level)));
+}
+
+JNIEXPORT void JNICALL
+Java_com_warpgrid_android_WarpGridNative_nativeClearMemoryPressure(JNIEnv*, jobject) {
+    wg_mobile_clear_memory_pressure();
+}
+
+JNIEXPORT void JNICALL
+Java_com_warpgrid_android_WarpGridNative_nativeSetThermalState(JNIEnv*, jobject, jint thermal_status) {
+    wg_mobile_set_thermal_state(static_cast<int>(thermal_status));
+}
+
+JNIEXPORT void JNICALL
+Java_com_warpgrid_android_WarpGridNative_nativeSetMemoryBudgetOverride(JNIEnv*, jobject, jlong budget_bytes) {
+    wg_mobile_set_memory_budget_override(budget_bytes > 0 ? static_cast<uint64_t>(budget_bytes) : 0ull);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_warpgrid_android_WarpGridNative_nativeProbeLiteRtNpu(JNIEnv* env,
+                                                              jobject,
+                                                              jstring runtime_lib_path,
+                                                              jstring dispatch_dir) {
+    std::string lib_utf8;
+    std::string dir_utf8;
+    if (runtime_lib_path != nullptr && !jstring_to_utf8(env, runtime_lib_path, lib_utf8)) {
+        return utf8_to_jstring(env, "{\"available\":false,\"fallback_reason\":\"invalid runtime_lib_path\"}");
+    }
+    if (dispatch_dir != nullptr && !jstring_to_utf8(env, dispatch_dir, dir_utf8)) {
+        return utf8_to_jstring(env, "{\"available\":false,\"fallback_reason\":\"invalid dispatch_dir\"}");
+    }
+    return utf8_to_jstring(env, wg_mobile_probe_litert_npu(
+        runtime_lib_path != nullptr ? lib_utf8.c_str() : nullptr,
+        dispatch_dir != nullptr ? dir_utf8.c_str() : nullptr));
+}
+
+JNIEXPORT void JNICALL
+Java_com_warpgrid_android_WarpGridNative_nativeSetKvSpillDir(JNIEnv* env,
+                                                             jobject,
+                                                             jstring dir_path,
+                                                             jdouble max_gb) {
+    std::string dir_utf8;
+    if (dir_path != nullptr && jstring_to_utf8(env, dir_path, dir_utf8)) {
+        wg_mobile_set_kv_spill_dir(dir_utf8.c_str(), static_cast<double>(max_gb));
+    } else {
+        wg_mobile_set_kv_spill_dir(nullptr, 0.0);
+    }
+}
+
+JNIEXPORT jint JNICALL
 Java_com_warpgrid_android_WarpGridNative_nativeSetSpecNgram(JNIEnv*,
                                                             jobject,
                                                             jboolean enabled,
