@@ -36,6 +36,13 @@ struct ClusterDiscoveryOptions {
     std::string seed_addr;
     int wait_ms = ink::kClusterDiscoveryDefaultWaitMs;
 };
+
+struct ExpertPoolTransportOptions {
+    ink::EpWireQuantMode wire_quant_mode = ink::EpWireQuantMode::None;
+    bool udp_fec_enabled = false;
+    int udp_port_offset = ink::kEpUdpFecDefaultPortOffset;
+    std::vector<std::string> hedge_peers;
+};
 #include "lifecycle.hpp"
 #include "generic_model.hpp"
 #include "model_family.hpp"
@@ -1129,7 +1136,8 @@ int run_expert_bank_standby_server(
     const std::string& pool_quant,
     const std::string& api_key,
     LoadFn&& load_fn,
-    const ClusterDiscoveryOptions& disc_opts = {}) {
+    const ClusterDiscoveryOptions& disc_opts = {},
+    const ExpertPoolTransportOptions& ep_transport = {}) {
     if (!api_key.empty()) {
         fprintf(stderr, "[expert-pool] Error: --expert-bank-serve does not support --api-key authentication; bind to a private/loopback interface without --api-key\n");
         return 1;
@@ -1149,6 +1157,9 @@ int run_expert_bank_standby_server(
     scfg.quant_format = pool_quant;
     scfg.backend_id = current_build_expert_pool_backend_id();
     scfg.standby_mode = true;
+    scfg.wire_quant_mode = ep_transport.wire_quant_mode;
+    scfg.udp_fec_enabled = ep_transport.udp_fec_enabled;
+    scfg.udp_port_offset = ep_transport.udp_port_offset;
     scfg.gpu_mem_sampler = [](uint64_t& used, uint64_t& total) {
         ink::GpuMemoryInfo gm{};
         if (ink::read_gpu_memory_info(gm) && gm.available) {
@@ -1214,7 +1225,8 @@ int run_expert_bank_server(
     uint64_t pool_digest,
     const std::string& pool_quant,
     const std::string& api_key,
-    const ClusterDiscoveryOptions& disc_opts = {}) {
+    const ClusterDiscoveryOptions& disc_opts = {},
+    const ExpertPoolTransportOptions& ep_transport = {}) {
     if (!api_key.empty()) {
         fprintf(stderr, "[expert-pool] Error: --expert-bank-serve does not support --api-key authentication; bind to a private/loopback interface without --api-key\n");
         return 1;
@@ -1240,6 +1252,9 @@ int run_expert_bank_server(
     scfg.max_chunk = static_cast<uint32_t>(std::max(0, model.max_batch_tokens));
     scfg.quant_format = pool_quant;
     scfg.backend_id = current_build_expert_pool_backend_id();
+    scfg.wire_quant_mode = ep_transport.wire_quant_mode;
+    scfg.udp_fec_enabled = ep_transport.udp_fec_enabled;
+    scfg.udp_port_offset = ep_transport.udp_port_offset;
     scfg.gpu_mem_sampler = [](uint64_t& used, uint64_t& total) {
         ink::GpuMemoryInfo gm{};
         if (ink::read_gpu_memory_info(gm) && gm.available) {
@@ -1333,7 +1348,8 @@ ExpertPoolGuard<ModelT> connect_and_plan_expert_peers(
     uint64_t pool_digest,
     const std::string& pool_quant,
     int tp_size_primary,
-    const ClusterDiscoveryOptions& disc_opts = {}) {
+    const ClusterDiscoveryOptions& disc_opts = {},
+    const ExpertPoolTransportOptions& ep_transport = {}) {
     ExpertPoolGuard<ModelT> guard;
     if (peers.empty()) return guard;
     const auto resolved_peers = ink::resolve_expert_peers_with_discovery(
@@ -1345,6 +1361,10 @@ ExpertPoolGuard<ModelT> connect_and_plan_expert_peers(
     ccfg.num_experts = num_experts;
     ccfg.quant_format = pool_quant;
     ccfg.default_deadline_ms = deadline_ms;
+    ccfg.wire_quant_mode = ep_transport.wire_quant_mode;
+    ccfg.udp_fec_enabled = ep_transport.udp_fec_enabled;
+    ccfg.udp_port_offset = ep_transport.udp_port_offset;
+    ccfg.hedge_peers = ep_transport.hedge_peers;
     guard.client = std::make_unique<ink::ExpertPoolClient>(ccfg);
     int connected_peers = 0;
     for (const auto& peer_addr : resolved_peers) {
@@ -1356,6 +1376,13 @@ ExpertPoolGuard<ModelT> connect_and_plan_expert_peers(
             fprintf(stderr, "[expert-pool] peer %s offline at boot (will auto-reconnect; expected digest=0x%016llx dim=%u E=%u quant=%s)\n",
                     peer_addr.c_str(), static_cast<unsigned long long>(pool_digest),
                     ccfg.hidden_dim, ccfg.num_experts, pool_quant.c_str());
+        }
+    }
+    for (const auto& hedge_addr : ep_transport.hedge_peers) {
+        if (guard.client->add_hedge_peer(hedge_addr, true)) {
+            fprintf(stderr, "[expert-pool] connected hedge peer %s\n", hedge_addr.c_str());
+        } else {
+            fprintf(stderr, "[expert-pool] hedge peer %s offline at boot (will auto-reconnect)\n", hedge_addr.c_str());
         }
     }
     if (connected_peers > 0) {
@@ -1398,7 +1425,8 @@ ExpertPoolGuard<ModelT> attach_expert_peers(
     int deadline_ms,
     uint64_t pool_digest,
     const std::string& pool_quant,
-    const ClusterDiscoveryOptions& disc_opts = {}) {
+    const ClusterDiscoveryOptions& disc_opts = {},
+    const ExpertPoolTransportOptions& ep_transport = {}) {
     ExpertPoolGuard<ModelT> guard;
     if (peers.empty()) return guard;
     const auto resolved_peers = ink::resolve_expert_peers_with_discovery(
@@ -1410,6 +1438,10 @@ ExpertPoolGuard<ModelT> attach_expert_peers(
     ccfg.num_experts = num_experts;
     ccfg.quant_format = pool_quant;
     ccfg.default_deadline_ms = deadline_ms;
+    ccfg.wire_quant_mode = ep_transport.wire_quant_mode;
+    ccfg.udp_fec_enabled = ep_transport.udp_fec_enabled;
+    ccfg.udp_port_offset = ep_transport.udp_port_offset;
+    ccfg.hedge_peers = ep_transport.hedge_peers;
     guard.client = std::make_unique<ink::ExpertPoolClient>(ccfg);
     for (const auto& peer_addr : resolved_peers) {
         if (guard.client->add_peer(peer_addr, true)) {
@@ -1419,6 +1451,13 @@ ExpertPoolGuard<ModelT> attach_expert_peers(
             fprintf(stderr, "[expert-pool] peer %s offline at boot (will auto-reconnect; expected digest=0x%016llx dim=%u E=%u quant=%s)\n",
                     peer_addr.c_str(), static_cast<unsigned long long>(pool_digest),
                     ccfg.hidden_dim, ccfg.num_experts, pool_quant.c_str());
+        }
+    }
+    for (const auto& hedge_addr : ep_transport.hedge_peers) {
+        if (guard.client->add_hedge_peer(hedge_addr, true)) {
+            fprintf(stderr, "[expert-pool] connected hedge peer %s\n", hedge_addr.c_str());
+        } else {
+            fprintf(stderr, "[expert-pool] hedge peer %s offline at boot (will auto-reconnect)\n", hedge_addr.c_str());
         }
     }
     if (guard.client->peer_count() > 0) {
@@ -1587,6 +1626,7 @@ int main(int argc, char** argv) {
     int expert_peer_deadline_ms = ink::kExpertPoolDefaultDeadlineMs;
     int expert_bank_serve_port = 0;
     std::string expert_bank_layers_spec;
+    ExpertPoolTransportOptions ep_transport;
     ClusterDiscoveryOptions cluster_disc_opts;
     int cluster_seed_serve_port = 0;
     ink::DsColdMoeConfig ds_cold_moe;
@@ -1914,6 +1954,76 @@ int main(int argc, char** argv) {
             }
             ++i;
         }
+        else if (a == "--ep-wire-quant") {
+            if (i + 1 >= argc || !ink::parse_ep_wire_quant_mode(argv[i + 1], ep_transport.wire_quant_mode)) {
+                fprintf(stderr, "Error: --ep-wire-quant requires one of: none | int8 | fp8\n");
+                return 1;
+            }
+            ++i;
+        }
+        else if (a == "--ep-udp-fec") {
+            ep_transport.udp_fec_enabled = true;
+        }
+        else if (a == "--ep-udp-port-offset") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --ep-udp-port-offset requires an integer\n");
+                return 1;
+            }
+            try { ep_transport.udp_port_offset = std::stoi(argv[++i]); } catch (...) { ep_transport.udp_port_offset = -1; }
+            if (ep_transport.udp_port_offset < 0 || ep_transport.udp_port_offset > 65000) {
+                fprintf(stderr, "Error: --ep-udp-port-offset must be in 0..65000\n");
+                return 1;
+            }
+        }
+        else if (a == "--ep-hedge-peers") {
+            std::vector<std::string> extra;
+            if (i + 1 >= argc || !ink::parse_ep_hedge_peers(argv[i + 1], extra)) {
+                fprintf(stderr, "Error: --ep-hedge-peers requires <host:port,host:port,...>\n");
+                return 1;
+            }
+            ++i;
+            ep_transport.hedge_peers.insert(ep_transport.hedge_peers.end(), extra.begin(), extra.end());
+        }
+        else if (a == "--warplink-wire-quant") {
+            if (i + 1 >= argc ||
+                !ink::parse_pp_wire_quant_mode(argv[i + 1], pp_cfg.wire_quant_mode) ||
+                !ink::parse_ep_wire_quant_mode(argv[i + 1], ep_transport.wire_quant_mode)) {
+                fprintf(stderr, "Error: --warplink-wire-quant requires one of: none | int8 | fp8\n");
+                return 1;
+            }
+            ++i;
+        }
+        else if (a == "--warplink-udp-fec") {
+            pp_cfg.udp_fec_enabled = true;
+            ep_transport.udp_fec_enabled = true;
+        }
+        else if (a == "--warplink-udp-port-offset") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --warplink-udp-port-offset requires an integer\n");
+                return 1;
+            }
+            int off = -1;
+            try { off = std::stoi(argv[++i]); } catch (...) { off = -1; }
+            if (off < 0 || off > 65000) {
+                fprintf(stderr, "Error: --warplink-udp-port-offset must be in 0..65000\n");
+                return 1;
+            }
+            pp_cfg.udp_port_offset = off;
+            ep_transport.udp_port_offset = off;
+        }
+        else if (a == "--warplink-hedge-peers") {
+            std::vector<ink::PpEndpoint> pp_extra;
+            std::vector<std::string> ep_extra;
+            if (i + 1 >= argc ||
+                !ink::parse_pp_hedge_peers(argv[i + 1], pp_extra) ||
+                !ink::parse_ep_hedge_peers(argv[i + 1], ep_extra)) {
+                fprintf(stderr, "Error: --warplink-hedge-peers requires <host:port,host:port,...>\n");
+                return 1;
+            }
+            ++i;
+            pp_cfg.hedge_peers.insert(pp_cfg.hedge_peers.end(), pp_extra.begin(), pp_extra.end());
+            ep_transport.hedge_peers.insert(ep_transport.hedge_peers.end(), ep_extra.begin(), ep_extra.end());
+        }
         else if (a == "--proxy") {
             proxy_mode = true;
         }
@@ -2103,6 +2213,14 @@ int main(int argc, char** argv) {
                     "  --expert-peer-deadline-ms <N>  Per-layer Expert Pool RPC deadline in ms before local failover (default: 20)\n"
                     "  --expert-bank-serve <port> Start stateless Expert Pool bank server on <port> for this model\n"
                     "  --expert-bank-layers <start-end|auto>  Layer range served by --expert-bank-serve ('auto' for standby dynamic assignment; default: all layers)\n"
+                    "  --ep-wire-quant <M>    Expert Pool activation wire quantization: none | int8 | fp8 (default: none)\n"
+                    "  --ep-udp-fec           Enable UDP + 1 XOR FEC parity fast path for small Expert Pool payloads (<= 32 KiB)\n"
+                    "  --ep-udp-port-offset N UDP port offset relative to TCP port for --ep-udp-fec (default: 100)\n"
+                    "  --ep-hedge-peers <L>   Comma-separated backup Expert Bank endpoints for multi-path hedged dispatch\n"
+                    "  --warplink-wire-quant <M>  Unified WarpLink wire quantization (sets both --pp-wire-quant and --ep-wire-quant)\n"
+                    "  --warplink-udp-fec     Unified WarpLink UDP+XOR-FEC fast path (enables both --pp-udp-fec and --ep-udp-fec)\n"
+                    "  --warplink-udp-port-offset N Unified WarpLink UDP port offset (sets both --pp-udp-port-offset and --ep-udp-port-offset)\n"
+                    "  --warplink-hedge-peers <L> Unified WarpLink multi-path hedge peers (sets both --pp-hedge-peers and --ep-hedge-peers)\n"
                     "  --discover             Enable zero-config LAN UDP multicast announcement/discovery (239.255.77.71:9199)\n"
                     "  --seed <host:port>     Register with or discover peers from a TCP cluster seed registry\n"
                     "  --seed-serve <port>    Run standalone lightweight TCP cluster seed registry server on <port>\n"
@@ -2505,11 +2623,11 @@ int main(int argc, char** argv) {
                     *ds, "DeepSeek-V4.1", ds->cfg.num_hidden_layers,
                     static_cast<uint32_t>(ds->cfg.hidden_size), static_cast<uint32_t>(ds->cfg.n_routed_experts),
                     bind_host, expert_bank_serve_port, expert_bank_layers_spec,
-                    ds_pool_digest, ds_pool_quant, api_key, cluster_disc_opts);
+                    ds_pool_digest, ds_pool_quant, api_key, cluster_disc_opts, ep_transport);
             }
             auto ds_expert_pool_guard = attach_expert_peers(
                 *ds, static_cast<uint32_t>(ds->cfg.hidden_size), static_cast<uint32_t>(ds->cfg.n_routed_experts),
-                expert_peers, expert_peer_deadline_ms, ds_pool_digest, ds_pool_quant, cluster_disc_opts);
+                expert_peers, expert_peer_deadline_ms, ds_pool_digest, ds_pool_quant, cluster_disc_opts, ep_transport);
             ink::Tokenizer tok;
             if (ds_kind == Ds41Kind::Exl3) {
                 tok.load(model_dir + "/tokenizer.json");
@@ -2811,13 +2929,13 @@ int main(int argc, char** argv) {
                     qmodel, "Qwen4", qmodel.cfg.num_hidden_layers,
                     static_cast<uint32_t>(qmodel.cfg.hidden_size), static_cast<uint32_t>(qmodel.cfg.num_experts),
                     bind_host, expert_bank_serve_port, expert_bank_layers_spec,
-                    q4_pool_digest, q4_pool_quant, api_key, cluster_disc_opts);
+                    q4_pool_digest, q4_pool_quant, api_key, cluster_disc_opts, ep_transport);
                 qmodel.shutdown_tp_workers();
                 return rc;
             }
             auto q4_expert_pool_guard = attach_expert_peers(
                 qmodel, static_cast<uint32_t>(qmodel.cfg.hidden_size), static_cast<uint32_t>(qmodel.cfg.num_experts),
-                expert_peers, expert_peer_deadline_ms, q4_pool_digest, q4_pool_quant, cluster_disc_opts);
+                expert_peers, expert_peer_deadline_ms, q4_pool_digest, q4_pool_quant, cluster_disc_opts, ep_transport);
 
             if (!dump_imatrix_path.empty()) {
 #if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
@@ -3407,7 +3525,7 @@ int main(int argc, char** argv) {
                         nmodel.expert_bank_layer_end = le;
                         nmodel.load(model_dir, 128, nc_chunk, 1);
                     },
-                    cluster_disc_opts);
+                    cluster_disc_opts, ep_transport);
                 nmodel.shutdown_tp_workers();
                 return rc;
             }
@@ -3435,7 +3553,7 @@ int main(int argc, char** argv) {
                     static_cast<uint32_t>(meta_cfg.moe.expert_latent_dim),
                     static_cast<uint32_t>(meta_cfg.moe.num_experts),
                     expert_peers, expert_peer_deadline_ms, pre_digest, pre_quant, tp_size,
-                    cluster_disc_opts);
+                    cluster_disc_opts, ep_transport);
             }
             nmodel.load(model_dir, nc_max_seq, nc_chunk, nc_slots);
             if (tp_size > 1 && tp_rank > 0) {
@@ -3452,7 +3570,7 @@ int main(int argc, char** argv) {
                     nmodel, "NemoChonk", static_cast<int>(nmodel.cfg.blocks.size()),
                     static_cast<uint32_t>(nmodel.cfg.moe.expert_latent_dim), static_cast<uint32_t>(nmodel.cfg.moe.num_experts),
                     bind_host, expert_bank_serve_port, expert_bank_layers_spec,
-                    pool_digest, pool_quant, api_key, cluster_disc_opts);
+                    pool_digest, pool_quant, api_key, cluster_disc_opts, ep_transport);
                 nmodel.shutdown_tp_workers();
                 return rc;
             }
@@ -3625,7 +3743,7 @@ int main(int argc, char** argv) {
                         nmodel.expert_bank_layer_end = le;
                         nmodel.load(model_dir, 128, nc_chunk, 1);
                     },
-                    cluster_disc_opts);
+                    cluster_disc_opts, ep_transport);
                 nmodel.shutdown_tp_workers();
                 return rc;
             }
@@ -3653,7 +3771,7 @@ int main(int argc, char** argv) {
                     static_cast<uint32_t>(meta_cfg.moe.expert_latent_dim),
                     static_cast<uint32_t>(meta_cfg.moe.num_experts),
                     expert_peers, expert_peer_deadline_ms, pre_digest, pre_quant, tp_size,
-                    cluster_disc_opts);
+                    cluster_disc_opts, ep_transport);
             }
             nmodel.load(model_dir, nc_max_seq, nc_chunk, nc_slots);
             if (tp_size > 1 && tp_rank > 0) {
@@ -3670,7 +3788,7 @@ int main(int argc, char** argv) {
                     nmodel, "NemoChonk", static_cast<int>(nmodel.cfg.blocks.size()),
                     static_cast<uint32_t>(nmodel.cfg.moe.expert_latent_dim), static_cast<uint32_t>(nmodel.cfg.moe.num_experts),
                     bind_host, expert_bank_serve_port, expert_bank_layers_spec,
-                    pool_digest, pool_quant, api_key, cluster_disc_opts);
+                    pool_digest, pool_quant, api_key, cluster_disc_opts, ep_transport);
                 nmodel.shutdown_tp_workers();
                 return rc;
             }

@@ -35222,6 +35222,381 @@ int main(int argc, char** argv) {
         client.stop();
         srv.stop();
     });
+    run_test("expert_pool_wire_quant_int8_fp8_roundtrip_and_reduction", []() {
+        ink::EpWireQuantMode parsed = ink::EpWireQuantMode::None;
+        EXPECT_TRUE(ink::parse_ep_wire_quant_mode("none", parsed) && parsed == ink::EpWireQuantMode::None);
+        EXPECT_TRUE(ink::parse_ep_wire_quant_mode("int8", parsed) && parsed == ink::EpWireQuantMode::Int8);
+        EXPECT_TRUE(ink::parse_ep_wire_quant_mode("fp8", parsed) && parsed == ink::EpWireQuantMode::Fp8E4M3);
+        EXPECT_TRUE(ink::parse_ep_wire_quant_mode("fp8_e4m3", parsed) && parsed == ink::EpWireQuantMode::Fp8E4M3);
+        EXPECT_TRUE(!ink::parse_ep_wire_quant_mode("int4", parsed));
+        EXPECT_EQ(std::string(ink::ep_wire_quant_mode_name(ink::EpWireQuantMode::None)), std::string("none"));
+        EXPECT_EQ(std::string(ink::ep_wire_quant_mode_name(ink::EpWireQuantMode::Int8)), std::string("int8"));
+        EXPECT_EQ(std::string(ink::ep_wire_quant_mode_name(ink::EpWireQuantMode::Fp8E4M3)), std::string("fp8"));
+        EXPECT_EQ(ink::ep_negotiate_wire_quant(ink::EpWireQuantMode::Int8, ink::EpWireQuantMode::None), ink::EpWireQuantMode::None);
+        EXPECT_EQ(ink::ep_negotiate_wire_quant(ink::EpWireQuantMode::Fp8E4M3, ink::EpWireQuantMode::Int8), ink::EpWireQuantMode::Int8);
+        EXPECT_EQ(ink::ep_negotiate_wire_quant(ink::EpWireQuantMode::Fp8E4M3, ink::EpWireQuantMode::Fp8E4M3), ink::EpWireQuantMode::Fp8E4M3);
+
+        const uint64_t digest = 0x1122334455667788ULL;
+        const int D = 256;
+        const int E = 8;
+        const int T = 4;
+        const int K = 2;
+
+        auto eval_fn = [&](int, int t, int, const uint16_t* act, const int32_t*, const float*, uint16_t* out) {
+            for (int i = 0; i < t * D; ++i) {
+                float v = ink::ep_bf16_to_f32(act[i]);
+                out[i] = ink::ep_f32_to_bf16(v * 1.5f);
+            }
+            return true;
+        };
+
+        std::vector<uint16_t> act((size_t)T * (size_t)D);
+        for (int r = 0; r < T; ++r) {
+            for (int c = 0; c < D; ++c) {
+                float val = std::sin(static_cast<float>(r * 13 + c) * 0.07f) * 2.0f;
+                act[(size_t)r * (size_t)D + (size_t)c] = ink::ep_f32_to_bf16(val);
+            }
+        }
+        std::vector<int32_t> ids((size_t)T * (size_t)K, 0);
+        std::vector<float> wts((size_t)T * (size_t)K, 0.5f);
+
+        for (ink::EpWireQuantMode mode : {ink::EpWireQuantMode::Int8, ink::EpWireQuantMode::Fp8E4M3}) {
+            ink::ExpertPoolServerConfig scfg;
+            scfg.bind_host = "127.0.0.1";
+            scfg.port = 0;
+            scfg.weight_digest_u64 = digest;
+            scfg.hidden_dim = (uint32_t)D;
+            scfg.num_experts = (uint32_t)E;
+            scfg.layer_start = 0;
+            scfg.layer_end = 7;
+            scfg.quant_format = "mxfp4";
+            scfg.wire_quant_mode = mode;
+            ink::ExpertPoolServer srv(scfg, eval_fn);
+            EXPECT_TRUE(srv.start());
+
+            ink::ExpertPoolClientConfig ccfg;
+            ccfg.weight_digest_u64 = digest;
+            ccfg.hidden_dim = (uint32_t)D;
+            ccfg.num_experts = (uint32_t)E;
+            ccfg.quant_format = "mxfp4";
+            ccfg.wire_quant_mode = mode;
+            ink::ExpertPoolClient client(ccfg);
+            EXPECT_TRUE(client.add_peer("127.0.0.1:" + std::to_string(srv.bound_port())));
+
+            std::vector<uint16_t> out((size_t)T * (size_t)D, 0u);
+            uint64_t seq = client.submit_async(2, T, K, act.data(), ids.data(), wts.data());
+            EXPECT_TRUE(seq != 0u);
+            EXPECT_TRUE(client.await_or_fallback(seq, out.data(), 500));
+
+            float max_err = 0.0f;
+            for (size_t i = 0; i < out.size(); ++i) {
+                float expected = ink::ep_bf16_to_f32(act[i]) * 1.5f;
+                float got = ink::ep_bf16_to_f32(out[i]);
+                max_err = std::max(max_err, std::fabs(got - expected));
+            }
+            const float tol = (mode == ink::EpWireQuantMode::Int8) ? 0.08f : 0.25f;
+            EXPECT_TRUE(max_err < tol);
+
+            const auto snap = client.snapshot_telemetry();
+            EXPECT_EQ(snap.totals.wire_quant_mode, std::string(ink::ep_wire_quant_mode_name(mode)));
+            const uint64_t expected_raw = 2ULL * static_cast<uint64_t>(T) * static_cast<uint64_t>(D) * sizeof(uint16_t);
+            const uint64_t expected_sent = 2ULL * static_cast<uint64_t>(T) * (sizeof(float) + static_cast<uint64_t>(D));
+            EXPECT_EQ(snap.totals.wire_bytes_raw, expected_raw);
+            EXPECT_EQ(snap.totals.wire_bytes_sent, expected_sent);
+            EXPECT_TRUE(snap.totals.wire_bytes_sent * 19ULL < snap.totals.wire_bytes_raw * 10ULL);
+
+            ink::ServerMetrics metrics("Test-MoE", "cpu", 2, 1024, false, false, "v0.10.4");
+            metrics.set_expert_pool_sampler(ink::make_expert_pool_status_sampler(&client));
+            auto j = json::parse(metrics.format_status_json());
+            EXPECT_EQ(j["expert_pool"]["totals"]["wire_quant_mode"].as_str(), std::string(ink::ep_wire_quant_mode_name(mode)));
+            EXPECT_EQ(static_cast<uint64_t>(j["expert_pool"]["totals"]["wire_bytes_raw"].as_double()), expected_raw);
+            EXPECT_EQ(static_cast<uint64_t>(j["expert_pool"]["totals"]["wire_bytes_sent"].as_double()), expected_sent);
+
+            client.stop();
+            srv.stop();
+        }
+
+        {
+            ink::ExpertPoolServerConfig scfg;
+            scfg.bind_host = "127.0.0.1";
+            scfg.port = 0;
+            scfg.weight_digest_u64 = digest;
+            scfg.hidden_dim = (uint32_t)D;
+            scfg.num_experts = (uint32_t)E;
+            scfg.layer_start = 0;
+            scfg.layer_end = 7;
+            scfg.quant_format = "mxfp4";
+            scfg.wire_quant_mode = ink::EpWireQuantMode::None;
+            ink::ExpertPoolServer srv(scfg, eval_fn);
+            EXPECT_TRUE(srv.start());
+
+            ink::ExpertPoolClientConfig ccfg;
+            ccfg.weight_digest_u64 = digest;
+            ccfg.hidden_dim = (uint32_t)D;
+            ccfg.num_experts = (uint32_t)E;
+            ccfg.quant_format = "mxfp4";
+            ccfg.wire_quant_mode = ink::EpWireQuantMode::Int8;
+            ink::ExpertPoolClient client(ccfg);
+            EXPECT_TRUE(client.add_peer("127.0.0.1:" + std::to_string(srv.bound_port())));
+
+            std::vector<uint16_t> out((size_t)T * (size_t)D, 0u);
+            uint64_t seq = client.submit_async(2, T, K, act.data(), ids.data(), wts.data());
+            EXPECT_TRUE(client.await_or_fallback(seq, out.data(), 500));
+            const auto snap = client.snapshot_telemetry();
+            EXPECT_EQ(snap.totals.wire_quant_mode, std::string("none"));
+            EXPECT_EQ(snap.totals.wire_bytes_sent, snap.totals.wire_bytes_raw);
+
+            client.stop();
+            srv.stop();
+        }
+    });
+    run_test("expert_pool_udp_fec_loopback_recovery_and_tcp_fallback", []() {
+        std::vector<uint8_t> raw(3000u);
+        for (size_t i = 0; i < raw.size(); ++i) raw[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xFFu);
+        std::vector<std::vector<uint8_t>> pkts;
+        EXPECT_TRUE(ink::ep_udp_fec_encode(42u, ink::kEpUdpFecMsgRequest, raw.data(), raw.size(), pkts));
+        EXPECT_EQ(pkts.size(), (size_t)4);
+
+        ink::EpUdpFecReassembler reasm;
+        ink::EpUdpFecFrame frame{};
+        bool recovered = false;
+        bool done = false;
+        for (size_t i = 0; i < pkts.size(); ++i) {
+            if (i == 1u) continue;
+            if (reasm.ingest_packet(pkts[i].data(), pkts[i].size(), frame, recovered)) {
+                done = true;
+            }
+        }
+        EXPECT_TRUE(done);
+        EXPECT_TRUE(recovered);
+        EXPECT_EQ(frame.frame_seq, 42u);
+        EXPECT_EQ(frame.payload.size(), raw.size());
+        EXPECT_TRUE(std::memcmp(frame.payload.data(), raw.data(), raw.size()) == 0);
+
+        const uint64_t digest = 0x2233445566778899ULL;
+        const int D = 256;
+        const int E = 8;
+        const int K = 2;
+        auto eval_fn = [&](int, int t, int, const uint16_t* act, const int32_t*, const float*, uint16_t* out) {
+            for (int i = 0; i < t * D; ++i) out[i] = static_cast<uint16_t>(act[i] ^ 0x0001u);
+            return true;
+        };
+
+        ink::ExpertPoolServerConfig scfg;
+        scfg.bind_host = "127.0.0.1";
+        scfg.port = 0;
+        scfg.weight_digest_u64 = digest;
+        scfg.hidden_dim = (uint32_t)D;
+        scfg.num_experts = (uint32_t)E;
+        scfg.layer_start = 0;
+        scfg.layer_end = 7;
+        scfg.quant_format = "mxfp4";
+        scfg.udp_fec_enabled = true;
+        ink::ExpertPoolServer srv(scfg, eval_fn);
+        EXPECT_TRUE(srv.start());
+        EXPECT_TRUE(srv.bound_udp_port() > 0u);
+
+        ink::ExpertPoolClientConfig ccfg;
+        ccfg.weight_digest_u64 = digest;
+        ccfg.hidden_dim = (uint32_t)D;
+        ccfg.num_experts = (uint32_t)E;
+        ccfg.quant_format = "mxfp4";
+        ccfg.udp_fec_enabled = true;
+        ccfg.udp_fec_timeout_ms = 50;
+        ink::ExpertPoolClient client(ccfg);
+        EXPECT_TRUE(client.add_peer("127.0.0.1:" + std::to_string(srv.bound_port())));
+
+        const int T_small = 6;
+        std::vector<uint16_t> act_s((size_t)T_small * (size_t)D, 0x3F80u);
+        std::vector<int32_t> ids_s((size_t)T_small * (size_t)K, 1);
+        std::vector<float> wts_s((size_t)T_small * (size_t)K, 0.5f);
+        std::vector<uint16_t> out_s((size_t)T_small * (size_t)D, 0u);
+
+        uint64_t s1 = client.submit_async(1, T_small, K, act_s.data(), ids_s.data(), wts_s.data());
+        EXPECT_TRUE(client.await_or_fallback(s1, out_s.data(), 500));
+        EXPECT_EQ(out_s[0], static_cast<uint16_t>(0x3F81u));
+        auto snap1 = client.snapshot_telemetry();
+        EXPECT_TRUE(snap1.totals.udp_fec_frames_sent >= 1u);
+        EXPECT_TRUE(snap1.totals.udp_fec_frames_recv >= 1u);
+        EXPECT_EQ(snap1.totals.udp_fec_recoveries, 0u);
+        EXPECT_EQ(snap1.totals.udp_fec_tcp_fallbacks, 0u);
+
+        srv.set_udp_drop_shard_mask_for_test(1 << 0);
+        std::fill(out_s.begin(), out_s.end(), 0u);
+        uint64_t s2 = client.submit_async(1, T_small, K, act_s.data(), ids_s.data(), wts_s.data());
+        EXPECT_TRUE(client.await_or_fallback(s2, out_s.data(), 500));
+        EXPECT_EQ(out_s[0], static_cast<uint16_t>(0x3F81u));
+        auto snap2 = client.snapshot_telemetry();
+        EXPECT_TRUE(snap2.totals.udp_fec_recoveries >= 1u);
+        EXPECT_EQ(snap2.totals.udp_fec_tcp_fallbacks, 0u);
+
+        srv.set_udp_drop_shard_mask_for_test((1 << 0) | (1 << 1));
+        std::fill(out_s.begin(), out_s.end(), 0u);
+        uint64_t s3 = client.submit_async(1, T_small, K, act_s.data(), ids_s.data(), wts_s.data());
+        EXPECT_TRUE(client.await_or_fallback(s3, out_s.data(), 500));
+        EXPECT_EQ(out_s[0], static_cast<uint16_t>(0x3F81u));
+        auto snap3 = client.snapshot_telemetry();
+        EXPECT_TRUE(snap3.totals.udp_fec_tcp_fallbacks >= 1u);
+
+        srv.set_udp_drop_shard_mask_for_test(0);
+        const int T_large = 80;
+        std::vector<uint16_t> act_l((size_t)T_large * (size_t)D, 0x4000u);
+        std::vector<int32_t> ids_l((size_t)T_large * (size_t)K, 2);
+        std::vector<float> wts_l((size_t)T_large * (size_t)K, 0.5f);
+        std::vector<uint16_t> out_l((size_t)T_large * (size_t)D, 0u);
+        uint64_t s4 = client.submit_async(1, T_large, K, act_l.data(), ids_l.data(), wts_l.data());
+        EXPECT_TRUE(client.await_or_fallback(s4, out_l.data(), 500));
+        EXPECT_EQ(out_l[0], static_cast<uint16_t>(0x4001u));
+        auto snap4 = client.snapshot_telemetry();
+        EXPECT_TRUE(snap4.totals.udp_fec_tcp_fallbacks >= snap3.totals.udp_fec_tcp_fallbacks + 1u);
+
+        ink::ServerMetrics metrics("Test-MoE", "cpu", 2, 1024, false, false, "v0.10.4");
+        metrics.set_expert_pool_sampler(ink::make_expert_pool_status_sampler(&client));
+        auto j = json::parse(metrics.format_status_json());
+        EXPECT_EQ(static_cast<uint64_t>(j["expert_pool"]["totals"]["udp_fec_frames_sent"].as_double()), snap4.totals.udp_fec_frames_sent);
+        EXPECT_EQ(static_cast<uint64_t>(j["expert_pool"]["totals"]["udp_fec_frames_recv"].as_double()), snap4.totals.udp_fec_frames_recv);
+        EXPECT_EQ(static_cast<uint64_t>(j["expert_pool"]["totals"]["udp_fec_recoveries"].as_double()), snap4.totals.udp_fec_recoveries);
+        EXPECT_EQ(static_cast<uint64_t>(j["expert_pool"]["totals"]["udp_fec_tcp_fallbacks"].as_double()), snap4.totals.udp_fec_tcp_fallbacks);
+
+        client.stop();
+        srv.stop();
+    });
+    run_test("expert_pool_multipath_hedged_dispatch_dedup_and_telemetry", []() {
+        std::vector<std::string> parsed_hedges;
+        EXPECT_TRUE(ink::parse_ep_hedge_peers("127.0.0.1:9001,127.0.0.1:9002", parsed_hedges));
+        EXPECT_EQ(parsed_hedges.size(), (size_t)2);
+        EXPECT_EQ(parsed_hedges[0], std::string("127.0.0.1:9001"));
+        EXPECT_EQ(parsed_hedges[1], std::string("127.0.0.1:9002"));
+        EXPECT_TRUE(!ink::parse_ep_hedge_peers("invalid_no_port", parsed_hedges));
+
+        const uint64_t digest = 0x33445566778899AAULL;
+        const int D = 64;
+        const int E = 8;
+        const int T = 2;
+        const int K = 2;
+
+        std::atomic<int> shared_eval_calls{0};
+        auto shared_eval_fn = [&](int, int t, int, const uint16_t* act, const int32_t*, const float*, uint16_t* out) {
+            shared_eval_calls.fetch_add(1, std::memory_order_relaxed);
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            for (int i = 0; i < t * D; ++i) out[i] = static_cast<uint16_t>(act[i] ^ 0x0003u);
+            return true;
+        };
+
+        {
+            ink::ExpertPoolServerConfig scfg;
+            scfg.bind_host = "127.0.0.1";
+            scfg.port = 0;
+            scfg.weight_digest_u64 = digest;
+            scfg.hidden_dim = (uint32_t)D;
+            scfg.num_experts = (uint32_t)E;
+            scfg.layer_start = 0;
+            scfg.layer_end = 7;
+            scfg.quant_format = "mxfp4";
+            ink::ExpertPoolServer shared_srv(scfg, shared_eval_fn);
+            EXPECT_TRUE(shared_srv.start());
+
+            const std::string addr = "127.0.0.1:" + std::to_string(shared_srv.bound_port());
+            ink::ExpertPoolClientConfig ccfg;
+            ccfg.weight_digest_u64 = digest;
+            ccfg.hidden_dim = (uint32_t)D;
+            ccfg.num_experts = (uint32_t)E;
+            ccfg.quant_format = "mxfp4";
+            ink::ExpertPoolClient client(ccfg);
+            EXPECT_TRUE(client.add_peer(addr));
+            EXPECT_TRUE(client.add_hedge_peer(addr));
+
+            std::vector<uint16_t> act((size_t)T * (size_t)D, 0x3F80u);
+            std::vector<int32_t> ids((size_t)T * (size_t)K, 0);
+            std::vector<float> wts((size_t)T * (size_t)K, 0.5f);
+            std::vector<uint16_t> out((size_t)T * (size_t)D, 0u);
+
+            uint64_t seq = client.submit_async(2, T, K, act.data(), ids.data(), wts.data());
+            EXPECT_TRUE(client.await_or_fallback(seq, out.data(), 500));
+            EXPECT_EQ(out[0], static_cast<uint16_t>(0x3F83u));
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            EXPECT_EQ(shared_eval_calls.load(), 1);
+            EXPECT_TRUE(shared_srv.dedup_hits() >= 1u);
+
+            const auto snap = client.snapshot_telemetry();
+            EXPECT_EQ(snap.totals.hedge_sends, 1u);
+            EXPECT_EQ(snap.totals.hedge_dedup_drops, 1u);
+
+            client.stop();
+            shared_srv.stop();
+        }
+
+        {
+            auto slow_primary_eval = [&](int, int t, int, const uint16_t* act, const int32_t*, const float*, uint16_t* out) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(90));
+                for (int i = 0; i < t * D; ++i) out[i] = static_cast<uint16_t>(act[i] ^ 0x0005u);
+                return true;
+            };
+            auto fast_hedge_eval = [&](int, int t, int, const uint16_t* act, const int32_t*, const float*, uint16_t* out) {
+                for (int i = 0; i < t * D; ++i) out[i] = static_cast<uint16_t>(act[i] ^ 0x0005u);
+                return true;
+            };
+
+            ink::ExpertPoolServerConfig pcfg;
+            pcfg.bind_host = "127.0.0.1";
+            pcfg.port = 0;
+            pcfg.weight_digest_u64 = digest;
+            pcfg.hidden_dim = (uint32_t)D;
+            pcfg.num_experts = (uint32_t)E;
+            pcfg.layer_start = 0;
+            pcfg.layer_end = 7;
+            pcfg.quant_format = "mxfp4";
+            ink::ExpertPoolServer primary_srv(pcfg, slow_primary_eval);
+            ink::ExpertPoolServer hedge_srv(pcfg, fast_hedge_eval);
+            EXPECT_TRUE(primary_srv.start());
+            EXPECT_TRUE(hedge_srv.start());
+
+            ink::ExpertPoolClientConfig ccfg;
+            ccfg.weight_digest_u64 = digest;
+            ccfg.hidden_dim = (uint32_t)D;
+            ccfg.num_experts = (uint32_t)E;
+            ccfg.quant_format = "mxfp4";
+            ink::ExpertPoolClient client(ccfg);
+            EXPECT_TRUE(client.add_peer("127.0.0.1:" + std::to_string(primary_srv.bound_port())));
+            EXPECT_TRUE(client.add_hedge_peer("127.0.0.1:" + std::to_string(hedge_srv.bound_port())));
+
+            std::vector<uint16_t> act((size_t)T * (size_t)D, 0x3F80u);
+            std::vector<int32_t> ids((size_t)T * (size_t)K, 0);
+            std::vector<float> wts((size_t)T * (size_t)K, 0.5f);
+            std::vector<uint16_t> out((size_t)T * (size_t)D, 0u);
+
+            uint64_t seq = client.submit_async(3, T, K, act.data(), ids.data(), wts.data());
+            EXPECT_TRUE(client.await_or_fallback(seq, out.data(), 500));
+            EXPECT_EQ(out[0], static_cast<uint16_t>(0x3F85u));
+
+            std::this_thread::sleep_for(std::chrono::milliseconds(130));
+            const auto snap = client.snapshot_telemetry();
+            EXPECT_EQ(snap.totals.hedge_sends, 1u);
+            EXPECT_EQ(snap.totals.hedge_wins, 1u);
+            EXPECT_EQ(snap.totals.hedge_dedup_drops, 1u);
+            EXPECT_TRUE(snap.totals.primary_rtt_ema_ms > 0.0);
+            EXPECT_TRUE(snap.totals.hedge_rtt_ema_ms >= 0.0);
+
+            std::fill(out.begin(), out.end(), 0u);
+            uint64_t seq_pre = client.submit_async(3, T, K, act.data(), ids.data(), wts.data());
+            std::this_thread::sleep_for(std::chrono::milliseconds(140));
+            EXPECT_TRUE(client.await_or_fallback(seq_pre, out.data(), 500));
+            EXPECT_EQ(out[0], static_cast<uint16_t>(0x3F85u));
+
+            ink::ServerMetrics metrics("Test-MoE", "cpu", 2, 1024, false, false, "v0.10.4");
+            metrics.set_expert_pool_sampler(ink::make_expert_pool_status_sampler(&client));
+            auto j = json::parse(metrics.format_status_json());
+            EXPECT_EQ(static_cast<uint64_t>(j["expert_pool"]["totals"]["hedge_sends"].as_double()), 2u);
+            EXPECT_EQ(static_cast<uint64_t>(j["expert_pool"]["totals"]["hedge_wins"].as_double()), 2u);
+            EXPECT_EQ(static_cast<uint64_t>(j["expert_pool"]["totals"]["hedge_dedup_drops"].as_double()), 2u);
+            EXPECT_TRUE(j["expert_pool"]["totals"]["primary_rtt_ema_ms"].as_double() > 0.0);
+            EXPECT_TRUE(j["expert_pool"]["totals"]["hedge_rtt_ema_ms"].as_double() >= 0.0);
+
+            client.stop();
+            hedge_srv.stop();
+            primary_srv.stop();
+        }
+    });
     run_test("pp_comm_telemetry_snapshot_and_failover", []() {
         const uint64_t digest = ink::compute_pp_model_digest("muse_glimmer", 1024, 16, 64, 48, 4, 2, 4);
         ink::PpConfig tail_cfg;

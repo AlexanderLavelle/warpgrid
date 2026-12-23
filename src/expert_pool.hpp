@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -39,9 +40,473 @@ static constexpr uint32_t kExpertPoolMaxTokens = 4096u;
 static constexpr uint32_t kExpertPoolMaxTopK = 64u;
 static constexpr uint32_t kExpertPoolMaxHiddenDim = 65536u;
 static constexpr uint32_t kExpertPoolFlagStandby = 1u << 0;
+static constexpr uint32_t kExpertPoolFlagWireQuantShift = 1u;
+static constexpr uint32_t kExpertPoolFlagWireQuantMask = 0x3u << 1;
+static constexpr uint32_t kExpertPoolFlagUdpFec = 1u << 3;
+static constexpr uint32_t kExpertPoolFlagHedgeDedup = 1u << 4;
 static constexpr uint32_t kExpertPoolRpcOpEval = 0u;
 static constexpr uint32_t kExpertPoolRpcOpAssignLayers = 1u;
+static constexpr uint32_t kExpertPoolRpcOpcodeMask = 0xFFu;
+static constexpr uint32_t kExpertPoolRpcFlagWireQuantInt8 = 1u << 8;
+static constexpr uint32_t kExpertPoolRpcFlagWireQuantFp8 = 1u << 9;
+static constexpr uint32_t kExpertPoolRpcFlagHedgePath = 1u << 10;
+static constexpr uint32_t kExpertPoolRpcSessionShift = 16u;
+static constexpr uint32_t kExpertPoolRespFlagWireQuantInt8 = 1u << 0;
+static constexpr uint32_t kExpertPoolRespFlagWireQuantFp8 = 1u << 1;
 static constexpr uint32_t kExpertPoolDegradedTimeoutThreshold = 3u;
+
+static constexpr uint32_t kEpUdpFecMagic = 0x57474546u;
+static constexpr uint16_t kEpUdpFecShardBytes = 1200u;
+static constexpr uint16_t kEpUdpFecMaxDataShards = 32u;
+static constexpr uint32_t kEpUdpFecDefaultMaxPayloadBytes = 32768u;
+static constexpr int kEpUdpFecDefaultPortOffset = 100;
+static constexpr uint16_t kEpUdpFecMsgRequest = 1u;
+static constexpr uint16_t kEpUdpFecMsgResponse = 2u;
+
+enum class EpWireQuantMode : uint8_t {
+    None = 0,
+    Int8 = 1,
+    Fp8E4M3 = 2,
+};
+
+inline bool parse_ep_wire_quant_mode(const std::string& s, EpWireQuantMode& out) {
+    if (s == "none") {
+        out = EpWireQuantMode::None;
+        return true;
+    }
+    if (s == "int8") {
+        out = EpWireQuantMode::Int8;
+        return true;
+    }
+    if (s == "fp8" || s == "fp8_e4m3") {
+        out = EpWireQuantMode::Fp8E4M3;
+        return true;
+    }
+    return false;
+}
+
+inline const char* ep_wire_quant_mode_name(EpWireQuantMode m) {
+    switch (m) {
+        case EpWireQuantMode::Int8: return "int8";
+        case EpWireQuantMode::Fp8E4M3: return "fp8";
+        default: return "none";
+    }
+}
+
+inline EpWireQuantMode ep_wire_quant_from_handshake_flags(uint32_t flags) {
+    switch ((flags & kExpertPoolFlagWireQuantMask) >> kExpertPoolFlagWireQuantShift) {
+        case 1u: return EpWireQuantMode::Int8;
+        case 2u: return EpWireQuantMode::Fp8E4M3;
+        default: return EpWireQuantMode::None;
+    }
+}
+
+inline uint32_t ep_handshake_flags_for_wire_quant(EpWireQuantMode m) {
+    return (static_cast<uint32_t>(m) & 0x3u) << kExpertPoolFlagWireQuantShift;
+}
+
+inline EpWireQuantMode ep_wire_quant_from_rpc_flags(uint32_t opcode) {
+    if ((opcode & kExpertPoolRpcFlagWireQuantFp8) != 0u) return EpWireQuantMode::Fp8E4M3;
+    if ((opcode & kExpertPoolRpcFlagWireQuantInt8) != 0u) return EpWireQuantMode::Int8;
+    return EpWireQuantMode::None;
+}
+
+inline uint32_t ep_rpc_flags_for_wire_quant(EpWireQuantMode m) {
+    switch (m) {
+        case EpWireQuantMode::Int8: return kExpertPoolRpcFlagWireQuantInt8;
+        case EpWireQuantMode::Fp8E4M3: return kExpertPoolRpcFlagWireQuantFp8;
+        default: return 0u;
+    }
+}
+
+inline EpWireQuantMode ep_wire_quant_from_resp_flags(uint32_t reserved) {
+    if ((reserved & kExpertPoolRespFlagWireQuantFp8) != 0u) return EpWireQuantMode::Fp8E4M3;
+    if ((reserved & kExpertPoolRespFlagWireQuantInt8) != 0u) return EpWireQuantMode::Int8;
+    return EpWireQuantMode::None;
+}
+
+inline uint32_t ep_resp_flags_for_wire_quant(EpWireQuantMode m) {
+    switch (m) {
+        case EpWireQuantMode::Int8: return kExpertPoolRespFlagWireQuantInt8;
+        case EpWireQuantMode::Fp8E4M3: return kExpertPoolRespFlagWireQuantFp8;
+        default: return 0u;
+    }
+}
+
+inline EpWireQuantMode ep_negotiate_wire_quant(EpWireQuantMode local, EpWireQuantMode peer) {
+    if (local == EpWireQuantMode::None || peer == EpWireQuantMode::None) {
+        return EpWireQuantMode::None;
+    }
+    if (local == peer) return local;
+    return EpWireQuantMode::Int8;
+}
+
+inline float ep_bf16_to_f32(uint16_t b) {
+    const uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(float));
+    return f;
+}
+
+inline uint16_t ep_f32_to_bf16(float f) {
+    uint32_t u = 0u;
+    std::memcpy(&u, &f, sizeof(float));
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+        return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    }
+    const uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    return static_cast<uint16_t>(u >> 16);
+}
+
+inline float ep_fp8_e4m3_to_f32(uint8_t b) {
+    const uint8_t sign = (b >> 7) & 1u;
+    const uint8_t exp = (b >> 3) & 0xFu;
+    const uint8_t mant = b & 0x7u;
+    if (exp == 0xFu && mant == 0x7u) return 0.0f;
+    float val = 0.0f;
+    if (exp == 0u) {
+        val = std::ldexp(static_cast<float>(mant), -9);
+    } else {
+        val = std::ldexp(1.0f + static_cast<float>(mant) * 0.125f, static_cast<int>(exp) - 7);
+    }
+    return sign ? -val : val;
+}
+
+inline uint8_t ep_f32_to_fp8_e4m3(float x) {
+    if (!std::isfinite(x) || x == 0.0f) return 0u;
+    const uint8_t sign = (x < 0.0f) ? 0x80u : 0x00u;
+    float ax = std::fabs(x);
+    if (ax >= 448.0f) return static_cast<uint8_t>(sign | 0x7Eu);
+    if (ax < 0.015625f) {
+        int q = static_cast<int>(std::lrintf(ax * 512.0f));
+        if (q <= 0) return 0u;
+        if (q >= 8) return static_cast<uint8_t>(sign | 0x08u);
+        return static_cast<uint8_t>(sign | static_cast<uint8_t>(q));
+    }
+    int exp = 0;
+    float frac = std::frexp(ax, &exp);
+    int biased_exp = exp - 1 + 7;
+    float scaled_mant = (frac * 2.0f - 1.0f) * 8.0f;
+    int m = static_cast<int>(std::lrintf(scaled_mant));
+    if (m >= 8) {
+        m = 0;
+        ++biased_exp;
+    }
+    if (biased_exp > 15 || (biased_exp == 15 && m >= 7)) {
+        return static_cast<uint8_t>(sign | 0x7Eu);
+    }
+    if (biased_exp <= 0) {
+        return static_cast<uint8_t>(sign | 0x08u);
+    }
+    return static_cast<uint8_t>(sign | (static_cast<uint8_t>(biased_exp) << 3) | static_cast<uint8_t>(m & 0x7));
+}
+
+inline size_t ep_wire_quant_row_bytes(uint32_t hidden_dim, EpWireQuantMode mode) {
+    if (mode == EpWireQuantMode::None) {
+        return static_cast<size_t>(hidden_dim) * sizeof(uint16_t);
+    }
+    return sizeof(float) + static_cast<size_t>(hidden_dim);
+}
+
+inline void ep_quantize_rows_bf16(
+    const uint16_t* src, size_t num_rows, uint32_t hidden_dim, EpWireQuantMode mode, std::vector<uint8_t>& out) {
+    if (mode == EpWireQuantMode::None) {
+        const size_t total = num_rows * static_cast<size_t>(hidden_dim) * sizeof(uint16_t);
+        out.resize(total);
+        if (total > 0u) std::memcpy(out.data(), src, total);
+        return;
+    }
+    const size_t row_bytes = sizeof(float) + static_cast<size_t>(hidden_dim);
+    out.resize(num_rows * row_bytes);
+    const float max_q = (mode == EpWireQuantMode::Int8) ? 127.0f : 448.0f;
+    for (size_t r = 0; r < num_rows; ++r) {
+        const uint16_t* row = src + r * static_cast<size_t>(hidden_dim);
+        uint8_t* dst = out.data() + r * row_bytes;
+        float max_abs = 0.0f;
+        for (uint32_t j = 0; j < hidden_dim; ++j) {
+            const float v = ep_bf16_to_f32(row[j]);
+            if (std::isfinite(v)) {
+                const float av = std::fabs(v);
+                if (av > max_abs) max_abs = av;
+            }
+        }
+        const float scale = (max_abs > 0.0f) ? (max_abs / max_q) : 0.0f;
+        const float inv_scale = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+        std::memcpy(dst, &scale, sizeof(float));
+        uint8_t* qdst = dst + sizeof(float);
+        if (mode == EpWireQuantMode::Int8) {
+            for (uint32_t j = 0; j < hidden_dim; ++j) {
+                const float raw_v = ep_bf16_to_f32(row[j]);
+                const float v = std::isfinite(raw_v) ? (raw_v * inv_scale) : 0.0f;
+                const int qi = std::clamp(static_cast<int>(std::lrintf(v)), -127, 127);
+                qdst[j] = static_cast<uint8_t>(static_cast<int8_t>(qi));
+            }
+        } else {
+            for (uint32_t j = 0; j < hidden_dim; ++j) {
+                const float raw_v = ep_bf16_to_f32(row[j]);
+                const float v = std::isfinite(raw_v) ? (raw_v * inv_scale) : 0.0f;
+                qdst[j] = ep_f32_to_fp8_e4m3(v);
+            }
+        }
+    }
+}
+
+inline bool ep_dequantize_rows_bf16(
+    const uint8_t* src, size_t src_bytes, size_t num_rows, uint32_t hidden_dim, EpWireQuantMode mode, uint16_t* dst) {
+    if (!src || !dst) return false;
+    if (mode == EpWireQuantMode::None) {
+        const size_t need = num_rows * static_cast<size_t>(hidden_dim) * sizeof(uint16_t);
+        if (src_bytes != need) return false;
+        if (need > 0u) std::memcpy(dst, src, need);
+        return true;
+    }
+    const size_t row_bytes = sizeof(float) + static_cast<size_t>(hidden_dim);
+    if (src_bytes != num_rows * row_bytes) return false;
+    for (size_t r = 0; r < num_rows; ++r) {
+        const uint8_t* rsrc = src + r * row_bytes;
+        uint16_t* rdst = dst + r * static_cast<size_t>(hidden_dim);
+        float scale = 0.0f;
+        std::memcpy(&scale, rsrc, sizeof(float));
+        if (!std::isfinite(scale) || scale < 0.0f) scale = 0.0f;
+        const uint8_t* qsrc = rsrc + sizeof(float);
+        if (mode == EpWireQuantMode::Int8) {
+            for (uint32_t j = 0; j < hidden_dim; ++j) {
+                rdst[j] = ep_f32_to_bf16(static_cast<float>(static_cast<int8_t>(qsrc[j])) * scale);
+            }
+        } else {
+            for (uint32_t j = 0; j < hidden_dim; ++j) {
+                rdst[j] = ep_f32_to_bf16(ep_fp8_e4m3_to_f32(qsrc[j]) * scale);
+            }
+        }
+    }
+    return true;
+}
+
+struct EpUdpFecShardHeader {
+    uint32_t magic = kEpUdpFecMagic;
+    uint64_t frame_seq = 0;
+    uint32_t total_payload_bytes = 0;
+    uint16_t msg_type = 0;
+    uint16_t shard_index = 0;
+    uint16_t num_data_shards = 0;
+    uint16_t shard_payload_bytes = 0;
+    uint32_t payload_crc32 = 0;
+};
+static_assert(sizeof(EpUdpFecShardHeader) == 32, "EpUdpFecShardHeader must be 32 bytes");
+
+inline uint32_t ep_crc32(const uint8_t* data, size_t len) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= static_cast<uint32_t>(data[i]);
+        for (int b = 0; b < 8; ++b) {
+            const uint32_t mask = static_cast<uint32_t>(-static_cast<int32_t>(crc & 1u));
+            crc = (crc >> 1) ^ (0xEDB88320u & mask);
+        }
+    }
+    return ~crc;
+}
+
+inline bool ep_udp_fec_encode(
+    uint64_t frame_seq, uint16_t msg_type, const void* payload, size_t payload_bytes,
+    std::vector<std::vector<uint8_t>>& out_packets) {
+    out_packets.clear();
+    if (!payload || payload_bytes == 0u ||
+        payload_bytes > static_cast<size_t>(kEpUdpFecMaxDataShards) * static_cast<size_t>(kEpUdpFecShardBytes)) {
+        return false;
+    }
+    const auto* src = static_cast<const uint8_t*>(payload);
+    const uint16_t k = static_cast<uint16_t>((payload_bytes + kEpUdpFecShardBytes - 1u) / kEpUdpFecShardBytes);
+    const uint16_t shard_len = static_cast<uint16_t>((payload_bytes + k - 1u) / k);
+    const uint32_t crc = ep_crc32(src, payload_bytes);
+
+    out_packets.resize(static_cast<size_t>(k) + 1u);
+    std::vector<uint8_t> parity(shard_len, 0u);
+    for (uint16_t s = 0; s < k; ++s) {
+        auto& pkt = out_packets[s];
+        pkt.assign(sizeof(EpUdpFecShardHeader) + shard_len, 0u);
+        EpUdpFecShardHeader hdr{};
+        hdr.magic = kEpUdpFecMagic;
+        hdr.frame_seq = frame_seq;
+        hdr.total_payload_bytes = static_cast<uint32_t>(payload_bytes);
+        hdr.msg_type = msg_type;
+        hdr.shard_index = s;
+        hdr.num_data_shards = k;
+        hdr.shard_payload_bytes = shard_len;
+        hdr.payload_crc32 = crc;
+        std::memcpy(pkt.data(), &hdr, sizeof(hdr));
+        const size_t offset = static_cast<size_t>(s) * static_cast<size_t>(shard_len);
+        const size_t avail = (offset < payload_bytes) ? std::min<size_t>(shard_len, payload_bytes - offset) : 0u;
+        uint8_t* dst = pkt.data() + sizeof(hdr);
+        if (avail > 0u) {
+            std::memcpy(dst, src + offset, avail);
+        }
+        for (uint16_t j = 0; j < shard_len; ++j) {
+            parity[j] ^= dst[j];
+        }
+    }
+    auto& ppkt = out_packets[k];
+    ppkt.resize(sizeof(EpUdpFecShardHeader) + shard_len);
+    EpUdpFecShardHeader phdr{};
+    phdr.magic = kEpUdpFecMagic;
+    phdr.frame_seq = frame_seq;
+    phdr.total_payload_bytes = static_cast<uint32_t>(payload_bytes);
+    phdr.msg_type = msg_type;
+    phdr.shard_index = k;
+    phdr.num_data_shards = k;
+    phdr.shard_payload_bytes = shard_len;
+    phdr.payload_crc32 = crc;
+    std::memcpy(ppkt.data(), &phdr, sizeof(phdr));
+    std::memcpy(ppkt.data() + sizeof(phdr), parity.data(), shard_len);
+    return true;
+}
+
+struct EpUdpFecFrame {
+    uint64_t frame_seq = 0;
+    uint16_t msg_type = 0;
+    std::vector<uint8_t> payload;
+};
+
+class EpUdpFecReassembler {
+public:
+    explicit EpUdpFecReassembler(size_t max_inflight = 16u)
+        : slots_(std::max<size_t>(1u, max_inflight)) {}
+
+    bool ingest_packet(
+        const uint8_t* pkt,
+        size_t pkt_len,
+        EpUdpFecFrame& out_frame,
+        bool& out_recovered_via_parity,
+        uint64_t sender_tag = 0u) {
+        out_recovered_via_parity = false;
+        if (!pkt || pkt_len < sizeof(EpUdpFecShardHeader)) return false;
+        EpUdpFecShardHeader hdr{};
+        std::memcpy(&hdr, pkt, sizeof(hdr));
+        if (hdr.magic != kEpUdpFecMagic || hdr.num_data_shards == 0u ||
+            hdr.num_data_shards > kEpUdpFecMaxDataShards ||
+            hdr.shard_index > hdr.num_data_shards ||
+            hdr.shard_payload_bytes == 0u ||
+            hdr.shard_payload_bytes > kEpUdpFecShardBytes ||
+            pkt_len != sizeof(EpUdpFecShardHeader) + hdr.shard_payload_bytes ||
+            hdr.total_payload_bytes == 0u ||
+            hdr.total_payload_bytes > static_cast<uint32_t>(hdr.num_data_shards) * static_cast<uint32_t>(hdr.shard_payload_bytes)) {
+            return false;
+        }
+
+        Slot* slot = find_or_alloc_slot(hdr, sender_tag);
+        if (!slot) return false;
+        if (slot->num_data_shards != hdr.num_data_shards ||
+            slot->shard_payload_bytes != hdr.shard_payload_bytes ||
+            slot->total_payload_bytes != hdr.total_payload_bytes ||
+            slot->payload_crc32 != hdr.payload_crc32 ||
+            slot->msg_type != hdr.msg_type) {
+            return false;
+        }
+        if (slot->present[hdr.shard_index]) return false;
+
+        slot->present[hdr.shard_index] = 1u;
+        std::memcpy(slot->shards[hdr.shard_index].data(), pkt + sizeof(hdr), hdr.shard_payload_bytes);
+        ++slot->received_count;
+        if (slot->received_count < slot->num_data_shards) {
+            return false;
+        }
+
+        uint16_t missing_data = slot->num_data_shards;
+        uint16_t missing_count = 0u;
+        for (uint16_t i = 0; i < slot->num_data_shards; ++i) {
+            if (!slot->present[i]) {
+                missing_data = i;
+                ++missing_count;
+            }
+        }
+        if (missing_count > 1u) return false;
+        if (missing_count == 1u) {
+            if (!slot->present[slot->num_data_shards]) return false;
+            auto& dst = slot->shards[missing_data];
+            const auto& parity = slot->shards[slot->num_data_shards];
+            std::memcpy(dst.data(), parity.data(), slot->shard_payload_bytes);
+            for (uint16_t i = 0; i < slot->num_data_shards; ++i) {
+                if (i == missing_data) continue;
+                const auto& sh = slot->shards[i];
+                for (uint16_t j = 0; j < slot->shard_payload_bytes; ++j) {
+                    dst[j] ^= sh[j];
+                }
+            }
+            out_recovered_via_parity = true;
+        }
+
+        std::vector<uint8_t> assembled;
+        assembled.reserve(static_cast<size_t>(slot->num_data_shards) * static_cast<size_t>(slot->shard_payload_bytes));
+        for (uint16_t i = 0; i < slot->num_data_shards; ++i) {
+            assembled.insert(assembled.end(), slot->shards[i].begin(), slot->shards[i].end());
+        }
+        assembled.resize(slot->total_payload_bytes);
+        if (ep_crc32(assembled.data(), assembled.size()) != slot->payload_crc32) {
+            slot->active = false;
+            out_recovered_via_parity = false;
+            return false;
+        }
+
+        out_frame.frame_seq = slot->frame_seq;
+        out_frame.msg_type = slot->msg_type;
+        out_frame.payload = std::move(assembled);
+        slot->active = false;
+        return true;
+    }
+
+    void clear() {
+        for (auto& s : slots_) s.active = false;
+    }
+
+private:
+    struct Slot {
+        bool active = false;
+        uint64_t age = 0;
+        uint64_t sender_tag = 0;
+        uint64_t frame_seq = 0;
+        uint32_t total_payload_bytes = 0;
+        uint32_t payload_crc32 = 0;
+        uint16_t msg_type = 0;
+        uint16_t num_data_shards = 0;
+        uint16_t shard_payload_bytes = 0;
+        uint16_t received_count = 0;
+        std::vector<uint8_t> present;
+        std::vector<std::vector<uint8_t>> shards;
+    };
+
+    Slot* find_or_alloc_slot(const EpUdpFecShardHeader& hdr, uint64_t sender_tag) {
+        Slot* victim = nullptr;
+        for (auto& s : slots_) {
+            if (s.active && s.sender_tag == sender_tag && s.frame_seq == hdr.frame_seq && s.msg_type == hdr.msg_type) {
+                s.age = ++clock_;
+                return &s;
+            }
+            if (!s.active) {
+                victim = &s;
+            } else if (!victim || (victim->active && s.age < victim->age)) {
+                victim = &s;
+            }
+        }
+        if (!victim) return nullptr;
+        victim->active = true;
+        victim->age = ++clock_;
+        victim->sender_tag = sender_tag;
+        victim->frame_seq = hdr.frame_seq;
+        victim->total_payload_bytes = hdr.total_payload_bytes;
+        victim->payload_crc32 = hdr.payload_crc32;
+        victim->msg_type = hdr.msg_type;
+        victim->num_data_shards = hdr.num_data_shards;
+        victim->shard_payload_bytes = hdr.shard_payload_bytes;
+        victim->received_count = 0u;
+        const size_t total_shards = static_cast<size_t>(hdr.num_data_shards) + 1u;
+        victim->present.assign(total_shards, 0u);
+        victim->shards.assign(total_shards, std::vector<uint8_t>(hdr.shard_payload_bytes, 0u));
+        return victim;
+    }
+
+    std::vector<Slot> slots_;
+    uint64_t clock_ = 0;
+};
 
 inline int effective_expert_pool_deadline_ms(int base_ms, int T) {
     const int clamped_base = std::max(1, base_ms);
@@ -190,6 +655,18 @@ struct ExpertPoolClusterTotals {
     uint64_t reconnects = 0;
     uint64_t late_replies_dropped = 0;
     double exposed_wait_ms_ema = 0.0;
+    std::string wire_quant_mode = "none";
+    uint64_t wire_bytes_raw = 0;
+    uint64_t wire_bytes_sent = 0;
+    uint64_t udp_fec_frames_sent = 0;
+    uint64_t udp_fec_frames_recv = 0;
+    uint64_t udp_fec_recoveries = 0;
+    uint64_t udp_fec_tcp_fallbacks = 0;
+    uint64_t hedge_sends = 0;
+    uint64_t hedge_wins = 0;
+    uint64_t hedge_dedup_drops = 0;
+    double primary_rtt_ema_ms = 0.0;
+    double hedge_rtt_ema_ms = 0.0;
 };
 
 struct ExpertPoolTelemetrySnapshot {
@@ -522,6 +999,10 @@ struct ExpertPoolServerConfig {
     float bw_gbps = 0.0f;
     uint32_t max_chunk = 0;
     bool standby_mode = false;
+    EpWireQuantMode wire_quant_mode = EpWireQuantMode::None;
+    bool udp_fec_enabled = false;
+    int udp_port_offset = kEpUdpFecDefaultPortOffset;
+    uint32_t udp_fec_max_payload_bytes = kEpUdpFecDefaultMaxPayloadBytes;
     ExpertPoolAssignFn assign_layers_fn;
     std::function<void(uint64_t& used_bytes, uint64_t& total_bytes)> gpu_mem_sampler;
 };
@@ -536,6 +1017,13 @@ struct ExpertPoolClientConfig {
     int connect_timeout_ms = 1000;
     int reconnect_initial_ms = 50;
     int reconnect_max_ms = 2000;
+    EpWireQuantMode wire_quant_mode = EpWireQuantMode::None;
+    bool udp_fec_enabled = false;
+    int udp_port_offset = kEpUdpFecDefaultPortOffset;
+    uint32_t udp_fec_max_payload_bytes = kEpUdpFecDefaultMaxPayloadBytes;
+    int udp_fec_timeout_ms = 8;
+    int udp_fec_drop_shard_mask_for_test = 0;
+    std::vector<std::string> hedge_peers;
 };
 
 using ExpertPoolEvalFn = std::function<bool(
@@ -939,7 +1427,185 @@ inline socket_t connect_tcp_with_timeout(
     return out_fd;
 }
 
+inline void set_udp_nonblock(socket_t fd) {
+#ifdef _WIN32
+    u_long nb = 1;
+    ::ioctlsocket(fd, FIONBIO, &nb);
+#else
+    int fl = ::fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) {
+        (void)::fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    }
+#endif
 }
+
+}
+
+inline bool parse_ep_hedge_peers(const std::string& spec, std::vector<std::string>& out) {
+    out.clear();
+    if (spec.empty()) return false;
+    size_t pos = 0;
+    while (pos <= spec.size()) {
+        size_t comma = spec.find(',', pos);
+        std::string item = (comma == std::string::npos) ? spec.substr(pos) : spec.substr(pos, comma - pos);
+        size_t s = 0;
+        while (s < item.size() && (item[s] == ' ' || item[s] == '\t')) ++s;
+        size_t e = item.size();
+        while (e > s && (item[e - 1] == ' ' || item[e - 1] == '\t')) --e;
+        item = item.substr(s, e - s);
+        if (item.empty()) return false;
+        std::string host;
+        uint16_t port = 0;
+        if (!expert_pool_detail::parse_host_port(item, host, port)) return false;
+        out.push_back(item);
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    return !out.empty();
+}
+
+class EpSeqDedupCache {
+public:
+    static constexpr size_t kDefaultMaxBytes = 32ULL * 1024ULL * 1024ULL;
+
+    struct Key {
+        uint32_t peer_ip = 0;
+        uint16_t session_id = 0;
+        uint64_t seq_id = 0;
+        bool operator==(const Key& o) const {
+            return peer_ip == o.peer_ip && session_id == o.session_id && seq_id == o.seq_id;
+        }
+    };
+
+    struct KeyHash {
+        size_t operator()(const Key& k) const {
+            uint64_t h = k.seq_id;
+            h ^= (static_cast<uint64_t>(k.session_id) * 0x9E3779B97F4A7C15ULL);
+            h ^= (static_cast<uint64_t>(k.peer_ip) * 0xBF58476D1CE4E5B9ULL);
+            return std::hash<uint64_t>{}(h);
+        }
+    };
+
+    struct Entry {
+        bool ready = false;
+        int32_t layer_idx = 0;
+        uint32_t T = 0;
+        uint32_t K = 0;
+        size_t bytes = 0;
+        ExpertPoolStatus status = ExpertPoolStatus::Ok;
+        std::vector<uint16_t> out_bf16;
+    };
+
+    explicit EpSeqDedupCache(size_t capacity = 1024u, size_t max_bytes = kDefaultMaxBytes)
+        : cap_(std::max<size_t>(1u, capacity)), max_bytes_(std::max<size_t>(4096u, max_bytes)) {}
+
+    bool begin_or_wait(
+        const Key& key,
+        int32_t layer_idx,
+        uint32_t T,
+        uint32_t K,
+        ExpertPoolStatus& out_status,
+        std::vector<uint16_t>& out_bf16,
+        bool& is_leader) {
+        std::unique_lock<std::mutex> lk(mu_);
+        auto it = map_.find(key);
+        if (it != map_.end()) {
+            auto entry = it->second;
+            if (entry->layer_idx == layer_idx && entry->T == T && entry->K == K) {
+                dedup_hits_.fetch_add(1u, std::memory_order_relaxed);
+                cv_.wait(lk, [&]() { return entry->ready || stopped_; });
+                if (!entry->ready) return false;
+                out_status = entry->status;
+                out_bf16 = entry->out_bf16;
+                is_leader = false;
+                return true;
+            }
+        }
+        evict_locked(0u);
+        auto entry = std::make_shared<Entry>();
+        entry->layer_idx = layer_idx;
+        entry->T = T;
+        entry->K = K;
+        map_[key] = entry;
+        order_.push_back(key);
+        is_leader = true;
+        return true;
+    }
+
+    void finish(const Key& key, ExpertPoolStatus status, const std::vector<uint16_t>& out_bf16) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = map_.find(key);
+            if (it != map_.end()) {
+                const size_t entry_bytes = out_bf16.size() * sizeof(uint16_t);
+                it->second->status = status;
+                it->second->out_bf16 = out_bf16;
+                it->second->bytes = entry_bytes;
+                it->second->ready = true;
+                cached_bytes_ += entry_bytes;
+                if (entry_bytes > max_bytes_) {
+                    cached_bytes_ -= entry_bytes;
+                    map_.erase(it);
+                } else {
+                    evict_locked(0u);
+                }
+            }
+        }
+        cv_.notify_all();
+    }
+
+    void reset_for_start() {
+        std::lock_guard<std::mutex> lk(mu_);
+        stopped_ = false;
+        map_.clear();
+        order_.clear();
+        cached_bytes_ = 0u;
+    }
+
+    void notify_stop() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stopped_ = true;
+        }
+        cv_.notify_all();
+    }
+
+    uint64_t dedup_hits() const {
+        return dedup_hits_.load(std::memory_order_relaxed);
+    }
+
+private:
+    void evict_locked(size_t extra_bytes) {
+        while (!order_.empty() && (order_.size() >= cap_ || cached_bytes_ + extra_bytes > max_bytes_)) {
+            const Key oldest = order_.front();
+            auto oit = map_.find(oldest);
+            if (oit == map_.end()) {
+                order_.pop_front();
+                continue;
+            }
+            if (!oit->second->ready) {
+                break;
+            }
+            if (cached_bytes_ >= oit->second->bytes) {
+                cached_bytes_ -= oit->second->bytes;
+            } else {
+                cached_bytes_ = 0u;
+            }
+            order_.pop_front();
+            map_.erase(oit);
+        }
+    }
+
+    size_t cap_;
+    size_t max_bytes_;
+    size_t cached_bytes_ = 0u;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    bool stopped_ = false;
+    std::unordered_map<Key, std::shared_ptr<Entry>, KeyHash> map_;
+    std::deque<Key> order_;
+    std::atomic<uint64_t> dedup_hits_{0};
+};
 
 class ExpertPoolServer {
 public:
@@ -1018,15 +1684,28 @@ public:
         }
 
         listen_fd_ = lfd;
+        dedup_cache_.reset_for_start();
+        if (cfg_.udp_fec_enabled) {
+            const uint16_t tcp_port = bound_port_.load(std::memory_order_acquire);
+            const uint16_t desired_udp_port = (cfg_.port > 0u && cfg_.udp_port_offset > 0 &&
+                static_cast<uint32_t>(tcp_port) + static_cast<uint32_t>(cfg_.udp_port_offset) <= 65535u)
+                ? static_cast<uint16_t>(tcp_port + static_cast<uint16_t>(cfg_.udp_port_offset))
+                : static_cast<uint16_t>(0u);
+            bind_udp_socket(desired_udp_port);
+        }
         stop_flag_.store(false, std::memory_order_release);
         running_.store(true, std::memory_order_release);
         accept_thread_ = std::thread([this]() { accept_loop(); });
+        if (udp_fd_ != kInvalidSocket) {
+            udp_thread_ = std::thread([this]() { udp_worker_loop(); });
+        }
         return true;
     }
 
     void stop() {
         bool was_running = running_.exchange(false, std::memory_order_acq_rel);
         stop_flag_.store(true, std::memory_order_release);
+        dedup_cache_.notify_stop();
         if (listen_fd_ != kInvalidSocket) {
             expert_pool_detail::shutdown_only(listen_fd_);
         }
@@ -1039,9 +1718,17 @@ public:
         if (accept_thread_.joinable()) {
             accept_thread_.join();
         }
+        if (udp_thread_.joinable()) {
+            udp_thread_.join();
+        }
         if (listen_fd_ != kInvalidSocket) {
             ink::win32::close_socket(listen_fd_);
             listen_fd_ = kInvalidSocket;
+        }
+        if (udp_fd_ != kInvalidSocket) {
+            ink::win32::close_socket(udp_fd_);
+            udp_fd_ = kInvalidSocket;
+            bound_udp_port_.store(0u, std::memory_order_release);
         }
         std::vector<ClientWorker> workers;
         {
@@ -1052,6 +1739,10 @@ public:
         for (auto& cw : workers) {
             if (cw.thread.joinable()) cw.thread.join();
         }
+        {
+            std::lock_guard<std::mutex> lk(allowed_ips_mu_);
+            allowed_peer_ips_.clear();
+        }
         (void)was_running;
     }
 
@@ -1059,8 +1750,20 @@ public:
         return bound_port_.load(std::memory_order_acquire);
     }
 
+    uint16_t bound_udp_port() const {
+        return bound_udp_port_.load(std::memory_order_acquire);
+    }
+
     bool is_running() const {
         return running_.load(std::memory_order_acquire);
+    }
+
+    uint64_t dedup_hits() const {
+        return dedup_cache_.dedup_hits();
+    }
+
+    void set_udp_drop_shard_mask_for_test(int mask) {
+        udp_drop_shard_mask_for_test_.store(mask, std::memory_order_release);
     }
 
 private:
@@ -1072,10 +1775,13 @@ private:
     ExpertPoolServerConfig cfg_;
     ExpertPoolEvalFn eval_fn_;
     socket_t listen_fd_ = kInvalidSocket;
+    socket_t udp_fd_ = kInvalidSocket;
     std::atomic<uint16_t> bound_port_{0};
+    std::atomic<uint16_t> bound_udp_port_{0};
     std::atomic<bool> running_{false};
     std::atomic<bool> stop_flag_{false};
     std::thread accept_thread_;
+    std::thread udp_thread_;
     std::mutex clients_mu_;
     std::vector<socket_t> active_client_fds_;
     std::vector<ClientWorker> client_workers_;
@@ -1083,6 +1789,245 @@ private:
     bool is_standby_ = false;
     int32_t active_layer_start_ = 0;
     int32_t active_layer_end_ = -1;
+    std::mutex allowed_ips_mu_;
+    std::unordered_map<uint32_t, int> allowed_peer_ips_;
+    EpSeqDedupCache dedup_cache_{1024u};
+    std::atomic<int> udp_drop_shard_mask_for_test_{0};
+
+    void bind_udp_socket(uint16_t desired_port) {
+        socket_t ufd = ::socket(AF_INET, SOCK_DGRAM, 0);
+        if (ufd == kInvalidSocket) return;
+        int one = 1;
+        ::setsockopt(ufd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof(one));
+        sockaddr_in uaddr{};
+        uaddr.sin_family = AF_INET;
+        uaddr.sin_port = htons(desired_port);
+        if (cfg_.bind_host.empty() || cfg_.bind_host == "0.0.0.0") {
+            uaddr.sin_addr.s_addr = INADDR_ANY;
+        } else if (::inet_pton(AF_INET, cfg_.bind_host.c_str(), &uaddr.sin_addr) != 1) {
+            ink::win32::close_socket(ufd);
+            return;
+        }
+        if (::bind(ufd, reinterpret_cast<sockaddr*>(&uaddr), sizeof(uaddr)) != 0) {
+            if (desired_port != 0u) {
+                uaddr.sin_port = htons(0u);
+                if (::bind(ufd, reinterpret_cast<sockaddr*>(&uaddr), sizeof(uaddr)) != 0) {
+                    ink::win32::close_socket(ufd);
+                    return;
+                }
+            } else {
+                ink::win32::close_socket(ufd);
+                return;
+            }
+        }
+        sockaddr_in ubound{};
+        socklen_t ublen = sizeof(ubound);
+        if (::getsockname(ufd, reinterpret_cast<sockaddr*>(&ubound), &ublen) != 0) {
+            ink::win32::close_socket(ufd);
+            return;
+        }
+        expert_pool_detail::set_udp_nonblock(ufd);
+        udp_fd_ = ufd;
+        bound_udp_port_.store(ntohs(ubound.sin_port), std::memory_order_release);
+    }
+
+    void register_peer_ip(uint32_t ip) {
+        if (ip == 0u) return;
+        std::lock_guard<std::mutex> lk(allowed_ips_mu_);
+        allowed_peer_ips_[ip] += 1;
+    }
+
+    void unregister_peer_ip(uint32_t ip) {
+        if (ip == 0u) return;
+        std::lock_guard<std::mutex> lk(allowed_ips_mu_);
+        auto it = allowed_peer_ips_.find(ip);
+        if (it != allowed_peer_ips_.end()) {
+            if (it->second <= 1) allowed_peer_ips_.erase(it);
+            else it->second -= 1;
+        }
+    }
+
+    bool is_peer_ip_allowed(uint32_t ip) {
+        std::lock_guard<std::mutex> lk(allowed_ips_mu_);
+        auto it = allowed_peer_ips_.find(ip);
+        return it != allowed_peer_ips_.end() && it->second > 0;
+    }
+
+    ExpertPoolStatus run_eval_with_dedup(
+        uint32_t peer_ip,
+        const ExpertPoolRpcRequestHeader& req,
+        const std::vector<uint16_t>& act_buf,
+        const std::vector<int32_t>& ids_buf,
+        const std::vector<float>& wts_buf,
+        std::vector<uint16_t>& out_buf) {
+        if (req.weight_digest_tag != cfg_.weight_digest_u64) {
+            return ExpertPoolStatus::DigestMismatch;
+        }
+        int32_t cur_ls = 0;
+        int32_t cur_le = -1;
+        {
+            std::lock_guard<std::mutex> alk(assign_mu_);
+            cur_ls = active_layer_start_;
+            cur_le = active_layer_end_;
+        }
+        if (cfg_.max_chunk > 0u && req.T > cfg_.max_chunk) {
+            return ExpertPoolStatus::InvalidRequest;
+        }
+        if (req.layer_idx < cur_ls || req.layer_idx > cur_le) {
+            return ExpertPoolStatus::LayerOutOfRange;
+        }
+        for (int32_t eid : ids_buf) {
+            if (eid < 0 || static_cast<uint32_t>(eid) >= cfg_.num_experts) {
+                return ExpertPoolStatus::InvalidRequest;
+            }
+        }
+
+        const uint16_t session_id = static_cast<uint16_t>((req.opcode >> kExpertPoolRpcSessionShift) & 0xFFFFu);
+        const size_t act_elems = static_cast<size_t>(req.T) * static_cast<size_t>(cfg_.hidden_dim);
+        if (session_id != 0u) {
+            const EpSeqDedupCache::Key dkey{peer_ip, session_id, req.request_seq};
+            ExpertPoolStatus cached_status = ExpertPoolStatus::Ok;
+            bool is_leader = false;
+            if (!dedup_cache_.begin_or_wait(dkey, req.layer_idx, req.T, req.K, cached_status, out_buf, is_leader)) {
+                return ExpertPoolStatus::BackendError;
+            }
+            if (!is_leader) {
+                return cached_status;
+            }
+            out_buf.resize(act_elems);
+            bool ok = eval_fn_(
+                req.layer_idx,
+                static_cast<int>(req.T),
+                static_cast<int>(req.K),
+                act_buf.data(),
+                ids_buf.data(),
+                wts_buf.data(),
+                out_buf.data());
+            ExpertPoolStatus st = ok ? ExpertPoolStatus::Ok : ExpertPoolStatus::BackendError;
+            dedup_cache_.finish(dkey, st, out_buf);
+            return st;
+        }
+
+        out_buf.resize(act_elems);
+        bool ok = eval_fn_(
+            req.layer_idx,
+            static_cast<int>(req.T),
+            static_cast<int>(req.K),
+            act_buf.data(),
+            ids_buf.data(),
+            wts_buf.data(),
+            out_buf.data());
+        return ok ? ExpertPoolStatus::Ok : ExpertPoolStatus::BackendError;
+    }
+
+    void udp_worker_loop() {
+        EpUdpFecReassembler reasm(32u);
+        uint8_t pkt_buf[sizeof(EpUdpFecShardHeader) + kEpUdpFecShardBytes + 64u];
+        std::vector<uint16_t> act_buf;
+        std::vector<int32_t> ids_buf;
+        std::vector<float> wts_buf;
+        std::vector<uint16_t> out_buf;
+        std::vector<uint8_t> out_wire;
+        std::vector<uint8_t> resp_payload;
+        std::vector<std::vector<uint8_t>> out_pkts;
+
+        while (!stop_flag_.load(std::memory_order_acquire)) {
+            pollfd pfd{};
+            pfd.fd = udp_fd_;
+            pfd.events = POLLIN;
+#ifdef _WIN32
+            int pr = ::WSAPoll(&pfd, 1, 25);
+#else
+            int pr = ::poll(&pfd, 1, 25);
+#endif
+            if (pr <= 0) continue;
+            if (pfd.revents & (POLLERR | POLLNVAL)) break;
+
+            while (!stop_flag_.load(std::memory_order_acquire)) {
+                sockaddr_in from{};
+                socklen_t from_len = sizeof(from);
+                auto r = ::recvfrom(
+                    udp_fd_, reinterpret_cast<char*>(pkt_buf), sizeof(pkt_buf), 0,
+                    reinterpret_cast<sockaddr*>(&from), &from_len);
+                if (r <= 0) break;
+                if (!is_peer_ip_allowed(from.sin_addr.s_addr)) continue;
+
+                const uint64_t sender_tag =
+                    (static_cast<uint64_t>(from.sin_addr.s_addr) << 16) |
+                    static_cast<uint64_t>(from.sin_port);
+                EpUdpFecFrame frame{};
+                bool recovered = false;
+                if (!reasm.ingest_packet(pkt_buf, static_cast<size_t>(r), frame, recovered, sender_tag)) continue;
+                if (frame.msg_type != kEpUdpFecMsgRequest || frame.payload.size() < sizeof(ExpertPoolRpcRequestHeader)) {
+                    continue;
+                }
+
+                ExpertPoolRpcRequestHeader req{};
+                std::memcpy(&req, frame.payload.data(), sizeof(req));
+                if ((req.opcode & kExpertPoolRpcOpcodeMask) != kExpertPoolRpcOpEval) continue;
+                if (req.T == 0u || req.T > kExpertPoolMaxTokens || req.K == 0u || req.K > kExpertPoolMaxTopK) continue;
+
+                const EpWireQuantMode req_qmode = ep_wire_quant_from_rpc_flags(req.opcode);
+                const size_t act_elems = static_cast<size_t>(req.T) * static_cast<size_t>(cfg_.hidden_dim);
+                const size_t act_wire_bytes = static_cast<size_t>(req.T) * ep_wire_quant_row_bytes(cfg_.hidden_dim, req_qmode);
+                const size_t route_elems = static_cast<size_t>(req.T) * static_cast<size_t>(req.K);
+                const size_t ids_bytes = route_elems * sizeof(int32_t);
+                const size_t wts_bytes = route_elems * sizeof(float);
+                if (frame.payload.size() != sizeof(req) + act_wire_bytes + ids_bytes + wts_bytes) continue;
+
+                const uint8_t* ptr = frame.payload.data() + sizeof(req);
+                act_buf.resize(act_elems);
+                if (!ep_dequantize_rows_bf16(ptr, act_wire_bytes, req.T, cfg_.hidden_dim, req_qmode, act_buf.data())) {
+                    continue;
+                }
+                ptr += act_wire_bytes;
+                ids_buf.resize(route_elems);
+                std::memcpy(ids_buf.data(), ptr, ids_bytes);
+                ptr += ids_bytes;
+                wts_buf.resize(route_elems);
+                std::memcpy(wts_buf.data(), ptr, wts_bytes);
+
+                const ExpertPoolStatus st = run_eval_with_dedup(from.sin_addr.s_addr, req, act_buf, ids_buf, wts_buf, out_buf);
+                ExpertPoolRpcResponseHeader resp{};
+                resp.request_seq = req.request_seq;
+                resp.status = static_cast<uint32_t>(st);
+                resp.T = req.T;
+                resp.hidden_dim = cfg_.hidden_dim;
+                resp.reserved = (st == ExpertPoolStatus::Ok) ? ep_resp_flags_for_wire_quant(req_qmode) : 0u;
+
+                resp_payload.clear();
+                if (st == ExpertPoolStatus::Ok) {
+                    ep_quantize_rows_bf16(out_buf.data(), req.T, cfg_.hidden_dim, req_qmode, out_wire);
+                    resp_payload.resize(sizeof(resp) + out_wire.size());
+                    std::memcpy(resp_payload.data(), &resp, sizeof(resp));
+                    if (!out_wire.empty()) {
+                        std::memcpy(resp_payload.data() + sizeof(resp), out_wire.data(), out_wire.size());
+                    }
+                } else {
+                    resp_payload.resize(sizeof(resp));
+                    std::memcpy(resp_payload.data(), &resp, sizeof(resp));
+                }
+
+                if (resp_payload.size() > cfg_.udp_fec_max_payload_bytes) continue;
+                if (!ep_udp_fec_encode(req.request_seq, kEpUdpFecMsgResponse, resp_payload.data(), resp_payload.size(), out_pkts)) {
+                    continue;
+                }
+                const int drop_mask = udp_drop_shard_mask_for_test_.load(std::memory_order_acquire);
+                for (size_t si = 0; si < out_pkts.size(); ++si) {
+                    if (drop_mask != 0 && si < 31u && ((drop_mask & (1 << si)) != 0)) {
+                        continue;
+                    }
+                    (void)::sendto(
+                        udp_fd_,
+                        reinterpret_cast<const char*>(out_pkts[si].data()),
+                        static_cast<int>(out_pkts[si].size()),
+                        0,
+                        reinterpret_cast<const sockaddr*>(&from),
+                        from_len);
+                }
+            }
+        }
+    }
 
     void reap_finished_clients() {
         std::vector<ClientWorker> finished;
@@ -1158,6 +2103,22 @@ private:
     }
 
     void handle_client(socket_t cfd) {
+        uint32_t peer_ip = 0u;
+        {
+            sockaddr_in paddr{};
+            socklen_t plen = sizeof(paddr);
+            if (::getpeername(cfd, reinterpret_cast<sockaddr*>(&paddr), &plen) == 0 &&
+                paddr.sin_family == AF_INET) {
+                peer_ip = paddr.sin_addr.s_addr;
+                register_peer_ip(peer_ip);
+            }
+        }
+        struct PeerIpGuard {
+            ExpertPoolServer* self;
+            uint32_t ip;
+            ~PeerIpGuard() { self->unregister_peer_ip(ip); }
+        } ip_guard{this, peer_ip};
+
         ExpertPoolHandshake hs{};
         hs.magic = kExpertPoolMagic;
         hs.protocol_version = kExpertPoolProtocolVersion;
@@ -1169,7 +2130,14 @@ private:
             std::lock_guard<std::mutex> alk(assign_mu_);
             hs.layer_start = active_layer_start_;
             hs.layer_end = active_layer_end_;
-            hs.flags = is_standby_ ? kExpertPoolFlagStandby : 0u;
+            hs.flags = (is_standby_ ? kExpertPoolFlagStandby : 0u) |
+                       ep_handshake_flags_for_wire_quant(cfg_.wire_quant_mode) |
+                       kExpertPoolFlagHedgeDedup;
+            const uint16_t uport = bound_udp_port_.load(std::memory_order_acquire);
+            if (cfg_.udp_fec_enabled && uport > 0u) {
+                hs.flags |= kExpertPoolFlagUdpFec;
+                hs.reserved3 = static_cast<uint32_t>(uport);
+            }
         }
         std::snprintf(hs.quant_format, sizeof(hs.quant_format), "%s", cfg_.quant_format.c_str());
         uint64_t mem_used = cfg_.gpu_mem_used_bytes;
@@ -1188,16 +2156,19 @@ private:
             return;
         }
 
+        std::vector<uint8_t> act_wire_buf;
         std::vector<uint16_t> act_buf;
         std::vector<int32_t> ids_buf;
         std::vector<float> wts_buf;
         std::vector<uint16_t> out_buf;
+        std::vector<uint8_t> out_wire_buf;
 
         while (!stop_flag_.load(std::memory_order_acquire)) {
             ExpertPoolRpcRequestHeader req{};
             if (!expert_pool_detail::recv_all_poll(cfd, &req, sizeof(req), &stop_flag_)) break;
 
-            if (req.opcode == kExpertPoolRpcOpAssignLayers) {
+            const uint32_t base_op = req.opcode & kExpertPoolRpcOpcodeMask;
+            if (base_op == kExpertPoolRpcOpAssignLayers) {
                 ExpertPoolAssignLayersPayload payload{};
                 if (!expert_pool_detail::recv_all_poll(cfd, &payload, sizeof(payload), &stop_flag_)) break;
 
@@ -1231,83 +2202,51 @@ private:
                 continue;
             }
 
-            if (req.opcode != kExpertPoolRpcOpEval) {
+            if (base_op != kExpertPoolRpcOpEval) {
                 break;
             }
 
             if (req.T == 0u || req.T > kExpertPoolMaxTokens || req.K == 0u || req.K > kExpertPoolMaxTopK) {
                 break;
             }
+            const EpWireQuantMode req_qmode = ep_wire_quant_from_rpc_flags(req.opcode);
             const size_t act_elems = static_cast<size_t>(req.T) * static_cast<size_t>(cfg_.hidden_dim);
+            const size_t act_wire_bytes = static_cast<size_t>(req.T) * ep_wire_quant_row_bytes(cfg_.hidden_dim, req_qmode);
             const size_t route_elems = static_cast<size_t>(req.T) * static_cast<size_t>(req.K);
             act_buf.resize(act_elems);
             ids_buf.resize(route_elems);
             wts_buf.resize(route_elems);
 
-            if (!expert_pool_detail::recv_all_poll(cfd, act_buf.data(), act_elems * sizeof(uint16_t), &stop_flag_)) break;
-            if (!expert_pool_detail::recv_all_poll(cfd, ids_buf.data(), route_elems * sizeof(int32_t), &stop_flag_)) break;
-            if (!expert_pool_detail::recv_all_poll(cfd, wts_buf.data(), route_elems * sizeof(float), &stop_flag_)) break;
-
-            ExpertPoolRpcResponseHeader resp{};
-            resp.request_seq = req.request_seq;
-            resp.T = req.T;
-            resp.hidden_dim = cfg_.hidden_dim;
-
-            if (req.weight_digest_tag != cfg_.weight_digest_u64) {
-                resp.status = static_cast<uint32_t>(ExpertPoolStatus::DigestMismatch);
-                if (!expert_pool_detail::send_all(cfd, &resp, sizeof(resp), &stop_flag_)) break;
-                continue;
-            }
-            int32_t cur_ls = 0;
-            int32_t cur_le = -1;
-            {
-                std::lock_guard<std::mutex> alk(assign_mu_);
-                cur_ls = active_layer_start_;
-                cur_le = active_layer_end_;
-            }
-            if (cfg_.max_chunk > 0u && req.T > cfg_.max_chunk) {
-                resp.status = static_cast<uint32_t>(ExpertPoolStatus::InvalidRequest);
-                if (!expert_pool_detail::send_all(cfd, &resp, sizeof(resp), &stop_flag_)) break;
-                continue;
-            }
-            if (req.layer_idx < cur_ls || req.layer_idx > cur_le) {
-                resp.status = static_cast<uint32_t>(ExpertPoolStatus::LayerOutOfRange);
-                if (!expert_pool_detail::send_all(cfd, &resp, sizeof(resp), &stop_flag_)) break;
-                continue;
-            }
-
-            bool ids_ok = true;
-            for (int32_t eid : ids_buf) {
-                if (eid < 0 || static_cast<uint32_t>(eid) >= cfg_.num_experts) {
-                    ids_ok = false;
+            if (req_qmode == EpWireQuantMode::None) {
+                if (!expert_pool_detail::recv_all_poll(cfd, act_buf.data(), act_elems * sizeof(uint16_t), &stop_flag_)) break;
+            } else {
+                act_wire_buf.resize(act_wire_bytes);
+                if (!expert_pool_detail::recv_all_poll(cfd, act_wire_buf.data(), act_wire_bytes, &stop_flag_)) break;
+                if (!ep_dequantize_rows_bf16(act_wire_buf.data(), act_wire_bytes, req.T, cfg_.hidden_dim, req_qmode, act_buf.data())) {
                     break;
                 }
             }
-            if (!ids_ok) {
-                resp.status = static_cast<uint32_t>(ExpertPoolStatus::InvalidRequest);
-                if (!expert_pool_detail::send_all(cfd, &resp, sizeof(resp), &stop_flag_)) break;
-                continue;
-            }
+            if (!expert_pool_detail::recv_all_poll(cfd, ids_buf.data(), route_elems * sizeof(int32_t), &stop_flag_)) break;
+            if (!expert_pool_detail::recv_all_poll(cfd, wts_buf.data(), route_elems * sizeof(float), &stop_flag_)) break;
 
-            out_buf.resize(act_elems);
-            bool ok = eval_fn_(
-                req.layer_idx,
-                static_cast<int>(req.T),
-                static_cast<int>(req.K),
-                act_buf.data(),
-                ids_buf.data(),
-                wts_buf.data(),
-                out_buf.data());
+            const ExpertPoolStatus st = run_eval_with_dedup(peer_ip, req, act_buf, ids_buf, wts_buf, out_buf);
 
-            if (!ok) {
-                resp.status = static_cast<uint32_t>(ExpertPoolStatus::BackendError);
-                if (!expert_pool_detail::send_all(cfd, &resp, sizeof(resp), &stop_flag_)) break;
-                continue;
-            }
+            ExpertPoolRpcResponseHeader resp{};
+            resp.request_seq = req.request_seq;
+            resp.status = static_cast<uint32_t>(st);
+            resp.T = req.T;
+            resp.hidden_dim = cfg_.hidden_dim;
+            resp.reserved = (st == ExpertPoolStatus::Ok) ? ep_resp_flags_for_wire_quant(req_qmode) : 0u;
 
-            resp.status = static_cast<uint32_t>(ExpertPoolStatus::Ok);
             if (!expert_pool_detail::send_all(cfd, &resp, sizeof(resp), &stop_flag_)) break;
-            if (!expert_pool_detail::send_all(cfd, out_buf.data(), act_elems * sizeof(uint16_t), &stop_flag_)) break;
+            if (st != ExpertPoolStatus::Ok) continue;
+
+            if (req_qmode == EpWireQuantMode::None) {
+                if (!expert_pool_detail::send_all(cfd, out_buf.data(), act_elems * sizeof(uint16_t), &stop_flag_)) break;
+            } else {
+                ep_quantize_rows_bf16(out_buf.data(), req.T, cfg_.hidden_dim, req_qmode, out_wire_buf);
+                if (!expert_pool_detail::send_all(cfd, out_wire_buf.data(), out_wire_buf.size(), &stop_flag_)) break;
+            }
         }
 
         remove_client_fd(cfd);
@@ -1317,7 +2256,11 @@ private:
 
 class ExpertPoolClient {
 public:
-    explicit ExpertPoolClient(ExpertPoolClientConfig cfg) : cfg_(std::move(cfg)) {}
+    explicit ExpertPoolClient(ExpertPoolClientConfig cfg) : cfg_(std::move(cfg)) {
+        static std::atomic<uint32_t> s_session_counter{0u};
+        const uint32_t c = s_session_counter.fetch_add(1u, std::memory_order_relaxed);
+        session_id_ = static_cast<uint16_t>((c % 65535u) + 1u);
+    }
 
     ~ExpertPoolClient() {
         stop();
@@ -1327,6 +2270,15 @@ public:
     ExpertPoolClient& operator=(const ExpertPoolClient&) = delete;
 
     bool add_peer(const std::string& host_port, bool keep_offline = false) {
+        return add_peer_impl(host_port, keep_offline, false);
+    }
+
+    bool add_hedge_peer(const std::string& host_port, bool keep_offline = false) {
+        return add_peer_impl(host_port, keep_offline, true);
+    }
+
+private:
+    bool add_peer_impl(const std::string& host_port, bool keep_offline, bool is_hedge) {
         std::string host;
         uint16_t port = 0;
         if (!expert_pool_detail::parse_host_port(host_port, host, port)) return false;
@@ -1338,6 +2290,7 @@ public:
             peer->host = host;
             peer->port = port;
             peer->address = host_port;
+            peer->is_hedge = is_hedge;
             peer->fd = kInvalidSocket;
             peer->layer_start = 0;
             peer->layer_end = -1;
@@ -1363,15 +2316,9 @@ public:
         peer->host = host;
         peer->port = port;
         peer->address = host_port;
+        peer->is_hedge = is_hedge;
         peer->fd = fd;
-        peer->layer_start = hs.layer_start;
-        peer->layer_end = hs.layer_end;
-        peer->standby = ((hs.flags & kExpertPoolFlagStandby) != 0u);
-        peer->max_chunk = hs.max_chunk;
-        peer->backend_id = hs.backend_id;
-        peer->gpu_mem_used_bytes = hs.gpu_mem_used_bytes;
-        peer->gpu_mem_total_bytes = hs.gpu_mem_total_bytes;
-        peer->bw_gbps = hs.bw_gbps;
+        apply_handshake_to_peer_locked(peer.get(), hs);
         peer->connected.store(true, std::memory_order_release);
         peer->degraded.store(false, std::memory_order_release);
         peer->consecutive_timeouts.store(0u, std::memory_order_release);
@@ -1384,6 +2331,8 @@ public:
         peer_ptr->worker = std::thread([this, peer_ptr]() { peer_worker_loop(peer_ptr); });
         return true;
     }
+
+public:
 
     size_t peer_count() const {
         std::lock_guard<std::mutex> lk(peers_mu_);
@@ -1413,6 +2362,11 @@ public:
                 ink::win32::close_socket(p->fd);
                 p->fd = kInvalidSocket;
             }
+            if (p->udp_fd != kInvalidSocket) {
+                ink::win32::close_socket(p->udp_fd);
+                p->udp_fd = kInvalidSocket;
+            }
+            p->udp_fec_ready = false;
         }
         {
             std::lock_guard<std::mutex> lk(pending_mu_);
@@ -1454,6 +2408,7 @@ public:
         if (num_layers <= 0) return mask;
         std::lock_guard<std::mutex> lk(peers_mu_);
         for (const auto& p : peers_) {
+            if (p->is_hedge) continue;
             if (!p->connected.load(std::memory_order_acquire)) continue;
             if (p->layer_end < p->layer_start) continue;
             int ls = std::clamp(static_cast<int>(p->layer_start), 0, num_layers - 1);
@@ -1473,12 +2428,17 @@ public:
         uint64_t standby_fixed_reserve_bytes = 0ULL) {
         if (num_layers <= 0) return true;
         std::vector<PeerState*> peer_ptrs;
+        std::vector<PeerState*> standby_hedge_ptrs;
         std::vector<ExpertPoolPeerPlanInput> inputs;
         bool any_standby = false;
         {
             std::lock_guard<std::mutex> lk(peers_mu_);
             for (const auto& p : peers_) {
                 if (!p->connected.load(std::memory_order_acquire)) continue;
+                if (p->is_hedge) {
+                    if (p->standby) standby_hedge_ptrs.push_back(p.get());
+                    continue;
+                }
                 peer_ptrs.push_back(p.get());
                 ExpertPoolPeerPlanInput in{};
                 in.id = p->address;
@@ -1567,6 +2527,74 @@ public:
                 all_ok = false;
             }
         }
+        if (!standby_hedge_ptrs.empty() && !pending_assigns.empty()) {
+            const auto& primary_pa = pending_assigns[0];
+            std::vector<PendingAssign> hedge_assigns;
+            for (PeerState* hp : standby_hedge_ptrs) {
+                bool same_endpoint = false;
+                int32_t target_ls = primary_pa.ls;
+                int32_t target_le = primary_pa.le;
+                for (const auto& pa : pending_assigns) {
+                    if (pa.peer->address == hp->address) {
+                        same_endpoint = true;
+                        target_ls = pa.ls;
+                        target_le = pa.le;
+                        break;
+                    }
+                }
+                if (same_endpoint) {
+                    std::lock_guard<std::mutex> plk(peers_mu_);
+                    hp->layer_start = target_ls;
+                    hp->layer_end = target_le;
+                    hp->standby = (target_le < target_ls);
+                    continue;
+                }
+                const uint64_t seq = next_seq_.fetch_add(1u, std::memory_order_relaxed);
+                auto entry = std::make_shared<PendingRpc>();
+                entry->seq = seq;
+                entry->expected_elems = 0;
+                entry->T = 0;
+                entry->peer = hp;
+                entry->recv_timeout_ms.store(std::max(1000, assign_timeout_ms), std::memory_order_release);
+
+                PeerJob job{};
+                job.seq = seq;
+                job.opcode = kExpertPoolRpcOpAssignLayers;
+                job.assign_start = target_ls;
+                job.assign_end = target_le;
+                job.pending = entry;
+                {
+                    std::lock_guard<std::mutex> lk(pending_mu_);
+                    pending_[seq] = entry;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(hp->mu);
+                    hp->queue.push_back(std::move(job));
+                }
+                hp->cv.notify_one();
+                hedge_assigns.push_back(PendingAssign{hp, seq, target_ls, target_le, entry});
+            }
+            for (auto& ha : hedge_assigns) {
+                bool ok = false;
+                {
+                    std::unique_lock<std::mutex> lk(pending_mu_);
+                    bool finished = pending_cv_.wait_until(lk, deadline, [&]() { return ha.entry->done; });
+                    if (finished) {
+                        ok = ha.entry->ok;
+                        pending_.erase(ha.seq);
+                    } else {
+                        ha.entry->fenced = true;
+                        ok = false;
+                    }
+                }
+                if (ok) {
+                    std::lock_guard<std::mutex> plk(peers_mu_);
+                    ha.peer->layer_start = ha.ls;
+                    ha.peer->layer_end = ha.le;
+                    ha.peer->standby = (ha.le < ha.ls);
+                }
+            }
+        }
         return all_ok;
     }
 
@@ -1586,12 +2614,22 @@ public:
 
         const int64_t now_ms = steady_now_ms();
         PeerState* chosen = nullptr;
+        std::vector<PeerState*> hedges;
         {
             std::lock_guard<std::mutex> lk(peers_mu_);
             for (const auto& p : peers_) {
-                if (peer_accepts_request_locked(p.get(), layer_idx, now_ms, T)) {
+                if (!p->is_hedge && peer_accepts_request_locked(p.get(), layer_idx, now_ms, T)) {
                     chosen = p.get();
                     break;
+                }
+            }
+            for (const auto& p : peers_) {
+                if (p->is_hedge && peer_accepts_request_locked(p.get(), layer_idx, now_ms, T)) {
+                    if (!chosen) {
+                        chosen = p.get();
+                    } else {
+                        hedges.push_back(p.get());
+                    }
                 }
             }
         }
@@ -1607,28 +2645,41 @@ public:
         entry->expected_elems = act_elems;
         entry->T = T;
         entry->peer = chosen;
+        entry->remaining_paths = static_cast<uint32_t>(1u + hedges.size());
+        entry->submit_time = std::chrono::steady_clock::now();
         entry->recv_timeout_ms.store(std::max(2000, est_dl + 500), std::memory_order_release);
-
-        PeerJob job{};
-        job.seq = seq;
-        job.opcode = kExpertPoolRpcOpEval;
-        job.layer_idx = layer_idx;
-        job.T = static_cast<uint32_t>(T);
-        job.K = static_cast<uint32_t>(K);
-        job.act_bf16.assign(act_bf16, act_bf16 + act_elems);
-        job.ids.assign(ids, ids + route_elems);
-        job.weights.assign(weights, weights + route_elems);
-        job.pending = entry;
 
         {
             std::lock_guard<std::mutex> lk(pending_mu_);
             pending_[seq] = entry;
         }
-        {
-            std::lock_guard<std::mutex> lk(chosen->mu);
-            chosen->queue.push_back(std::move(job));
+
+        const bool is_raced = !hedges.empty();
+        auto dispatch_to = [&](PeerState* target, bool is_hedge_send) {
+            PeerJob job{};
+            job.seq = seq;
+            job.opcode = kExpertPoolRpcOpEval;
+            job.layer_idx = layer_idx;
+            job.T = static_cast<uint32_t>(T);
+            job.K = static_cast<uint32_t>(K);
+            job.is_hedge_send = is_hedge_send;
+            job.use_dedup = is_raced;
+            job.act_bf16.assign(act_bf16, act_bf16 + act_elems);
+            job.ids.assign(ids, ids + route_elems);
+            job.weights.assign(weights, weights + route_elems);
+            job.pending = entry;
+            {
+                std::lock_guard<std::mutex> lk(target->mu);
+                target->queue.push_back(std::move(job));
+            }
+            target->cv.notify_one();
+        };
+
+        dispatch_to(chosen, chosen->is_hedge);
+        for (PeerState* hp : hedges) {
+            hedge_sends_.fetch_add(1u, std::memory_order_relaxed);
+            dispatch_to(hp, true);
         }
-        chosen->cv.notify_one();
         return seq;
     }
 
@@ -1641,6 +2692,9 @@ public:
         const auto t0 = std::chrono::steady_clock::now();
 
         std::shared_ptr<PendingRpc> entry;
+        std::vector<uint16_t> result_buf;
+        PeerState* winning_peer = nullptr;
+        bool ok = false;
         {
             std::unique_lock<std::mutex> lk(pending_mu_);
             auto it = pending_.find(seq);
@@ -1662,10 +2716,14 @@ public:
 
             double wait_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - t0).count();
-            update_wait_ema_locked(wait_ms, entry->peer);
+            update_wait_ema_locked(wait_ms, entry->winning_peer ? entry->winning_peer : entry->peer);
 
             if (!finished) {
                 entry->fenced = true;
+                entry->consumed = true;
+                if (entry->remaining_paths == 0u) {
+                    pending_.erase(seq);
+                }
                 if (entry->peer) {
                     uint32_t streak = entry->peer->consecutive_timeouts.fetch_add(1u, std::memory_order_acq_rel) + 1u;
                     if (streak >= kExpertPoolDegradedTimeoutThreshold) {
@@ -1680,8 +2738,15 @@ public:
                 return false;
             }
 
-            pending_.erase(seq);
-            if (!entry->ok || entry->out_bf16.size() != entry->expected_elems) {
+            entry->consumed = true;
+            if (entry->remaining_paths == 0u) {
+                pending_.erase(seq);
+            }
+            ok = entry->ok && entry->out_bf16.size() == entry->expected_elems;
+            winning_peer = entry->winning_peer ? entry->winning_peer : entry->peer;
+            if (ok) {
+                result_buf = std::move(entry->out_bf16);
+            } else {
                 if (entry->peer) {
                     entry->peer->local_fallbacks.fetch_add(1u, std::memory_order_relaxed);
                 }
@@ -1690,11 +2755,11 @@ public:
             }
         }
 
-        std::memcpy(out_bf16, entry->out_bf16.data(), entry->expected_elems * sizeof(uint16_t));
-        if (entry->peer) {
-            entry->peer->consecutive_timeouts.store(0u, std::memory_order_release);
-            entry->peer->degraded.store(false, std::memory_order_release);
-            entry->peer->remote_hits.fetch_add(1u, std::memory_order_relaxed);
+        std::memcpy(out_bf16, result_buf.data(), entry->expected_elems * sizeof(uint16_t));
+        if (winning_peer) {
+            winning_peer->consecutive_timeouts.store(0u, std::memory_order_release);
+            winning_peer->degraded.store(false, std::memory_order_release);
+            winning_peer->remote_hits.fetch_add(1u, std::memory_order_relaxed);
         }
         remote_hits_.fetch_add(1u, std::memory_order_relaxed);
         return true;
@@ -1727,13 +2792,29 @@ public:
             snap.totals.reconnects = reconnects_.load(std::memory_order_relaxed);
             snap.totals.late_replies_dropped = late_replies_dropped_.load(std::memory_order_relaxed);
             snap.totals.exposed_wait_ms_ema = exposed_wait_ms_ema_;
+            snap.totals.wire_bytes_raw = wire_bytes_raw_.load(std::memory_order_relaxed);
+            snap.totals.wire_bytes_sent = wire_bytes_sent_.load(std::memory_order_relaxed);
+            snap.totals.udp_fec_frames_sent = udp_fec_frames_sent_.load(std::memory_order_relaxed);
+            snap.totals.udp_fec_frames_recv = udp_fec_frames_recv_.load(std::memory_order_relaxed);
+            snap.totals.udp_fec_recoveries = udp_fec_recoveries_.load(std::memory_order_relaxed);
+            snap.totals.udp_fec_tcp_fallbacks = udp_fec_tcp_fallbacks_.load(std::memory_order_relaxed);
+            snap.totals.hedge_sends = hedge_sends_.load(std::memory_order_relaxed);
+            snap.totals.hedge_wins = hedge_wins_.load(std::memory_order_relaxed);
+            snap.totals.hedge_dedup_drops = hedge_dedup_drops_.load(std::memory_order_relaxed);
+            snap.totals.primary_rtt_ema_ms = primary_rtt_ema_ms_;
+            snap.totals.hedge_rtt_ema_ms = hedge_rtt_ema_ms_;
+            EpWireQuantMode reported_qmode = EpWireQuantMode::None;
             for (const auto& p : peers_) {
                 ExpertPoolPeerTelemetry pt{};
                 pt.address = p->address;
-                pt.role = "peer";
+                pt.role = p->is_hedge ? "hedge" : "peer";
                 pt.backend_id = p->backend_id;
                 const bool conn = p->connected.load(std::memory_order_acquire);
                 const bool deg = p->degraded.load(std::memory_order_acquire);
+                if (conn && reported_qmode == EpWireQuantMode::None &&
+                    p->negotiated_wire_quant != EpWireQuantMode::None) {
+                    reported_qmode = p->negotiated_wire_quant;
+                }
                 if (!conn) {
                     pt.status = ExpertPoolNodeStatus::Offline;
                     snap.totals.offline_peers += 1u;
@@ -1743,9 +2824,11 @@ public:
                 } else {
                     pt.status = ExpertPoolNodeStatus::Online;
                     snap.totals.online_peers += 1u;
-                    snap.totals.cluster_gpu_mem_used_bytes += p->gpu_mem_used_bytes;
-                    snap.totals.cluster_gpu_mem_total_bytes += p->gpu_mem_total_bytes;
-                    snap.totals.cluster_bw_gbps += p->bw_gbps;
+                    if (!p->is_hedge) {
+                        snap.totals.cluster_gpu_mem_used_bytes += p->gpu_mem_used_bytes;
+                        snap.totals.cluster_gpu_mem_total_bytes += p->gpu_mem_total_bytes;
+                        snap.totals.cluster_bw_gbps += p->bw_gbps;
+                    }
                 }
                 pt.layer_start = p->layer_start;
                 pt.layer_end = p->layer_end;
@@ -1760,6 +2843,7 @@ public:
                 pt.exposed_wait_ms_ema = p->exposed_wait_ms_ema;
                 snap.peers.push_back(std::move(pt));
             }
+            snap.totals.wire_quant_mode = ep_wire_quant_mode_name(reported_qmode);
         }
         return snap;
     }
@@ -1774,10 +2858,14 @@ private:
         size_t expected_elems = 0;
         int T = 0;
         PeerState* peer = nullptr;
+        PeerState* winning_peer = nullptr;
+        uint32_t remaining_paths = 1u;
+        std::chrono::steady_clock::time_point submit_time = std::chrono::steady_clock::now();
         std::atomic<int> recv_timeout_ms{2000};
         bool done = false;
         bool ok = false;
         bool fenced = false;
+        bool consumed = false;
         std::vector<uint16_t> out_bf16;
     };
 
@@ -1789,6 +2877,8 @@ private:
         int32_t assign_end = -1;
         uint32_t T = 0;
         uint32_t K = 0;
+        bool is_hedge_send = false;
+        bool use_dedup = false;
         std::vector<uint16_t> act_bf16;
         std::vector<int32_t> ids;
         std::vector<float> weights;
@@ -1799,6 +2889,7 @@ private:
         std::string host;
         uint16_t port = 0;
         std::string address;
+        bool is_hedge = false;
         int32_t layer_start = 0;
         int32_t layer_end = 0;
         bool standby = false;
@@ -1807,6 +2898,13 @@ private:
         uint64_t gpu_mem_used_bytes = 0;
         uint64_t gpu_mem_total_bytes = 0;
         float bw_gbps = 0.0f;
+        EpWireQuantMode negotiated_wire_quant = EpWireQuantMode::None;
+        bool supports_hedge_dedup = false;
+        bool udp_fec_ready = false;
+        uint16_t peer_udp_port = 0;
+        socket_t udp_fd = kInvalidSocket;
+        sockaddr_in udp_peer_addr{};
+        EpUdpFecReassembler udp_reassembler{16u};
         socket_t fd = kInvalidSocket;
         std::atomic<bool> connected{false};
         std::atomic<bool> degraded{false};
@@ -1840,6 +2938,7 @@ private:
     }
 
     ExpertPoolClientConfig cfg_;
+    uint16_t session_id_ = 1u;
     std::atomic<bool> stop_flag_{false};
     std::atomic<uint64_t> next_seq_{1u};
 
@@ -1851,12 +2950,110 @@ private:
     std::unordered_map<uint64_t, std::shared_ptr<PendingRpc>> pending_;
     double exposed_wait_ms_ema_ = 0.0;
     bool ema_initialized_ = false;
+    double primary_rtt_ema_ms_ = 0.0;
+    bool primary_rtt_initialized_ = false;
+    double hedge_rtt_ema_ms_ = 0.0;
+    bool hedge_rtt_initialized_ = false;
 
     std::atomic<uint64_t> remote_hits_{0};
     std::atomic<uint64_t> local_fallbacks_{0};
     std::atomic<uint64_t> timeouts_{0};
     std::atomic<uint64_t> reconnects_{0};
     std::atomic<uint64_t> late_replies_dropped_{0};
+    std::atomic<uint64_t> wire_bytes_raw_{0};
+    std::atomic<uint64_t> wire_bytes_sent_{0};
+    std::atomic<uint64_t> udp_fec_frames_sent_{0};
+    std::atomic<uint64_t> udp_fec_frames_recv_{0};
+    std::atomic<uint64_t> udp_fec_recoveries_{0};
+    std::atomic<uint64_t> udp_fec_tcp_fallbacks_{0};
+    std::atomic<uint64_t> hedge_sends_{0};
+    std::atomic<uint64_t> hedge_wins_{0};
+    std::atomic<uint64_t> hedge_dedup_drops_{0};
+
+    void close_peer_udp(PeerState* peer) {
+        if (!peer) return;
+        if (peer->udp_fd != kInvalidSocket) {
+            ink::win32::close_socket(peer->udp_fd);
+            peer->udp_fd = kInvalidSocket;
+        }
+        peer->udp_fec_ready = false;
+        peer->peer_udp_port = 0u;
+        peer->udp_reassembler.clear();
+    }
+
+    void init_peer_udp(PeerState* peer, uint16_t udp_port) {
+        close_peer_udp(peer);
+        if (!peer || !cfg_.udp_fec_enabled || udp_port == 0u) return;
+        addrinfo hints{};
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_DGRAM;
+        addrinfo* res = nullptr;
+        const std::string port_s = std::to_string(udp_port);
+        if (::getaddrinfo(peer->host.c_str(), port_s.c_str(), &hints, &res) != 0 || !res) {
+            return;
+        }
+        socket_t ufd = ::socket(AF_INET, SOCK_DGRAM, 0);
+        if (ufd == kInvalidSocket) {
+            ::freeaddrinfo(res);
+            return;
+        }
+        sockaddr_in local_addr{};
+        local_addr.sin_family = AF_INET;
+        local_addr.sin_addr.s_addr = INADDR_ANY;
+        local_addr.sin_port = htons(0u);
+        if (::bind(ufd, reinterpret_cast<sockaddr*>(&local_addr), sizeof(local_addr)) != 0) {
+            ink::win32::close_socket(ufd);
+            ::freeaddrinfo(res);
+            return;
+        }
+        expert_pool_detail::set_udp_nonblock(ufd);
+        std::memcpy(&peer->udp_peer_addr, res->ai_addr, sizeof(sockaddr_in));
+        ::freeaddrinfo(res);
+        peer->udp_fd = ufd;
+        peer->peer_udp_port = udp_port;
+        peer->udp_fec_ready = true;
+    }
+
+    void apply_handshake_to_peer_locked(PeerState* peer, const ExpertPoolHandshake& hs) {
+        peer->layer_start = hs.layer_start;
+        peer->layer_end = hs.layer_end;
+        peer->standby = ((hs.flags & kExpertPoolFlagStandby) != 0u);
+        peer->max_chunk = hs.max_chunk;
+        peer->backend_id = hs.backend_id;
+        peer->gpu_mem_used_bytes = hs.gpu_mem_used_bytes;
+        peer->gpu_mem_total_bytes = hs.gpu_mem_total_bytes;
+        peer->bw_gbps = hs.bw_gbps;
+        peer->negotiated_wire_quant = ep_negotiate_wire_quant(
+            cfg_.wire_quant_mode, ep_wire_quant_from_handshake_flags(hs.flags));
+        peer->supports_hedge_dedup = ((hs.flags & kExpertPoolFlagHedgeDedup) != 0u);
+        const uint16_t peer_uport = ((hs.flags & kExpertPoolFlagUdpFec) != 0u)
+            ? static_cast<uint16_t>(hs.reserved3 & 0xFFFFu)
+            : static_cast<uint16_t>(0u);
+        if (cfg_.udp_fec_enabled && peer_uport > 0u) {
+            init_peer_udp(peer, peer_uport);
+        } else {
+            close_peer_udp(peer);
+        }
+    }
+
+    void update_path_rtt_ema_locked(double ms, bool is_hedge_path) {
+        if (!std::isfinite(ms) || ms < 0.0) return;
+        if (is_hedge_path) {
+            if (!hedge_rtt_initialized_) {
+                hedge_rtt_ema_ms_ = ms;
+                hedge_rtt_initialized_ = true;
+            } else {
+                hedge_rtt_ema_ms_ = 0.2 * ms + 0.8 * hedge_rtt_ema_ms_;
+            }
+        } else {
+            if (!primary_rtt_initialized_) {
+                primary_rtt_ema_ms_ = ms;
+                primary_rtt_initialized_ = true;
+            } else {
+                primary_rtt_ema_ms_ = 0.2 * ms + 0.8 * primary_rtt_ema_ms_;
+            }
+        }
+    }
 
     void update_wait_ema_locked(double ms, PeerState* peer) {
         if (!ema_initialized_) {
@@ -1896,31 +3093,66 @@ private:
         std::lock_guard<std::mutex> lk(pending_mu_);
         auto it = pending_.find(seq);
         if (it == pending_.end()) return;
-        if (it->second->fenced) {
-            pending_.erase(it);
+        auto& entry = it->second;
+        if (entry->remaining_paths > 0u) --entry->remaining_paths;
+        if (entry->fenced || entry->consumed) {
+            if (entry->remaining_paths == 0u) pending_.erase(it);
             return;
         }
-        it->second->done = true;
-        it->second->ok = false;
-        pending_cv_.notify_all();
+        if (entry->done) {
+            return;
+        }
+        if (entry->remaining_paths == 0u) {
+            entry->done = true;
+            entry->ok = false;
+            pending_cv_.notify_all();
+        }
     }
 
-    void complete_rpc(uint64_t seq, bool ok, std::vector<uint16_t>&& out) {
+    void complete_rpc(
+        uint64_t seq,
+        bool ok,
+        std::vector<uint16_t>&& out,
+        bool from_hedge = false,
+        PeerState* responder = nullptr,
+        double path_rtt_ms = -1.0) {
         std::lock_guard<std::mutex> lk(pending_mu_);
         auto it = pending_.find(seq);
         if (it == pending_.end()) return;
-        if (it->second->fenced) {
+        auto& entry = it->second;
+        if (path_rtt_ms >= 0.0) {
+            update_path_rtt_ema_locked(path_rtt_ms, from_hedge);
+        }
+        if (entry->remaining_paths > 0u) --entry->remaining_paths;
+        if (entry->fenced) {
             late_replies_dropped_.fetch_add(1u, std::memory_order_relaxed);
-            if (it->second->peer) {
-                it->second->peer->late_replies_dropped.fetch_add(1u, std::memory_order_relaxed);
+            if (responder) {
+                responder->late_replies_dropped.fetch_add(1u, std::memory_order_relaxed);
+            } else if (entry->peer) {
+                entry->peer->late_replies_dropped.fetch_add(1u, std::memory_order_relaxed);
             }
-            pending_.erase(it);
+            if (entry->remaining_paths == 0u) pending_.erase(it);
             return;
         }
-        it->second->out_bf16 = std::move(out);
-        it->second->ok = ok;
-        it->second->done = true;
-        pending_cv_.notify_all();
+        if (entry->done) {
+            hedge_dedup_drops_.fetch_add(1u, std::memory_order_relaxed);
+            if (entry->remaining_paths == 0u && entry->consumed) pending_.erase(it);
+            return;
+        }
+        if (ok) {
+            entry->out_bf16 = std::move(out);
+            entry->ok = true;
+            entry->done = true;
+            entry->winning_peer = responder ? responder : entry->peer;
+            if (from_hedge) {
+                hedge_wins_.fetch_add(1u, std::memory_order_relaxed);
+            }
+            pending_cv_.notify_all();
+        } else if (entry->remaining_paths == 0u) {
+            entry->ok = false;
+            entry->done = true;
+            pending_cv_.notify_all();
+        }
     }
 
     void fail_all_queued(PeerState* peer) {
@@ -1958,14 +3190,7 @@ private:
                     if (read_and_validate_handshake(nfd, hs)) {
                         {
                             std::lock_guard<std::mutex> plk(peers_mu_);
-                            peer->layer_start = hs.layer_start;
-                            peer->layer_end = hs.layer_end;
-                            peer->standby = ((hs.flags & kExpertPoolFlagStandby) != 0u);
-                            peer->max_chunk = hs.max_chunk;
-                            peer->backend_id = hs.backend_id;
-                            peer->gpu_mem_used_bytes = hs.gpu_mem_used_bytes;
-                            peer->gpu_mem_total_bytes = hs.gpu_mem_total_bytes;
-                            peer->bw_gbps = hs.bw_gbps;
+                            apply_handshake_to_peer_locked(peer, hs);
                         }
                         {
                             std::lock_guard<std::mutex> lk(peer->mu);
@@ -2041,17 +3266,162 @@ private:
                 continue;
             }
 
+            const auto path_t0 = std::chrono::steady_clock::now();
+            const EpWireQuantMode qmode = peer->negotiated_wire_quant;
+            const size_t act_raw_bytes = job.act_bf16.size() * sizeof(uint16_t);
+            std::vector<uint8_t> act_wire;
+            const void* act_send_ptr = job.act_bf16.data();
+            size_t act_send_bytes = act_raw_bytes;
+            if (qmode != EpWireQuantMode::None) {
+                ep_quantize_rows_bf16(job.act_bf16.data(), job.T, cfg_.hidden_dim, qmode, act_wire);
+                act_send_ptr = act_wire.data();
+                act_send_bytes = act_wire.size();
+            }
+            wire_bytes_raw_.fetch_add(act_raw_bytes, std::memory_order_relaxed);
+            wire_bytes_sent_.fetch_add(act_send_bytes, std::memory_order_relaxed);
+
             ExpertPoolRpcRequestHeader req{};
             req.request_seq = job.seq;
             req.layer_idx = job.layer_idx;
             req.T = job.T;
             req.K = job.K;
-            req.opcode = kExpertPoolRpcOpEval;
+            req.opcode = kExpertPoolRpcOpEval | ep_rpc_flags_for_wire_quant(qmode);
+            if (job.use_dedup && peer->supports_hedge_dedup) {
+                req.opcode |= (job.is_hedge_send ? kExpertPoolRpcFlagHedgePath : 0u) |
+                              (static_cast<uint32_t>(session_id_) << kExpertPoolRpcSessionShift);
+            }
             req.weight_digest_tag = cfg_.weight_digest_u64;
+
+            if (cfg_.udp_fec_enabled && peer->udp_fec_ready && peer->udp_fd != kInvalidSocket) {
+                const size_t ids_bytes = job.ids.size() * sizeof(int32_t);
+                const size_t wts_bytes = job.weights.size() * sizeof(float);
+                const size_t req_udp_bytes = sizeof(req) + act_send_bytes + ids_bytes + wts_bytes;
+                const size_t expected_resp_udp_bytes =
+                    sizeof(ExpertPoolRpcResponseHeader) +
+                    static_cast<size_t>(job.T) * ep_wire_quant_row_bytes(cfg_.hidden_dim, qmode);
+                if (req_udp_bytes <= cfg_.udp_fec_max_payload_bytes &&
+                    expected_resp_udp_bytes <= cfg_.udp_fec_max_payload_bytes) {
+                    std::vector<uint8_t> udp_req(req_udp_bytes);
+                    size_t off = 0u;
+                    std::memcpy(udp_req.data() + off, &req, sizeof(req));
+                    off += sizeof(req);
+                    if (act_send_bytes > 0u) {
+                        std::memcpy(udp_req.data() + off, act_send_ptr, act_send_bytes);
+                        off += act_send_bytes;
+                    }
+                    if (ids_bytes > 0u) {
+                        std::memcpy(udp_req.data() + off, job.ids.data(), ids_bytes);
+                        off += ids_bytes;
+                    }
+                    if (wts_bytes > 0u) {
+                        std::memcpy(udp_req.data() + off, job.weights.data(), wts_bytes);
+                    }
+                    std::vector<std::vector<uint8_t>> pkts;
+                    if (ep_udp_fec_encode(job.seq, kEpUdpFecMsgRequest, udp_req.data(), udp_req.size(), pkts)) {
+                        const int drop_mask = cfg_.udp_fec_drop_shard_mask_for_test;
+                        for (size_t si = 0; si < pkts.size(); ++si) {
+                            if (drop_mask != 0 && si < 31u && ((drop_mask & (1 << si)) != 0)) {
+                                continue;
+                            }
+                            (void)::sendto(
+                                peer->udp_fd,
+                                reinterpret_cast<const char*>(pkts[si].data()),
+                                static_cast<int>(pkts[si].size()),
+                                0,
+                                reinterpret_cast<const sockaddr*>(&peer->udp_peer_addr),
+                                sizeof(peer->udp_peer_addr));
+                        }
+                        udp_fec_frames_sent_.fetch_add(1u, std::memory_order_relaxed);
+
+                        const auto udp_deadline = std::chrono::steady_clock::now() +
+                            std::chrono::milliseconds(std::max(2, cfg_.udp_fec_timeout_ms));
+                        bool udp_got = false;
+                        bool udp_recovered = false;
+                        EpUdpFecFrame resp_frame{};
+                        uint8_t rx_buf[sizeof(EpUdpFecShardHeader) + kEpUdpFecShardBytes + 64u];
+                        while (!stop_flag_.load(std::memory_order_acquire)) {
+                            const int rem_ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                udp_deadline - std::chrono::steady_clock::now()).count());
+                            if (rem_ms <= 0) break;
+                            pollfd upfd{};
+                            upfd.fd = peer->udp_fd;
+                            upfd.events = POLLIN;
+#ifdef _WIN32
+                            int upr = ::WSAPoll(&upfd, 1, std::min(rem_ms, 10));
+#else
+                            int upr = ::poll(&upfd, 1, std::min(rem_ms, 10));
+#endif
+                            if (upr <= 0) continue;
+                            while (true) {
+                                sockaddr_in from{};
+                                socklen_t flen = sizeof(from);
+                                auto rr = ::recvfrom(
+                                    peer->udp_fd, reinterpret_cast<char*>(rx_buf), sizeof(rx_buf), 0,
+                                    reinterpret_cast<sockaddr*>(&from), &flen);
+                                if (rr <= 0) break;
+                                if (from.sin_addr.s_addr != peer->udp_peer_addr.sin_addr.s_addr) continue;
+                                bool rec = false;
+                                EpUdpFecFrame cand{};
+                                if (peer->udp_reassembler.ingest_packet(rx_buf, static_cast<size_t>(rr), cand, rec)) {
+                                    if (cand.msg_type == kEpUdpFecMsgResponse && cand.frame_seq == job.seq) {
+                                        resp_frame = std::move(cand);
+                                        udp_recovered = rec;
+                                        udp_got = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (udp_got) break;
+                        }
+
+                        if (udp_got && resp_frame.payload.size() >= sizeof(ExpertPoolRpcResponseHeader)) {
+                            udp_fec_frames_recv_.fetch_add(1u, std::memory_order_relaxed);
+                            if (udp_recovered) {
+                                udp_fec_recoveries_.fetch_add(1u, std::memory_order_relaxed);
+                            }
+                            ExpertPoolRpcResponseHeader uresp{};
+                            std::memcpy(&uresp, resp_frame.payload.data(), sizeof(uresp));
+                            if (uresp.request_seq == job.seq) {
+                                const double path_ms = std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - path_t0).count();
+                                if (uresp.status == static_cast<uint32_t>(ExpertPoolStatus::Ok) &&
+                                    uresp.T == job.T && uresp.hidden_dim == cfg_.hidden_dim) {
+                                    const EpWireQuantMode resp_qmode = ep_wire_quant_from_resp_flags(uresp.reserved);
+                                    const size_t resp_wire_bytes =
+                                        static_cast<size_t>(uresp.T) * ep_wire_quant_row_bytes(cfg_.hidden_dim, resp_qmode);
+                                    if (resp_frame.payload.size() == sizeof(uresp) + resp_wire_bytes) {
+                                        std::vector<uint16_t> uout(static_cast<size_t>(uresp.T) * static_cast<size_t>(cfg_.hidden_dim));
+                                        if (ep_dequantize_rows_bf16(
+                                                resp_frame.payload.data() + sizeof(uresp),
+                                                resp_wire_bytes,
+                                                uresp.T,
+                                                cfg_.hidden_dim,
+                                                resp_qmode,
+                                                uout.data())) {
+                                            wire_bytes_raw_.fetch_add(uout.size() * sizeof(uint16_t), std::memory_order_relaxed);
+                                            wire_bytes_sent_.fetch_add(resp_wire_bytes, std::memory_order_relaxed);
+                                            complete_rpc(job.seq, true, std::move(uout), job.is_hedge_send, peer, path_ms);
+                                            continue;
+                                        }
+                                    }
+                                } else if (uresp.status != static_cast<uint32_t>(ExpertPoolStatus::Ok)) {
+                                    complete_rpc(job.seq, false, {}, job.is_hedge_send, peer, path_ms);
+                                    continue;
+                                }
+                            }
+                        }
+                        udp_fec_tcp_fallbacks_.fetch_add(1u, std::memory_order_relaxed);
+                    } else {
+                        udp_fec_tcp_fallbacks_.fetch_add(1u, std::memory_order_relaxed);
+                    }
+                } else {
+                    udp_fec_tcp_fallbacks_.fetch_add(1u, std::memory_order_relaxed);
+                }
+            }
 
             bool io_ok = (fd != kInvalidSocket) &&
                          expert_pool_detail::send_all_poll_dynamic(fd, &req, sizeof(req), &stop_flag_, dyn_timeout) &&
-                         expert_pool_detail::send_all_poll_dynamic(fd, job.act_bf16.data(), job.act_bf16.size() * sizeof(uint16_t), &stop_flag_, dyn_timeout) &&
+                         expert_pool_detail::send_all_poll_dynamic(fd, act_send_ptr, act_send_bytes, &stop_flag_, dyn_timeout) &&
                          expert_pool_detail::send_all_poll_dynamic(fd, job.ids.data(), job.ids.size() * sizeof(int32_t), &stop_flag_, dyn_timeout) &&
                          expert_pool_detail::send_all_poll_dynamic(fd, job.weights.data(), job.weights.size() * sizeof(float), &stop_flag_, dyn_timeout);
 
@@ -2067,18 +3437,41 @@ private:
                     if (resp.T != job.T || resp.hidden_dim != cfg_.hidden_dim) {
                         io_ok = false;
                     } else {
-                        out_buf.resize(static_cast<size_t>(resp.T) * static_cast<size_t>(resp.hidden_dim));
-                        io_ok = expert_pool_detail::recv_all_poll_dynamic(
-                            fd, out_buf.data(), out_buf.size() * sizeof(uint16_t), &stop_flag_, dyn_timeout);
+                        const EpWireQuantMode resp_qmode = ep_wire_quant_from_resp_flags(resp.reserved);
+                        const size_t out_elems = static_cast<size_t>(resp.T) * static_cast<size_t>(resp.hidden_dim);
+                        const size_t out_raw_bytes = out_elems * sizeof(uint16_t);
+                        out_buf.resize(out_elems);
+                        if (resp_qmode == EpWireQuantMode::None) {
+                            io_ok = expert_pool_detail::recv_all_poll_dynamic(
+                                fd, out_buf.data(), out_raw_bytes, &stop_flag_, dyn_timeout);
+                            if (io_ok) {
+                                wire_bytes_raw_.fetch_add(out_raw_bytes, std::memory_order_relaxed);
+                                wire_bytes_sent_.fetch_add(out_raw_bytes, std::memory_order_relaxed);
+                            }
+                        } else {
+                            const size_t out_wire_bytes = static_cast<size_t>(resp.T) * ep_wire_quant_row_bytes(resp.hidden_dim, resp_qmode);
+                            std::vector<uint8_t> out_wire(out_wire_bytes);
+                            io_ok = expert_pool_detail::recv_all_poll_dynamic(
+                                fd, out_wire.data(), out_wire_bytes, &stop_flag_, dyn_timeout) &&
+                                ep_dequantize_rows_bf16(out_wire.data(), out_wire_bytes, resp.T, resp.hidden_dim, resp_qmode, out_buf.data());
+                            if (io_ok) {
+                                wire_bytes_raw_.fetch_add(out_raw_bytes, std::memory_order_relaxed);
+                                wire_bytes_sent_.fetch_add(out_wire_bytes, std::memory_order_relaxed);
+                            }
+                        }
                     }
                 } else {
-                    complete_rpc(job.seq, false, {});
+                    const double path_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - path_t0).count();
+                    complete_rpc(job.seq, false, {}, job.is_hedge_send, peer, path_ms);
                     continue;
                 }
             }
 
             if (io_ok) {
-                complete_rpc(job.seq, true, std::move(out_buf));
+                const double path_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - path_t0).count();
+                complete_rpc(job.seq, true, std::move(out_buf), job.is_hedge_send, peer, path_ms);
             } else {
                 peer->connected.store(false, std::memory_order_release);
                 peer->degraded.store(true, std::memory_order_release);
@@ -2088,6 +3481,7 @@ private:
                         expert_pool_detail::shutdown_and_close(peer->fd);
                         peer->fd = kInvalidSocket;
                     }
+                    close_peer_udp(peer);
                 }
                 fail_rpc(job.seq);
                 fail_all_queued(peer);

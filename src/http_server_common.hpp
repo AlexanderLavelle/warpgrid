@@ -1097,6 +1097,18 @@ inline std::function<bool(ExpertPoolStatusSnapshot&)> make_expert_pool_status_sa
         out.reconnects = snap.totals.reconnects;
         out.late_replies_dropped = snap.totals.late_replies_dropped;
         out.exposed_wait_ms_ema = snap.totals.exposed_wait_ms_ema;
+        out.wire_quant_mode = snap.totals.wire_quant_mode;
+        out.wire_bytes_raw = snap.totals.wire_bytes_raw;
+        out.wire_bytes_sent = snap.totals.wire_bytes_sent;
+        out.udp_fec_frames_sent = snap.totals.udp_fec_frames_sent;
+        out.udp_fec_frames_recv = snap.totals.udp_fec_frames_recv;
+        out.udp_fec_recoveries = snap.totals.udp_fec_recoveries;
+        out.udp_fec_tcp_fallbacks = snap.totals.udp_fec_tcp_fallbacks;
+        out.hedge_sends = snap.totals.hedge_sends;
+        out.hedge_wins = snap.totals.hedge_wins;
+        out.hedge_dedup_drops = snap.totals.hedge_dedup_drops;
+        out.primary_rtt_ema_ms = snap.totals.primary_rtt_ema_ms;
+        out.hedge_rtt_ema_ms = snap.totals.hedge_rtt_ema_ms;
         out.peers.reserve(snap.peers.size());
         for (const auto& p : snap.peers) {
             ExpertPoolStatusNode n;

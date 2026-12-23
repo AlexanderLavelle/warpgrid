@@ -338,6 +338,18 @@ struct ExpertPoolStatusSnapshot {
     uint64_t reconnects = 0;
     uint64_t late_replies_dropped = 0;
     double exposed_wait_ms_ema = 0.0;
+    std::string wire_quant_mode = "none";
+    uint64_t wire_bytes_raw = 0;
+    uint64_t wire_bytes_sent = 0;
+    uint64_t udp_fec_frames_sent = 0;
+    uint64_t udp_fec_frames_recv = 0;
+    uint64_t udp_fec_recoveries = 0;
+    uint64_t udp_fec_tcp_fallbacks = 0;
+    uint64_t hedge_sends = 0;
+    uint64_t hedge_wins = 0;
+    uint64_t hedge_dedup_drops = 0;
+    double primary_rtt_ema_ms = 0.0;
+    double hedge_rtt_ema_ms = 0.0;
     std::vector<ExpertPoolStatusNode> peers;
 };
 
@@ -1295,6 +1307,21 @@ public:
             jt["reconnects"] = json::Value{json::Value::Number, false, static_cast<double>(ep_snap.reconnects)};
             jt["late_replies_dropped"] = json::Value{json::Value::Number, false, static_cast<double>(ep_snap.late_replies_dropped)};
             jt["exposed_wait_ms_ema"] = json::Value{json::Value::Number, false, ep_snap.exposed_wait_ms_ema};
+            jt["wire_quant_mode"] = json::Value{json::Value::String, false, 0,
+                ep_snap.wire_quant_mode.empty() ? std::string("none") : ep_snap.wire_quant_mode};
+            jt["wire_bytes_raw"] = json::Value{json::Value::Number, false, static_cast<double>(ep_snap.wire_bytes_raw)};
+            jt["wire_bytes_sent"] = json::Value{json::Value::Number, false, static_cast<double>(ep_snap.wire_bytes_sent)};
+            jt["udp_fec_frames_sent"] = json::Value{json::Value::Number, false, static_cast<double>(ep_snap.udp_fec_frames_sent)};
+            jt["udp_fec_frames_recv"] = json::Value{json::Value::Number, false, static_cast<double>(ep_snap.udp_fec_frames_recv)};
+            jt["udp_fec_recoveries"] = json::Value{json::Value::Number, false, static_cast<double>(ep_snap.udp_fec_recoveries)};
+            jt["udp_fec_tcp_fallbacks"] = json::Value{json::Value::Number, false, static_cast<double>(ep_snap.udp_fec_tcp_fallbacks)};
+            jt["hedge_sends"] = json::Value{json::Value::Number, false, static_cast<double>(ep_snap.hedge_sends)};
+            jt["hedge_wins"] = json::Value{json::Value::Number, false, static_cast<double>(ep_snap.hedge_wins)};
+            jt["hedge_dedup_drops"] = json::Value{json::Value::Number, false, static_cast<double>(ep_snap.hedge_dedup_drops)};
+            jt["primary_rtt_ema_ms"] = json::Value{json::Value::Number, false,
+                std::isfinite(ep_snap.primary_rtt_ema_ms) ? ep_snap.primary_rtt_ema_ms : 0.0};
+            jt["hedge_rtt_ema_ms"] = json::Value{json::Value::Number, false,
+                std::isfinite(ep_snap.hedge_rtt_ema_ms) ? ep_snap.hedge_rtt_ema_ms : 0.0};
 
             jep["nodes"].type = json::Value::Array;
             {
