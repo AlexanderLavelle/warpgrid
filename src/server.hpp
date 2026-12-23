@@ -466,6 +466,9 @@ class OpenAIServer : public HttpServerBase {
                         }
                         model_.reset_cache(s);
                     }
+                    if constexpr (requires(ModelT& m) { m.clear_boundary_snapshots(); }) {
+                        model_.clear_boundary_snapshots();
+                    }
                     prefix_cache.init(model_.num_kv_blocks, model_.num_snapshots);
                     metrics_.update_kv_usage(prefix_cache.total_blocks() - prefix_cache.free_block_count(),
                                              prefix_cache.total_blocks());

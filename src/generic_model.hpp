@@ -1608,21 +1608,39 @@ public:
 
     void resize_slots(int n_slots) {
         std::lock_guard<std::mutex> lk(mu_);
-        const int target = std::clamp(n_slots, 1, 16);
+        bool all_gpu_g4_kv = false;
+#ifdef WARPGRID_VULKAN
+        all_gpu_g4_kv = (vk_ && vk_->resident_gemma4_layers() == cfg.num_layers);
+#endif
+        if (all_gpu_g4_kv) {
+            return;
+        }
+        int target = std::clamp(n_slots, 1, 16);
         if (target == max_slots) return;
         uint64_t eff_budget = kv_private_budget_bytes_;
+        if (swa_ring_mode_ && swa_ring_bytes_ > 0 && eff_budget > 0) {
+            eff_budget += (uint64_t)max_slots * (uint64_t)swa_ring_bytes_;
+        }
         if (draft_model_) {
             const uint64_t old_draft = (uint64_t)draft_model_->num_kv_blocks *
                 (draft_model_->block_bytes() + (draft_model_->sink_tokens_ > 0 ? draft_model_->sink_bytes() : 0));
-            const uint64_t combined = kv_private_budget_bytes_ + old_draft;
+            const uint64_t combined = eff_budget + old_draft;
             draft_model_->resize_slots(target);
             const uint64_t new_draft = (uint64_t)draft_model_->num_kv_blocks *
                 (draft_model_->block_bytes() + (draft_model_->sink_tokens_ > 0 ? draft_model_->sink_bytes() : 0));
             eff_budget = (combined > new_draft) ? (combined - new_draft) : 1;
         }
         const int blocks_per_slot = (max_seq_len + kKvBlockSize - 1) / kKvBlockSize;
-        const int64_t full_blocks = (int64_t)target * blocks_per_slot;
         const size_t blk_sz = std::max<size_t>(1, block_bytes() + (sink_tokens_ > 0 ? sink_bytes() : 0));
+        if (swa_ring_mode_ && swa_ring_bytes_ > 0 && eff_budget > 0) {
+            while (target > 1 && (uint64_t)target * (uint64_t)swa_ring_bytes_ + blk_sz > eff_budget) {
+                --target;
+            }
+            const uint64_t swa_reserve = (uint64_t)target * (uint64_t)swa_ring_bytes_;
+            eff_budget = (eff_budget > swa_reserve) ? (eff_budget - swa_reserve) : 1;
+        }
+        if (target == max_slots) return;
+        const int64_t full_blocks = (int64_t)target * blocks_per_slot;
         const int64_t cap_blocks = (kv_private_budget_bytes_ > 0)
             ? std::max<int64_t>(1, (int64_t)std::min<uint64_t>(eff_budget / blk_sz, (uint64_t)INT32_MAX))
             : full_blocks;
@@ -1637,7 +1655,7 @@ public:
 
         max_slots = target;
         num_kv_blocks = new_num_blocks;
-        num_snapshots = new_num_blocks;
+        num_snapshots = swa_ring_mode_ ? 0 : new_num_blocks;
         kv_private_budget_bytes_ = eff_budget;
         slots_.swap(new_slots);
         slot_history_.swap(new_history);
@@ -1711,6 +1729,11 @@ public:
         if (!extending_same_seq) s.swa_ring.reset();
         s.external = true;
         s.table.assign(blocks, blocks + n);
+    }
+    void clear_boundary_snapshots() {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto& snap : swa_snapshots_) snap.reset();
+        swa_snap_lru_.clear();
     }
     void save_boundary_snapshot(int slot_id, int snap_id) {
         if (!swa_ring_mode_ || swa_ring_bytes_ == 0) return;

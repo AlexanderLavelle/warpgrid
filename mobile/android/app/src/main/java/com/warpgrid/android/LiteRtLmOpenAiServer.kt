@@ -26,7 +26,10 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -46,6 +49,10 @@ class LiteRtLmOpenAiServer(
 ) {
     companion object {
         private const val TAG = "WarpGridLiteRt"
+        private const val MAX_CONCURRENT_CONNECTIONS = 16
+        private const val MAX_HEADERS = 128
+        private const val MAX_HEADER_BYTES = 64 * 1024
+        private const val MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024
 
         fun isLiteRtModelPath(path: String): Boolean {
             val low = path.trim().lowercase()
@@ -56,7 +63,13 @@ class LiteRtLmOpenAiServer(
     private var engine: Engine? = null
     private var serverSocket: ServerSocket? = null
     private var acceptThread: Thread? = null
-    private val httpPool = Executors.newCachedThreadPool()
+    private val httpPool = ThreadPoolExecutor(
+        2,
+        MAX_CONCURRENT_CONNECTIONS,
+        30L,
+        TimeUnit.SECONDS,
+        SynchronousQueue()
+    )
     private val inferLock = Any()
 
     private val running = AtomicBoolean(false)
@@ -154,7 +167,17 @@ class LiteRtLmOpenAiServer(
                 while (running.get()) {
                     try {
                         val sock = ss.accept()
-                        httpPool.execute { handleClient(sock) }
+                        try {
+                            httpPool.execute { handleClient(sock) }
+                        } catch (_: RejectedExecutionException) {
+                            try {
+                                val err = """{"error":{"message":"Too many concurrent connections","type":"server_error"}}"""
+                                writeResponse(sock.getOutputStream(), 503, "Service Unavailable", "application/json", err.toByteArray())
+                            } catch (_: Throwable) {
+                            } finally {
+                                try { sock.close() } catch (_: Throwable) {}
+                            }
+                        }
                     } catch (_: SocketException) {
                         break
                     } catch (e: Throwable) {
@@ -222,9 +245,16 @@ class LiteRtLmOpenAiServer(
             val path = parts[1].substringBefore("?")
 
             val headers = mutableMapOf<String, String>()
+            var headerBytes = reqLine.length
             while (true) {
                 val h = readLineCrlf(inp) ?: break
                 if (h.isEmpty()) break
+                headerBytes += h.length
+                if (headers.size >= MAX_HEADERS || headerBytes > MAX_HEADER_BYTES) {
+                    val err = """{"error":{"message":"Request headers too large","type":"invalid_request_error"}}"""
+                    writeResponse(out, 431, "Request Header Fields Too Large", "application/json", err.toByteArray())
+                    return
+                }
                 val colon = h.indexOf(':')
                 if (colon > 0) {
                     headers[h.substring(0, colon).trim().lowercase()] = h.substring(colon + 1).trim()
@@ -253,7 +283,23 @@ class LiteRtLmOpenAiServer(
                 }
             }
 
-            val contentLen = headers["content-length"]?.toIntOrNull() ?: 0
+            val rawContentLen = headers["content-length"]
+            val contentLen = if (rawContentLen != null) {
+                val parsed = rawContentLen.toLongOrNull()
+                if (parsed == null || parsed < 0L) {
+                    val err = """{"error":{"message":"Invalid Content-Length","type":"invalid_request_error"}}"""
+                    writeResponse(out, 400, "Bad Request", "application/json", err.toByteArray())
+                    return
+                }
+                if (parsed > MAX_REQUEST_BODY_BYTES.toLong()) {
+                    val err = """{"error":{"message":"Request body exceeds 16 MiB limit","type":"invalid_request_error"}}"""
+                    writeResponse(out, 413, "Payload Too Large", "application/json", err.toByteArray())
+                    return
+                }
+                parsed.toInt()
+            } else {
+                0
+            }
             val bodyBytes = if (contentLen > 0) readExact(inp, contentLen) else ByteArray(0)
 
             when {
@@ -374,6 +420,7 @@ class LiteRtLmOpenAiServer(
             var errCaught: Throwable? = null
             var promptTok = 0
             var genTok = 0
+            var hitTokenLimit = false
             val estPromptTok = ((sysBuf.length + userBuf.length) / 4).coerceAtLeast(1)
 
             synchronized(inferLock) {
@@ -419,6 +466,7 @@ class LiteRtLmOpenAiServer(
                                         }
                                     }
                                     if (maxOutputTokens != null && chunkCount >= maxOutputTokens) {
+                                        hitTokenLimit = true
                                         cancelled = true
                                         try { conv.cancelProcess() } catch (_: Throwable) {}
                                     }
@@ -462,29 +510,43 @@ class LiteRtLmOpenAiServer(
                 val msg = err.message ?: "LiteRT-LM inference error"
                 val isCtxErr = msg.contains("too long", ignoreCase = true) ||
                     msg.contains("maximum number of tokens", ignoreCase = true)
-                if (!stream || hasTools) {
-                    val errObj = JSONObject().put(
-                        "error",
-                        JSONObject().apply {
-                            put("message", msg)
-                            put("type", if (isCtxErr) "invalid_request_error" else "server_error")
-                            if (isCtxErr) {
-                                put("param", "messages")
-                                put("code", "context_length_exceeded")
-                            }
+                val errObj = JSONObject().put(
+                    "error",
+                    JSONObject().apply {
+                        put("message", msg)
+                        put("type", if (isCtxErr) "invalid_request_error" else "server_error")
+                        if (isCtxErr) {
+                            put("param", "messages")
+                            put("code", "context_length_exceeded")
                         }
-                    )
+                    }
+                )
+                if (!stream || hasTools) {
                     val code = if (isCtxErr) 400 else 500
                     val reason = if (isCtxErr) "Bad Request" else "Internal Server Error"
                     writeResponse(out, code, reason, "application/json", errObj.toString().toByteArray())
+                } else {
+                    try {
+                        out.write("data: ${errObj}\n\n".toByteArray())
+                        out.write("data: [DONE]\n\n".toByteArray())
+                        out.flush()
+                    } catch (_: Throwable) {
+                    }
                 }
                 return
             }
 
+            if (maxOutputTokens != null && genTok >= maxOutputTokens) {
+                hitTokenLimit = true
+            }
             totalRequests.incrementAndGet()
             val rawOut = fullText.toString()
             val (cleanContent, parsedCalls) = if (hasTools) extractToolCalls(rawOut, rid, tools) else (rawOut to JSONArray())
-            val finishReason = if (parsedCalls.length() > 0) "tool_calls" else "stop"
+            val finishReason = when {
+                parsedCalls.length() > 0 -> "tool_calls"
+                hitTokenLimit -> "length"
+                else -> "stop"
+            }
 
             if (stream) {
                 if (hasTools) {
@@ -676,7 +738,7 @@ class LiteRtLmOpenAiServer(
         out.flush()
     }
 
-    private fun readLineCrlf(inp: BufferedInputStream): String? {
+    private fun readLineCrlf(inp: BufferedInputStream, maxBytes: Int = MAX_HEADER_BYTES): String? {
         val baos = ByteArrayOutputStream()
         var prev = -1
         while (true) {
@@ -686,6 +748,9 @@ class LiteRtLmOpenAiServer(
                 val bytes = baos.toByteArray()
                 val len = if (prev == '\r'.code && bytes.isNotEmpty()) bytes.size - 1 else bytes.size
                 return String(bytes, 0, len, Charsets.UTF_8)
+            }
+            if (baos.size() >= maxBytes) {
+                throw IllegalArgumentException("HTTP header line exceeds $maxBytes bytes")
             }
             baos.write(b)
             prev = b
