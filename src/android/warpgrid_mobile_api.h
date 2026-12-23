@@ -101,6 +101,31 @@ WG_MOBILE_API int wg_mobile_set_spec_ngram(int enabled, int draft_k);
 
 WG_MOBILE_API int wg_mobile_get_spec_ngram(int* out_draft_k);
 
+typedef int (*wg_mobile_draft_fn)(void* user_data,
+                                  const int32_t* context_tokens,
+                                  int32_t context_len,
+                                  int32_t max_draft_k,
+                                  int32_t* out_draft_tokens,
+                                  int32_t* out_draft_len);
+
+typedef void (*wg_mobile_draft_sync_fn)(void* user_data,
+                                        const int32_t* accepted_tokens,
+                                        int32_t accepted_len);
+
+typedef void (*wg_mobile_draft_reset_fn)(void* user_data);
+
+WG_MOBILE_API int wg_mobile_set_external_drafter(wg_mobile_draft_fn draft_fn,
+                                                 wg_mobile_draft_sync_fn sync_fn,
+                                                 wg_mobile_draft_reset_fn reset_fn,
+                                                 void* user_data,
+                                                 int draft_k);
+
+WG_MOBILE_API int wg_mobile_clear_external_drafter(void);
+
+WG_MOBILE_API int wg_mobile_tokenize_draft_text(const char* text,
+                                                int32_t* out_tokens,
+                                                int32_t max_tokens);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif
@@ -407,8 +432,19 @@ struct MobileMetrics {
     int last_spec_drafted = 0;
     int last_spec_accepted = 0;
     double last_spec_mean_a = 0.0;
+    int last_external_draft_steps = 0;
+    int last_external_draft_accepted = 0;
+    double last_external_draft_mean_a = 0.0;
     uint64_t total_requests = 0;
     uint64_t total_generated_tokens = 0;
+};
+
+struct ExternalDrafterConfig {
+    wg_mobile_draft_fn draft_fn = nullptr;
+    wg_mobile_draft_sync_fn sync_fn = nullptr;
+    wg_mobile_draft_reset_fn reset_fn = nullptr;
+    void* user_data = nullptr;
+    int draft_k = 4;
 };
 
 // Immutable snapshot metadata + owned model/tokenizer stored behind std::shared_ptr.
@@ -447,6 +483,8 @@ struct MobileEngine {
     MobileMetrics metrics;
     bool spec_ngram_enabled = true;
     int spec_draft_k = 5;
+    ExternalDrafterConfig external_drafter;
+    std::atomic<bool> clear_drafter_pending{false};
     std::string last_error;
 
     void set_error(const std::string& msg) {
@@ -518,6 +556,8 @@ struct MobileEngine {
         bool is_unloading = false;
         bool spec_en = false;
         int spec_k = 0;
+        bool ext_active = false;
+        int ext_k = 0;
         {
             std::lock_guard<std::mutex> lk(mu);
             lm = active_model;
@@ -526,7 +566,10 @@ struct MobileEngine {
             is_unloading = unload_pending.load(std::memory_order_acquire);
             spec_en = spec_ngram_enabled;
             spec_k = spec_draft_k;
+            ext_active = (external_drafter.draft_fn != nullptr);
+            ext_k = ext_active ? external_drafter.draft_k : 0;
         }
+        const char* spec_mode = ext_active ? "external_tpu" : (spec_en ? "ngram" : "off");
 
         const auto mem = read_mem_stats();
         std::ostringstream os;
@@ -569,12 +612,17 @@ struct MobileEngine {
         os << "\"last_prefill_tps\":" << m_snap.last_prefill_tps << ",";
         os << "\"last_decode_tps\":" << m_snap.last_decode_tps << ",";
         os << "\"last_cancelled\":" << (m_snap.last_cancelled ? "true" : "false") << ",";
+        os << "\"spec_mode\":\"" << spec_mode << "\",";
         os << "\"spec_ngram_enabled\":" << (spec_en ? "true" : "false") << ",";
         os << "\"spec_draft_k\":" << spec_k << ",";
         os << "\"last_spec_steps\":" << m_snap.last_spec_steps << ",";
         os << "\"last_spec_drafted\":" << m_snap.last_spec_drafted << ",";
         os << "\"last_spec_accepted\":" << m_snap.last_spec_accepted << ",";
         os << "\"last_spec_mean_a\":" << m_snap.last_spec_mean_a << ",";
+        os << "\"external_draft_k\":" << ext_k << ",";
+        os << "\"external_draft_steps\":" << m_snap.last_external_draft_steps << ",";
+        os << "\"external_draft_accepted\":" << m_snap.last_external_draft_accepted << ",";
+        os << "\"external_draft_mean_a\":" << m_snap.last_external_draft_mean_a << ",";
         os << "\"total_requests\":" << m_snap.total_requests << ",";
         os << "\"total_generated_tokens\":" << m_snap.total_generated_tokens;
         os << "}";
@@ -649,7 +697,13 @@ WG_MOBILE_API int wg_mobile_load_model(const char* model_path,
     }
     struct LoadGuard {
         MobileEngine& e;
-        ~LoadGuard() { e.loading.store(false, std::memory_order_release); }
+        ~LoadGuard() {
+            std::lock_guard<std::mutex> lk(e.mu);
+            e.loading.store(false, std::memory_order_release);
+            if (e.clear_drafter_pending.exchange(false, std::memory_order_acq_rel)) {
+                e.external_drafter = ExternalDrafterConfig{};
+            }
+        }
     } load_guard{eng};
     prev_model.reset();  // free old mmap & KV outside engine mutex
 
@@ -770,6 +824,7 @@ WG_MOBILE_API int wg_mobile_generate(const char* prompt,
 
     auto& eng = engine();
     std::shared_ptr<LoadedModel> lm;
+    ExternalDrafterConfig ext_drafter;
     {
         std::lock_guard<std::mutex> lk(eng.mu);
         if (eng.generating.load(std::memory_order_acquire)) {
@@ -781,6 +836,7 @@ WG_MOBILE_API int wg_mobile_generate(const char* prompt,
             return WG_MOBILE_ERR_INVALID;
         }
         lm = eng.active_model;
+        ext_drafter = eng.external_drafter;
         eng.cancel_flag.store(false, std::memory_order_release);
         eng.generating.store(true, std::memory_order_release);
     }
@@ -801,6 +857,9 @@ WG_MOBILE_API int wg_mobile_generate(const char* prompt,
         int spec_drafted = 0;
         int spec_accepted = 0;
         double spec_mean_a = 0.0;
+        int ext_steps = 0;
+        int ext_accepted = 0;
+        double ext_mean_a = 0.0;
     } run_res;
 
     struct GenFinishGuard {
@@ -825,10 +884,16 @@ WG_MOBILE_API int wg_mobile_generate(const char* prompt,
                     eng.metrics.last_spec_drafted = res.spec_drafted;
                     eng.metrics.last_spec_accepted = res.spec_accepted;
                     eng.metrics.last_spec_mean_a = res.spec_mean_a;
+                    eng.metrics.last_external_draft_steps = res.ext_steps;
+                    eng.metrics.last_external_draft_accepted = res.ext_accepted;
+                    eng.metrics.last_external_draft_mean_a = res.ext_mean_a;
                     eng.metrics.total_requests += 1;
                     eng.metrics.total_generated_tokens += static_cast<uint64_t>(res.generated_tokens);
                 }
                 eng.generating.store(false, std::memory_order_release);
+                if (eng.clear_drafter_pending.exchange(false, std::memory_order_acq_rel)) {
+                    eng.external_drafter = ExternalDrafterConfig{};
+                }
                 if (eng.unload_pending.exchange(false, std::memory_order_acq_rel)) {
                     doomed = std::move(eng.active_model);
                     eng.loaded.store(false, std::memory_order_release);
@@ -873,6 +938,9 @@ WG_MOBILE_API int wg_mobile_generate(const char* prompt,
         }
 
         model.reset_cache(0);
+        if (ext_drafter.reset_fn != nullptr) {
+            ext_drafter.reset_fn(ext_drafter.user_data);
+        }
         std::mt19937 rng(static_cast<uint32_t>(
             std::chrono::steady_clock::now().time_since_epoch().count() ^ 0x9e3779b9u));
         std::vector<float> logits;
@@ -906,6 +974,16 @@ WG_MOBILE_API int wg_mobile_generate(const char* prompt,
         int spec_steps = 0;
         int spec_drafted = 0;
         int spec_accepted = 0;
+        int ext_steps = 0;
+        int ext_accepted = 0;
+        const bool has_ext_drafter = (ext_drafter.draft_fn != nullptr);
+        const int32_t vocab_limit =
+            (model.cfg.n_vocab_tokens > 0) ? model.cfg.n_vocab_tokens : model.cfg.vocab_size;
+        std::vector<int32_t> context_tokens;
+        if (has_ext_drafter) {
+            context_tokens.reserve(ids.size() + static_cast<size_t>(limit_tokens) + 1);
+            context_tokens.insert(context_tokens.end(), ids.begin(), ids.end());
+        }
 
         auto emit_token = [&](int32_t tid) -> bool {
             if (callback == nullptr) return true;
@@ -922,74 +1000,123 @@ WG_MOBILE_API int wg_mobile_generate(const char* prompt,
 
         if (!cancelled && !tok.is_stop_token(next_tok)) {
             generated = 1;
+            if (has_ext_drafter) {
+                context_tokens.push_back(next_tok);
+            }
             if (emit_token(next_tok)) {
-                int32_t drafts[8], verify_in[9], verify_out[9];
+                int32_t drafts[8], verify_in[9], verify_out[9], committed[9];
                 while (!cancelled && generated < limit_tokens && pos < model.max_seq_len) {
                     if (eng.cancel_flag.load(std::memory_order_acquire)) {
                         cancelled = true;
                         break;
                     }
-                    if (model.draft_k > 0 && model.spec_ngram) {
-                        const int cur_k = std::min({model.draft_k, 7, limit_tokens - generated, model.max_seq_len - pos - 1});
-                        const int n_draft = (cur_k > 0) ? model.try_draft_tokens(next_tok, pos, cur_k, drafts, 0) : 0;
-                        if (n_draft > 0) {
-                            verify_in[0] = next_tok;
-                            for (int j = 0; j < n_draft; ++j) verify_in[j + 1] = drafts[j];
-                            int acc = 0;
-                            int32_t bonus_tok = 0;
-                            if (temp > 0.0f) {
-                                const auto sr = model.forward_verify_sampled(
-                                    verify_in, n_draft + 1, pos, temp, 0.95f, rng, nullptr, 40, nullptr, 0.0f, nullptr, 0);
-                                acc = sr.accepted;
-                                bonus_tok = sr.next_token;
-                            } else {
-                                model.forward_verify_greedy(verify_in, n_draft + 1, pos, verify_out, 0);
-                                for (int j = 0; j < n_draft; ++j) {
-                                    if (verify_out[j] == drafts[j]) ++acc;
-                                    else break;
-                                }
-                                bonus_tok = verify_out[acc];
+                    const int remaining_gen = limit_tokens - generated;
+                    const int remaining_ctx = model.max_seq_len - pos - 1;
+                    int n_draft = 0;
+                    bool used_external = false;
+                    if (has_ext_drafter && remaining_gen > 0 && remaining_ctx > 0) {
+                        const int ext_k = std::min({ext_drafter.draft_k, 7, remaining_gen, remaining_ctx});
+                        if (ext_k > 0) {
+                            int32_t raw_len = 0;
+                            const int rc = ext_drafter.draft_fn(
+                                ext_drafter.user_data,
+                                context_tokens.data(),
+                                static_cast<int32_t>(context_tokens.size()),
+                                ext_k,
+                                drafts,
+                                &raw_len);
+                            if (eng.cancel_flag.load(std::memory_order_acquire)) {
+                                cancelled = true;
+                                break;
                             }
-                            const int emitted = acc + 1;
+                            if (rc == 0 && raw_len > 0) {
+                                const int capped = std::min<int>(raw_len, ext_k);
+                                int valid = 0;
+                                for (int j = 0; j < capped; ++j) {
+                                    if (drafts[j] < 0 || drafts[j] >= vocab_limit) break;
+                                    valid = j + 1;
+                                }
+                                n_draft = valid;
+                                used_external = (n_draft > 0);
+                            }
+                        }
+                    }
+                    if (n_draft == 0 && model.draft_k > 0 && model.spec_ngram && remaining_gen > 0 && remaining_ctx > 0) {
+                        const int cur_k = std::min({model.draft_k, 7, remaining_gen, remaining_ctx});
+                        n_draft = (cur_k > 0) ? model.try_draft_tokens(next_tok, pos, cur_k, drafts, 0) : 0;
+                    }
+                    if (n_draft > 0) {
+                        verify_in[0] = next_tok;
+                        for (int j = 0; j < n_draft; ++j) verify_in[j + 1] = drafts[j];
+                        int acc = 0;
+                        int32_t bonus_tok = 0;
+                        if (temp > 0.0f) {
+                            const auto sr = model.forward_verify_sampled(
+                                verify_in, n_draft + 1, pos, temp, 0.95f, rng, nullptr, 40, nullptr, 0.0f, nullptr, 0);
+                            acc = sr.accepted;
+                            bonus_tok = sr.next_token;
+                        } else {
+                            model.forward_verify_greedy(verify_in, n_draft + 1, pos, verify_out, 0);
+                            for (int j = 0; j < n_draft; ++j) {
+                                if (verify_out[j] == drafts[j]) ++acc;
+                                else break;
+                            }
+                            bonus_tok = verify_out[acc];
+                        }
+                        const int emitted = acc + 1;
+                        if (model.draft_k > 0) {
                             model.commit_dspark_context(emitted, pos, 0);
-                            spec_steps += 1;
-                            spec_drafted += n_draft;
-                            spec_accepted += acc;
-                            bool hit_stop = false;
-                            for (int j = 0; j < acc; ++j) {
-                                if (eng.cancel_flag.load(std::memory_order_acquire)) {
-                                    cancelled = true;
-                                    hit_stop = true;
-                                    break;
-                                }
-                                if (tok.is_stop_token(drafts[j])) {
-                                    hit_stop = true;
-                                    break;
-                                }
-                                ++generated;
-                                if (!emit_token(drafts[j]) || generated >= limit_tokens) {
-                                    hit_stop = true;
-                                    break;
-                                }
+                        }
+                        spec_steps += 1;
+                        spec_drafted += n_draft;
+                        spec_accepted += acc;
+                        if (used_external) {
+                            ext_steps += 1;
+                            ext_accepted += acc;
+                        }
+                        int32_t committed_len = 0;
+                        bool hit_stop = false;
+                        for (int j = 0; j < acc; ++j) {
+                            if (eng.cancel_flag.load(std::memory_order_acquire)) {
+                                cancelled = true;
+                                hit_stop = true;
+                                break;
                             }
-                            if (!hit_stop && !cancelled && generated < limit_tokens) {
-                                if (eng.cancel_flag.load(std::memory_order_acquire)) {
-                                    cancelled = true;
+                            if (tok.is_stop_token(drafts[j])) {
+                                hit_stop = true;
+                                break;
+                            }
+                            committed[committed_len++] = drafts[j];
+                            ++generated;
+                            if (!emit_token(drafts[j]) || generated >= limit_tokens) {
+                                hit_stop = true;
+                                break;
+                            }
+                        }
+                        if (!hit_stop && !cancelled && generated < limit_tokens) {
+                            if (eng.cancel_flag.load(std::memory_order_acquire)) {
+                                cancelled = true;
+                                hit_stop = true;
+                            } else {
+                                next_tok = bonus_tok;
+                                if (tok.is_stop_token(next_tok)) {
                                     hit_stop = true;
                                 } else {
-                                    next_tok = bonus_tok;
-                                    if (tok.is_stop_token(next_tok)) {
-                                        hit_stop = true;
-                                    } else {
-                                        ++generated;
-                                        if (!emit_token(next_tok)) hit_stop = true;
-                                    }
+                                    committed[committed_len++] = next_tok;
+                                    ++generated;
+                                    if (!emit_token(next_tok)) hit_stop = true;
                                 }
                             }
-                            pos += emitted;
-                            if (hit_stop) break;
-                            continue;
                         }
+                        if (has_ext_drafter && committed_len > 0) {
+                            context_tokens.insert(context_tokens.end(), committed, committed + committed_len);
+                            if (ext_drafter.sync_fn != nullptr) {
+                                ext_drafter.sync_fn(ext_drafter.user_data, committed, committed_len);
+                            }
+                        }
+                        pos += emitted;
+                        if (hit_stop) break;
+                        continue;
                     }
                     if (temp > 0.0f) {
                         model.forward_logits(&next_tok, 1, pos++, logits, 0);
@@ -999,6 +1126,12 @@ WG_MOBILE_API int wg_mobile_generate(const char* prompt,
                     }
                     if (tok.is_stop_token(next_tok)) break;
                     ++generated;
+                    if (has_ext_drafter) {
+                        context_tokens.push_back(next_tok);
+                        if (ext_drafter.sync_fn != nullptr) {
+                            ext_drafter.sync_fn(ext_drafter.user_data, &next_tok, 1);
+                        }
+                    }
                     if (!emit_token(next_tok)) break;
                 }
             }
@@ -1031,6 +1164,9 @@ WG_MOBILE_API int wg_mobile_generate(const char* prompt,
         run_res.spec_drafted = spec_drafted;
         run_res.spec_accepted = spec_accepted;
         run_res.spec_mean_a = (spec_steps > 0) ? (static_cast<double>(spec_accepted + spec_steps) / static_cast<double>(spec_steps)) : 0.0;
+        run_res.ext_steps = ext_steps;
+        run_res.ext_accepted = ext_accepted;
+        run_res.ext_mean_a = (ext_steps > 0) ? (static_cast<double>(ext_accepted + ext_steps) / static_cast<double>(ext_steps)) : 0.0;
         eng.set_error("");
         return generated;
     } catch (const std::exception& e) {
@@ -1112,6 +1248,85 @@ WG_MOBILE_API int wg_mobile_get_spec_ngram(int* out_draft_k) {
     std::lock_guard<std::mutex> lk(eng.mu);
     if (out_draft_k) *out_draft_k = eng.spec_draft_k;
     return eng.spec_ngram_enabled ? 1 : 0;
+}
+
+WG_MOBILE_API int wg_mobile_set_external_drafter(wg_mobile_draft_fn draft_fn,
+                                                 wg_mobile_draft_sync_fn sync_fn,
+                                                 wg_mobile_draft_reset_fn reset_fn,
+                                                 void* user_data,
+                                                 int draft_k) {
+    auto& eng = warpgrid::mobile::detail::engine();
+    if (!draft_fn) {
+        eng.set_error("draft_fn is null");
+        return WG_MOBILE_ERR_INVALID;
+    }
+    std::lock_guard<std::mutex> lk(eng.mu);
+    if (eng.generating.load(std::memory_order_acquire) || eng.loading.load(std::memory_order_acquire)) {
+        eng.set_error("cannot change external drafter while generation or load is in progress");
+        return WG_MOBILE_ERR_BUSY;
+    }
+    const int k = (draft_k <= 0) ? 4 : std::clamp(draft_k, 1, 7);
+    eng.clear_drafter_pending.store(false, std::memory_order_relaxed);
+    eng.external_drafter.draft_fn = draft_fn;
+    eng.external_drafter.sync_fn = sync_fn;
+    eng.external_drafter.reset_fn = reset_fn;
+    eng.external_drafter.user_data = user_data;
+    eng.external_drafter.draft_k = k;
+    eng.set_error("");
+    return WG_MOBILE_OK;
+}
+
+WG_MOBILE_API int wg_mobile_clear_external_drafter(void) {
+    auto& eng = warpgrid::mobile::detail::engine();
+    std::lock_guard<std::mutex> lk(eng.mu);
+    if (eng.generating.load(std::memory_order_acquire) || eng.loading.load(std::memory_order_acquire)) {
+        eng.set_error("cannot clear external drafter while generation or load is in progress");
+        return WG_MOBILE_ERR_BUSY;
+    }
+    eng.clear_drafter_pending.store(false, std::memory_order_relaxed);
+    eng.external_drafter = warpgrid::mobile::detail::ExternalDrafterConfig{};
+    eng.set_error("");
+    return WG_MOBILE_OK;
+}
+
+WG_MOBILE_API int wg_mobile_tokenize_draft_text(const char* text,
+                                                int32_t* out_tokens,
+                                                int32_t max_tokens) {
+    auto& eng = warpgrid::mobile::detail::engine();
+    if (!text || max_tokens < 0 || (max_tokens > 0 && !out_tokens)) {
+        eng.set_error("invalid arguments to wg_mobile_tokenize_draft_text");
+        return WG_MOBILE_ERR_INVALID;
+    }
+    std::shared_ptr<warpgrid::mobile::detail::LoadedModel> lm;
+    {
+        std::lock_guard<std::mutex> lk(eng.mu);
+        if (!eng.active_model || eng.unload_pending.load(std::memory_order_acquire)) {
+            eng.set_error("no model loaded");
+            return WG_MOBILE_ERR_INVALID;
+        }
+        lm = eng.active_model;
+    }
+    if (!lm || !lm->tok) {
+        eng.set_error("no tokenizer loaded");
+        return WG_MOBILE_ERR_INVALID;
+    }
+    if (text[0] == '\0' || max_tokens == 0) {
+        return 0;
+    }
+    try {
+        const std::vector<int32_t> ids = lm->tok->encode(std::string(text), false);
+        const int32_t n = std::min<int32_t>(static_cast<int32_t>(ids.size()), max_tokens);
+        if (n > 0) {
+            std::memcpy(out_tokens, ids.data(), static_cast<size_t>(n) * sizeof(int32_t));
+        }
+        return static_cast<int>(n);
+    } catch (const std::exception& e) {
+        eng.set_error(e.what());
+        return WG_MOBILE_ERR_RUNTIME;
+    } catch (...) {
+        eng.set_error("unknown error in wg_mobile_tokenize_draft_text");
+        return WG_MOBILE_ERR_RUNTIME;
+    }
 }
 
 }  // extern "C"
