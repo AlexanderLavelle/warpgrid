@@ -156,6 +156,10 @@ public:
     MuseGlimmerDFlash2 df2;
     __nv_bfloat16* d_aux_taps = nullptr;
     int aux_stride = 0;
+    __nv_bfloat16* d_pp_taps = nullptr;
+    size_t d_pp_taps_bytes = 0;
+    std::vector<uint16_t> df2_tap_layers_0based;
+    std::vector<int> df2_precommitted_len;
 
     struct StageProfile {
         double embed_ms = 0.0;
@@ -360,18 +364,23 @@ private:
         int B, std::vector<float>& h_logits_flat);
     void linear_proj(int M, const __nv_bfloat16* A, const MuseGlimmerNvfp4Weight& W, __nv_bfloat16* C);
     void linear_proj_nvfp4_lt(int M, const __nv_bfloat16* A, const MuseGlimmerNvfp4Weight& W, __nv_bfloat16* C, bool reuse_quant_x = false);
+    void ensure_pp_taps_buffer(size_t need_bytes);
+    void scatter_remote_taps(const PpTapBundle& remote, int row_offset = 0);
+    void collect_local_pp_taps(const std::vector<uint16_t>& local_taps, int num_rows, PpTapBundle& out);
     void forward_tokens_gpu(int T, int start_pos, int slot_id, bool graph_t1, bool all_logits = false,
                             int layer_begin = 0, int layer_end = -1, bool run_embed = true, bool run_lm_head = true,
-                            int aux_tok_offset = 0);
+                            int aux_tok_offset = 0, const std::vector<uint16_t>* pp_tap_layers = nullptr);
     void pp_local_failover_replay(const int32_t* h_tokens, int T, int start_pos, int slot_id, bool all_logits,
                                   bool force_full_replay = false);
     void forward_batch_decode_kernels_gpu(int B, int layer_begin = 0, int layer_end = -1,
-                                          bool run_embed = true, bool run_lm_head = true);
+                                          bool run_embed = true, bool run_lm_head = true,
+                                          int aux_tok_offset = 0, const std::vector<uint16_t>* pp_tap_layers = nullptr);
     void forward_batch_decode_gpu(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
                                   int B, bool do_argmax,
                                   int layer_begin = 0, int layer_end = -1,
                                   bool run_embed = true, bool run_lm_head = true,
-                                  bool record_ngram = true);
+                                  bool record_ngram = true, int aux_tok_offset = 0,
+                                  const std::vector<uint16_t>* pp_tap_layers = nullptr);
     std::string lm_prefix_;
     int sliding_kv_cap_ = 2048;
     int max_batch_rows_ = 16;

@@ -1,3 +1,4 @@
+#include "models/muse_glimmer/config.hpp"
 #if !defined(WARPGRID_NO_CUDA)
 #include "models/inkling/cuda/model.hpp"
 #if defined(WARPGRID_METAL)
@@ -2443,13 +2444,16 @@ int main(int argc, char** argv) {
             fprintf(stderr, "Error: --pp-role %s requires --pp-listen <[host:]port>\n", ink::pp_role_name(pp_cfg.role));
             return 1;
         }
-        if (!dflash2_dir.empty()) {
-            fprintf(stderr, "Error: --pp-role does not yet support --dflash2 speculative decoding\n");
+        if (pp_cfg.role != ink::PpRole::Head && (!dflash2_dir.empty() || !draft_model_path.empty() || spec_ngram || draft_k > 0)) {
+            fprintf(stderr, "Error: speculative drafters (--dflash2 / --draft-model / --spec-ngram / --draft-k) are only supported on --pp-role head\n");
             return 1;
         }
-        if (pp_cfg.role != ink::PpRole::Head && (!draft_model_path.empty() || spec_ngram || draft_k > 0)) {
-            fprintf(stderr, "Error: speculative drafters (--draft-model / --spec-ngram / --draft-k) are only supported on --pp-role head\n");
+        if (!dflash2_dir.empty() && !ink::MuseGlimmerConfig::is_muse_glimmer_model_dir(model_dir)) {
+            fprintf(stderr, "Error: --pp-role + --dflash2 is currently only supported on Muse-Glimmer-1.5\n");
             return 1;
+        }
+        if (pp_cfg.role == ink::PpRole::Head && !dflash2_dir.empty() && !pp_wan_cfg.spec_batch_explicit) {
+            pp_wan_cfg.spec_batch_enabled = true;
         }
     }
 

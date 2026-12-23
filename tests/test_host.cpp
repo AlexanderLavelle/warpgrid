@@ -41239,6 +41239,469 @@ int main(int argc, char** argv) {
         EXPECT_EQ(pong.opcode, ink::ws::kOpPong);
         EXPECT_EQ(pong.payload, ping_body);
     });
+    run_test("pp_comm_multistage_tap_piggybacking_wire_quant_modes", []() {
+        const std::vector<ink::PpWireQuantMode> modes = {
+            ink::PpWireQuantMode::None,
+            ink::PpWireQuantMode::Int8,
+            ink::PpWireQuantMode::Fp8E4M3,
+        };
+        const std::vector<uint16_t> req_taps = {0u, 12u, 24u, 36u, 48u};
+        constexpr uint32_t kD = 32u;
+        constexpr uint32_t kVocab = 16u;
+
+        auto make_tap_rows = [&](uint16_t layer_id, uint32_t rows) {
+            std::vector<uint16_t> out(static_cast<size_t>(rows) * kD);
+            for (uint32_t r = 0; r < rows; ++r) {
+                for (uint32_t j = 0; j < kD; ++j) {
+                    const float v = std::sin(static_cast<float>((layer_id + 1u) * 17u + r * 7u + j)) * 2.5f;
+                    out[static_cast<size_t>(r) * kD + j] = ink::pp_f32_to_bf16(v);
+                }
+            }
+            return out;
+        };
+
+        for (ink::PpWireQuantMode qmode : modes) {
+            ink::PpConfig tail_cfg;
+            tail_cfg.role = ink::PpRole::Tail;
+            tail_cfg.layer_start = 35;
+            tail_cfg.layer_end = 51;
+            tail_cfg.listen_host = "127.0.0.1";
+            tail_cfg.listen_port = 0;
+            tail_cfg.wire_quant_mode = qmode;
+            tail_cfg.timeout_ms = 5000;
+            ink::PpComm tail(tail_cfg);
+            const int tail_port = tail.bind_listener();
+            EXPECT_TRUE(tail_port > 0);
+
+            ink::PpConfig worker_cfg;
+            worker_cfg.role = ink::PpRole::Worker;
+            worker_cfg.layer_start = 18;
+            worker_cfg.layer_end = 34;
+            worker_cfg.listen_host = "127.0.0.1";
+            worker_cfg.listen_port = 0;
+            worker_cfg.next_host = "127.0.0.1";
+            worker_cfg.next_port = tail_port;
+            worker_cfg.wire_quant_mode = qmode;
+            worker_cfg.timeout_ms = 5000;
+            ink::PpComm worker(worker_cfg);
+            const int worker_port = worker.bind_listener();
+            EXPECT_TRUE(worker_port > 0);
+
+            ink::PpHandshakeInfo base_hs{};
+            base_hs.world_size = 3;
+            base_hs.num_streams = 1;
+            base_hs.hidden_dim = kD;
+            base_hs.model_digest_u64 = 0xD2F1A542ull;
+            base_hs.num_hidden_layers = 52;
+            base_hs.vocab_size = kVocab;
+
+            bool tail_ok = false;
+            std::thread tail_thr([&]() {
+                ink::PpHandshakeInfo ths = base_hs;
+                ths.stage_rank = 2;
+                ths.layer_start = 35;
+                ths.layer_end = 51;
+                tail.accept_upstream(ths);
+                for (int step = 0; step < 5; ++step) {
+                    ink::PpMsgType mt{};
+                    ink::PpActivationHeader ah{};
+                    std::vector<uint16_t> act;
+                    ink::PpBatchActivationMsg bm{};
+                    std::vector<uint16_t> rx_taps;
+                    if (!tail.recv_next_upstream_message(mt, &ah, &act, nullptr, nullptr, nullptr, &bm, 5000, nullptr, nullptr, &rx_taps)) {
+                        return;
+                    }
+                    if (mt == ink::PpMsgType::PP_MSG_ACTIVATIONS) {
+                        ink::PpTapBundle bundle{};
+                        for (uint16_t lid : rx_taps) {
+                            if (lid >= 35u && lid <= 51u) {
+                                auto rows = make_tap_rows(lid, static_cast<uint32_t>(ah.T));
+                                bundle.append_layer(lid, static_cast<uint32_t>(ah.T), kD, false, rows.data());
+                            }
+                        }
+                        if ((ah.flags & ink::kPpActFlagWantLogits) != 0u) {
+                            std::vector<float> logits(kVocab, 1.25f);
+                            if (!tail.send_logits_return(ah.req_seq, ah.slot_id, 1, kVocab, logits.data(),
+                                                         bundle.empty() ? nullptr : &bundle)) return;
+                        } else {
+                            if (!tail.send_token_return(ah.req_seq, ah.slot_id, 42 + step, ah.T, nullptr, 1,
+                                                        bundle.empty() ? nullptr : &bundle)) return;
+                        }
+                    } else if (mt == ink::PpMsgType::PP_MSG_BATCH_ACTIVATIONS) {
+                        ink::PpTapBundle bundle{};
+                        for (uint16_t lid : bm.tap_layer_ids) {
+                            if (lid >= 35u && lid <= 51u) {
+                                auto rows = make_tap_rows(lid, static_cast<uint32_t>(bm.hdr.batch_size));
+                                bundle.append_layer(lid, static_cast<uint32_t>(bm.hdr.batch_size), kD, false, rows.data());
+                            }
+                        }
+                        if ((bm.hdr.flags & ink::kPpActFlagWantLogits) != 0u) {
+                            std::vector<float> logits(static_cast<size_t>(bm.hdr.batch_size) * kVocab, 2.5f);
+                            if (!tail.send_batch_logits_return(bm.hdr.req_seq, bm.hdr.batch_size, kVocab, logits.data(),
+                                                               bundle.empty() ? nullptr : &bundle)) return;
+                        } else {
+                            std::vector<int32_t> toks(static_cast<size_t>(bm.hdr.batch_size), 100 + step);
+                            if (!tail.send_batch_token_return(bm.hdr.req_seq, bm.hdr.batch_size, toks.data(),
+                                                              bundle.empty() ? nullptr : &bundle)) return;
+                        }
+                    } else {
+                        return;
+                    }
+                }
+                tail_ok = true;
+            });
+
+            bool worker_ok = false;
+            std::thread worker_thr([&]() {
+                ink::PpHandshakeInfo whs = base_hs;
+                whs.stage_rank = 1;
+                whs.layer_start = 18;
+                whs.layer_end = 34;
+                worker.connect_downstream(whs);
+                worker.accept_upstream(whs);
+                for (int step = 0; step < 5; ++step) {
+                    ink::PpMsgType mt{};
+                    ink::PpActivationHeader ah{};
+                    std::vector<uint16_t> act;
+                    ink::PpBatchActivationMsg bm{};
+                    std::vector<uint16_t> rx_taps;
+                    if (!worker.recv_next_upstream_message(mt, &ah, &act, nullptr, nullptr, nullptr, &bm, 5000, nullptr, nullptr, &rx_taps)) {
+                        return;
+                    }
+                    if (mt == ink::PpMsgType::PP_MSG_ACTIVATIONS) {
+                        ink::PpTapBundle local_taps{};
+                        for (uint16_t lid : rx_taps) {
+                            if (lid >= 18u && lid <= 34u) {
+                                auto rows = make_tap_rows(lid, static_cast<uint32_t>(ah.T));
+                                local_taps.append_layer(lid, static_cast<uint32_t>(ah.T), kD, false, rows.data());
+                            }
+                        }
+                        if (!worker.send_activations(ah.req_seq, ah.slot_id, ah.pos, ah.T, ah.flags, act.data(), nullptr,
+                                                     rx_taps.empty() ? nullptr : &rx_taps)) return;
+                        ink::PpTapBundle merged{};
+                        if ((ah.flags & ink::kPpActFlagWantLogits) != 0u) {
+                            ink::PpLogitsReturnHeader lh{};
+                            std::vector<float> logits;
+                            if (!worker.recv_logits_return(lh, logits, &merged)) return;
+                            merged.append_bundle(local_taps);
+                            if (!worker.send_logits_return(lh.req_seq, lh.slot_id, lh.num_rows, lh.vocab_size, logits.data(),
+                                                           merged.empty() ? nullptr : &merged)) return;
+                        } else {
+                            ink::PpTokenReturnMsg tr{};
+                            std::vector<int32_t> extra;
+                            if (!worker.recv_token_return(tr, &extra, &merged)) return;
+                            merged.append_bundle(local_taps);
+                            if (!worker.send_token_return(tr.req_seq, tr.slot_id, tr.token_id, tr.accepted_len,
+                                                          extra.empty() ? nullptr : extra.data(), tr.num_tokens,
+                                                          merged.empty() ? nullptr : &merged)) return;
+                        }
+                    } else if (mt == ink::PpMsgType::PP_MSG_BATCH_ACTIVATIONS) {
+                        ink::PpTapBundle local_taps{};
+                        for (uint16_t lid : bm.tap_layer_ids) {
+                            if (lid >= 18u && lid <= 34u) {
+                                auto rows = make_tap_rows(lid, static_cast<uint32_t>(bm.hdr.batch_size));
+                                local_taps.append_layer(lid, static_cast<uint32_t>(bm.hdr.batch_size), kD, false, rows.data());
+                            }
+                        }
+                        if (!worker.send_batch_activations(bm.hdr.req_seq, bm.hdr.batch_size, bm.slot_ids.data(),
+                                                           bm.positions.data(), bm.hdr.flags, bm.data.data(), nullptr,
+                                                           bm.tap_layer_ids.empty() ? nullptr : &bm.tap_layer_ids)) return;
+                        ink::PpTapBundle merged{};
+                        if ((bm.hdr.flags & ink::kPpActFlagWantLogits) != 0u) {
+                            ink::PpBatchLogitsReturnHeader lh{};
+                            std::vector<float> logits;
+                            if (!worker.recv_batch_logits_return(lh, logits, &merged)) return;
+                            merged.append_bundle(local_taps);
+                            if (!worker.send_batch_logits_return(lh.req_seq, lh.batch_size, lh.vocab_size, logits.data(),
+                                                                 merged.empty() ? nullptr : &merged)) return;
+                        } else {
+                            ink::PpBatchTokenReturnHeader th{};
+                            std::vector<int32_t> toks;
+                            if (!worker.recv_batch_token_return(th, toks, &merged)) return;
+                            merged.append_bundle(local_taps);
+                            if (!worker.send_batch_token_return(th.req_seq, th.batch_size, toks.data(),
+                                                                merged.empty() ? nullptr : &merged)) return;
+                        }
+                    } else {
+                        return;
+                    }
+                }
+                worker_ok = true;
+            });
+
+            ink::PpConfig head_cfg;
+            head_cfg.role = ink::PpRole::Head;
+            head_cfg.layer_start = 0;
+            head_cfg.layer_end = 17;
+            head_cfg.next_host = "127.0.0.1";
+            head_cfg.next_port = worker_port;
+            head_cfg.wire_quant_mode = qmode;
+            head_cfg.timeout_ms = 5000;
+            ink::PpComm head(head_cfg);
+            ink::PpHandshakeInfo hhs = base_hs;
+            hhs.stage_rank = 0;
+            hhs.layer_start = 0;
+            hhs.layer_end = 17;
+            head.connect_downstream(hhs);
+
+            auto check_bundle = [&](const ink::PpTapBundle& b, uint32_t expected_rows) {
+                EXPECT_EQ(b.num_rows, expected_rows);
+                EXPECT_EQ(b.hidden_dim, kD);
+                EXPECT_EQ(b.layer_ids.size(), 3u);
+                const float tol = (qmode == ink::PpWireQuantMode::None) ? 0.0f
+                                : ((qmode == ink::PpWireQuantMode::Int8) ? 0.08f : 0.25f);
+                const std::vector<uint16_t> expected_lids = {24u, 36u, 48u};
+                for (uint16_t elid : expected_lids) {
+                    size_t idx = b.layer_ids.size();
+                    for (size_t i = 0; i < b.layer_ids.size(); ++i) {
+                        if (b.layer_ids[i] == elid) { idx = i; break; }
+                    }
+                    EXPECT_TRUE(idx < b.layer_ids.size());
+                    const auto ref = make_tap_rows(elid, expected_rows);
+                    const uint16_t* got = b.data.data() + idx * static_cast<size_t>(expected_rows) * kD;
+                    for (size_t k = 0; k < ref.size(); ++k) {
+                        if (qmode == ink::PpWireQuantMode::None) {
+                            EXPECT_EQ(got[k], ref[k]);
+                        } else {
+                            EXPECT_TRUE(std::fabs(ink::pp_bf16_to_f32(got[k]) - ink::pp_bf16_to_f32(ref[k])) <= tol);
+                        }
+                    }
+                }
+            };
+
+            std::vector<uint16_t> act2(2u * kD, 0x3F80u);
+            ink::PpTokenReturnMsg tr{};
+            ink::PpTapBundle rx_bundle{};
+            EXPECT_TRUE(head.send_activations(1ull, 0, 0, 2, 0u, act2.data(), nullptr, &req_taps));
+            EXPECT_TRUE(head.recv_token_return(tr, nullptr, &rx_bundle));
+            EXPECT_EQ(tr.token_id, 42);
+            check_bundle(rx_bundle, 2u);
+
+            ink::PpLogitsReturnHeader lh{};
+            std::vector<float> logits;
+            rx_bundle.clear();
+            EXPECT_TRUE(head.send_activations(2ull, 0, 2, 2, ink::kPpActFlagWantLogits, act2.data(), nullptr, &req_taps));
+            EXPECT_TRUE(head.recv_logits_return(lh, logits, &rx_bundle));
+            EXPECT_EQ(logits.size(), static_cast<size_t>(kVocab));
+            check_bundle(rx_bundle, 2u);
+
+            const std::vector<int32_t> sids = {0, 0, 0};
+            const std::vector<int32_t> pos3 = {4, 5, 6};
+            std::vector<uint16_t> act3(3u * kD, 0x3F80u);
+            ink::PpBatchTokenReturnHeader bth{};
+            std::vector<int32_t> btoks;
+            rx_bundle.clear();
+            EXPECT_TRUE(head.send_batch_activations(3ull, 3, sids.data(), pos3.data(), 0u, act3.data(), nullptr, &req_taps));
+            EXPECT_TRUE(head.recv_batch_token_return(bth, btoks, &rx_bundle));
+            EXPECT_EQ(btoks.size(), 3u);
+            check_bundle(rx_bundle, 3u);
+
+            ink::PpBatchLogitsReturnHeader blh{};
+            std::vector<float> blogits;
+            rx_bundle.clear();
+            EXPECT_TRUE(head.send_batch_activations(4ull, 3, sids.data(), pos3.data(), ink::kPpActFlagWantLogits,
+                                                    act3.data(), nullptr, &req_taps));
+            EXPECT_TRUE(head.recv_batch_logits_return(blh, blogits, &rx_bundle));
+            EXPECT_EQ(blogits.size(), static_cast<size_t>(3u * kVocab));
+            check_bundle(rx_bundle, 3u);
+
+            rx_bundle.clear();
+            EXPECT_TRUE(head.send_activations(5ull, 0, 7, 1, 0u, act2.data()));
+            EXPECT_TRUE(head.recv_token_return(tr, nullptr, &rx_bundle));
+            EXPECT_TRUE(rx_bundle.empty());
+
+            head.close_all();
+            worker_thr.join();
+            tail_thr.join();
+            worker.close_all();
+            tail.close_all();
+            EXPECT_TRUE(worker_ok);
+            EXPECT_TRUE(tail_ok);
+        }
+    });
+    run_test("pp_comm_dflash2_loopback_tap_assembly_and_rollback_parity", []() {
+        constexpr uint32_t kD = 16u;
+        constexpr uint32_t kStride = 16u;
+        const std::vector<int> target_layer_ids_1based = {1, 13, 25, 37, 49};
+        const std::vector<uint16_t> tap_layers_0based = {0u, 12u, 24u, 36u, 48u};
+
+        auto synth_tap = [&](uint16_t layer_0b, uint32_t row) {
+            std::vector<uint16_t> v(kD);
+            for (uint32_t j = 0; j < kD; ++j) {
+                v[j] = ink::pp_f32_to_bf16(static_cast<float>(layer_0b + 1u) * 0.25f + static_cast<float>(row * kD + j) * 0.01f);
+            }
+            return v;
+        };
+
+        ink::PpConfig tail_cfg;
+        tail_cfg.role = ink::PpRole::Tail;
+        tail_cfg.layer_start = 26;
+        tail_cfg.layer_end = 51;
+        tail_cfg.listen_host = "127.0.0.1";
+        tail_cfg.listen_port = 0;
+        tail_cfg.timeout_ms = 5000;
+        ink::PpComm tail(tail_cfg);
+        const int tail_port = tail.bind_listener();
+        EXPECT_TRUE(tail_port > 0);
+
+        ink::PpHandshakeInfo base_hs{};
+        base_hs.world_size = 2;
+        base_hs.num_streams = 1;
+        base_hs.hidden_dim = kD;
+        base_hs.model_digest_u64 = 0xDF201122ull;
+        base_hs.num_hidden_layers = 52;
+        base_hs.vocab_size = 1024;
+
+        ink::PpRollbackSlotMsg got_rollback{};
+        bool tail_ok = false;
+        std::thread tail_thr([&]() {
+            ink::PpHandshakeInfo ths = base_hs;
+            ths.stage_rank = 1;
+            ths.layer_start = 26;
+            ths.layer_end = 51;
+            tail.accept_upstream(ths);
+
+            ink::PpMsgType mt{};
+            ink::PpActivationHeader ah{};
+            std::vector<uint16_t> act;
+            ink::PpBatchActivationMsg bm{};
+            ink::PpRollbackSlotMsg rb{};
+            std::vector<uint16_t> rx_taps;
+
+            if (!tail.recv_next_upstream_message(mt, &ah, &act, nullptr, &rb, nullptr, &bm, 5000, nullptr, nullptr, &rx_taps)) return;
+            if (mt != ink::PpMsgType::PP_MSG_ACTIVATIONS || ah.T != 3) return;
+            ink::PpTapBundle pbundle{};
+            for (uint16_t lid : rx_taps) {
+                if (lid >= 26u && lid <= 51u) {
+                    std::vector<uint16_t> rows;
+                    for (uint32_t r = 0; r < 3u; ++r) {
+                        auto row = synth_tap(lid, r);
+                        rows.insert(rows.end(), row.begin(), row.end());
+                    }
+                    pbundle.append_layer(lid, 3u, kD, false, rows.data());
+                }
+            }
+            if (!tail.send_token_return(ah.req_seq, ah.slot_id, 10, 3, nullptr, 1, &pbundle)) return;
+
+            if (!tail.recv_next_upstream_message(mt, &ah, &act, nullptr, &rb, nullptr, &bm, 5000, nullptr, nullptr, &rx_taps)) return;
+            if (mt != ink::PpMsgType::PP_MSG_BATCH_ACTIVATIONS || bm.hdr.batch_size != 4) return;
+            ink::PpTapBundle vbundle{};
+            for (uint16_t lid : bm.tap_layer_ids) {
+                if (lid >= 26u && lid <= 51u) {
+                    std::vector<uint16_t> rows;
+                    for (uint32_t r = 0; r < 4u; ++r) {
+                        auto row = synth_tap(lid, 3u + r);
+                        rows.insert(rows.end(), row.begin(), row.end());
+                    }
+                    vbundle.append_layer(lid, 4u, kD, false, rows.data());
+                }
+            }
+            const int32_t verify_toks[4] = {11, 99, 13, 14};
+            if (!tail.send_batch_token_return(bm.hdr.req_seq, 4, verify_toks, &vbundle)) return;
+
+            if (!tail.recv_next_upstream_message(mt, &ah, &act, nullptr, &rb, nullptr, &bm, 5000)) return;
+            if (mt != ink::PpMsgType::PP_MSG_ROLLBACK_SLOT) return;
+            got_rollback = rb;
+            tail_ok = true;
+        });
+
+        ink::PpConfig head_cfg;
+        head_cfg.role = ink::PpRole::Head;
+        head_cfg.layer_start = 0;
+        head_cfg.layer_end = 25;
+        head_cfg.next_host = "127.0.0.1";
+        head_cfg.next_port = tail_port;
+        head_cfg.timeout_ms = 5000;
+        ink::PpComm head(head_cfg);
+        ink::PpHandshakeInfo hhs = base_hs;
+        hhs.stage_rank = 0;
+        hhs.layer_start = 0;
+        hhs.layer_end = 25;
+        head.connect_downstream(hhs);
+
+        std::vector<uint16_t> aux_taps(target_layer_ids_1based.size() * kStride * kD, 0u);
+        auto scatter_bundle = [&](const ink::PpTapBundle& b, uint32_t row_off) {
+            for (size_t bi = 0; bi < b.layer_ids.size(); ++bi) {
+                for (size_t ti = 0; ti < target_layer_ids_1based.size(); ++ti) {
+                    if (static_cast<uint16_t>(target_layer_ids_1based[ti] - 1) == b.layer_ids[bi]) {
+                        const uint16_t* src = b.data.data() + bi * static_cast<size_t>(b.num_rows) * kD;
+                        uint16_t* dst = aux_taps.data() + (ti * kStride + row_off) * kD;
+                        std::memcpy(dst, src, static_cast<size_t>(b.num_rows) * kD * sizeof(uint16_t));
+                    }
+                }
+            }
+        };
+
+        for (size_t ti = 0; ti < target_layer_ids_1based.size(); ++ti) {
+            const uint16_t lid = static_cast<uint16_t>(target_layer_ids_1based[ti] - 1);
+            if (lid <= 25u) {
+                for (uint32_t r = 0; r < 3u; ++r) {
+                    auto row = synth_tap(lid, r);
+                    std::memcpy(aux_taps.data() + (ti * kStride + r) * kD, row.data(), kD * sizeof(uint16_t));
+                }
+            }
+        }
+        std::vector<uint16_t> prefill_act(3u * kD, 0x3F80u);
+        ink::PpTokenReturnMsg tr{};
+        ink::PpTapBundle p_remote{};
+        EXPECT_TRUE(head.send_activations(10ull, 0, 0, 3, 0u, prefill_act.data(), nullptr, &tap_layers_0based));
+        EXPECT_TRUE(head.recv_token_return(tr, nullptr, &p_remote));
+        scatter_bundle(p_remote, 0u);
+
+        for (size_t ti = 0; ti < target_layer_ids_1based.size(); ++ti) {
+            const uint16_t lid = static_cast<uint16_t>(target_layer_ids_1based[ti] - 1);
+            for (uint32_t r = 0; r < 3u; ++r) {
+                const auto ref = synth_tap(lid, r);
+                const uint16_t* got = aux_taps.data() + (ti * kStride + r) * kD;
+                for (uint32_t j = 0; j < kD; ++j) EXPECT_EQ(got[j], ref[j]);
+            }
+        }
+
+        const int32_t drafts[3] = {11, 12, 13};
+        const auto pack = ink::pack_pp_spec_batch(0, 3, tr.token_id, drafts, 3);
+        for (size_t ti = 0; ti < target_layer_ids_1based.size(); ++ti) {
+            const uint16_t lid = static_cast<uint16_t>(target_layer_ids_1based[ti] - 1);
+            if (lid <= 25u) {
+                for (uint32_t r = 0; r < 4u; ++r) {
+                    auto row = synth_tap(lid, 3u + r);
+                    std::memcpy(aux_taps.data() + (ti * kStride + r) * kD, row.data(), kD * sizeof(uint16_t));
+                }
+            }
+        }
+        std::vector<uint16_t> verify_act(4u * kD, 0x3F80u);
+        ink::PpBatchTokenReturnHeader bth{};
+        std::vector<int32_t> verify_out;
+        ink::PpTapBundle v_remote{};
+        EXPECT_TRUE(head.send_batch_activations(11ull, 4, pack.slot_ids.data(), pack.positions.data(), 0u,
+                                                verify_act.data(), nullptr, &tap_layers_0based));
+        EXPECT_TRUE(head.recv_batch_token_return(bth, verify_out, &v_remote));
+        scatter_bundle(v_remote, 0u);
+
+        const auto outcome = ink::verify_pp_spec_greedy(3, drafts, 3, verify_out.data());
+        EXPECT_EQ(outcome.accepted, 1);
+        EXPECT_EQ(outcome.next_token, 99);
+        EXPECT_TRUE(outcome.needs_rollback);
+        EXPECT_EQ(outcome.rollback_pos, 5);
+        EXPECT_TRUE(head.send_rollback_slot(0, outcome.rollback_pos, 12ull));
+
+        const int emitted = outcome.accepted + 1;
+        EXPECT_EQ(emitted, 2);
+        for (size_t ti = 0; ti < target_layer_ids_1based.size(); ++ti) {
+            const uint16_t lid = static_cast<uint16_t>(target_layer_ids_1based[ti] - 1);
+            for (int r = 0; r < emitted; ++r) {
+                const auto ref = synth_tap(lid, 3u + static_cast<uint32_t>(r));
+                const uint16_t* got = aux_taps.data() + (ti * kStride + static_cast<uint32_t>(r)) * kD;
+                for (uint32_t j = 0; j < kD; ++j) EXPECT_EQ(got[j], ref[j]);
+            }
+        }
+
+        head.close_all();
+        tail_thr.join();
+        tail.close_all();
+        EXPECT_TRUE(tail_ok);
+        EXPECT_EQ(got_rollback.slot_id, 0);
+        EXPECT_EQ(got_rollback.new_pos, 5);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

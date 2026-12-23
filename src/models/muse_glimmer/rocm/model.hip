@@ -324,12 +324,14 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         : std::max(max_slots, 16);
 
     if (pp_cfg.enabled()) {
-        if (!dflash2_dir.empty()) {
-            throw std::runtime_error("PP mode does not yet support DFlash2 speculative decoding (--dflash2); use --spec-ngram");
-        }
-        if (pp_cfg.role != PpRole::Head && (spec_ngram || draft_k > 0)) {
-            spec_ngram = false;
-            draft_k = 0;
+        if (pp_cfg.role != PpRole::Head) {
+            dflash2_dir.clear();
+            if (spec_ngram || draft_k > 0) {
+                spec_ngram = false;
+                draft_k = 0;
+            }
+        } else if (!dflash2_dir.empty() && !pp_wan_cfg.spec_batch_explicit) {
+            pp_wan_cfg.spec_batch_enabled = true;
         }
         use_hip_graph = false;
         if (!pp_cfg.auto_layers) {
@@ -351,13 +353,21 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         const bool est_load_all = (pp_cfg.role == PpRole::Head && pp_cfg.local_fallback);
         const uint64_t embed_b = (pp_cfg.role == PpRole::Head)
             ? (((uint64_t)cfg.vocab_size * (uint64_t)D * 9ull) / 16ull) : 0ull;
-        const uint64_t lm_b = (pp_cfg.role == PpRole::Tail || pp_cfg.role == PpRole::Worker || est_load_all)
+        const uint64_t lm_b = (pp_cfg.role == PpRole::Tail || pp_cfg.role == PpRole::Worker || est_load_all ||
+                               (pp_cfg.role == PpRole::Head && !dflash2_dir.empty()))
             ? ((((uint64_t)cfg.vocab_size * (uint64_t)D * 9ull) / 16ull) + (uint64_t)D * 2ull) : 0ull;
         const uint64_t act_b = (uint64_t)est_max_T *
             (uint64_t)(3 * D + 3 * Qdim + 2 * KVdim + 3 * I) * sizeof(__hip_bfloat16);
         const uint64_t deq_b = (uint64_t)std::max(I, D) * (uint64_t)std::max(I, D) * sizeof(__hip_bfloat16);
         const uint64_t log_b = (uint64_t)est_max_L * (uint64_t)cfg.vocab_size * sizeof(float);
-        const uint64_t fixed_reserve = embed_b + lm_b + act_b + deq_b + log_b;
+        const uint64_t df2_b = (pp_cfg.role == PpRole::Head && !dflash2_dir.empty())
+            ? ((5ull * (3ull * (uint64_t)Qdim * (uint64_t)D + 2ull * (uint64_t)KVdim * (uint64_t)D +
+                        3ull * (uint64_t)I * (uint64_t)D) * 9ull) / 16ull +
+               (5ull * (uint64_t)D * (uint64_t)D * 9ull) / 16ull +
+               5ull * (uint64_t)max_slots * 2048ull * (uint64_t)KVdim * 4ull +
+               5ull * (uint64_t)est_max_T * (uint64_t)D * sizeof(__hip_bfloat16))
+            : 0ull;
+        const uint64_t fixed_reserve = embed_b + lm_b + act_b + deq_b + log_b + df2_b;
         const uint64_t usable_free_b = (local_free_b > fixed_reserve)
             ? (static_cast<uint64_t>(local_free_b) - fixed_reserve) : 0ull;
         struct RankCapWire {
@@ -513,6 +523,12 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         const size_t n_taps = df2.target_layer_ids.size();
         d_aux_taps = reinterpret_cast<__hip_bfloat16*>(
             gpu_alloc(n_taps * (size_t)aux_taps_stride * (size_t)D * sizeof(__hip_bfloat16)));
+        df2_tap_layers_0based.clear();
+        for (int lid_1b : df2.target_layer_ids) {
+            const int idx0 = muse_glimmer_dflash2_tap_layer_index(lid_1b);
+            if (idx0 >= 0) df2_tap_layers_0based.push_back(static_cast<uint16_t>(idx0));
+        }
+        df2_precommitted_len.assign((size_t)max_slots, 0);
         if (draft_k > df2.block_size - 1) draft_k = df2.block_size - 1;
     }
 
@@ -565,7 +581,8 @@ bool MuseGlimmerModel::load_pp_layer_range(
 
     const bool load_all_local = (pp_cfg.enabled() && pp_cfg.role == PpRole::Head && pp_cfg.local_fallback);
     const bool need_embed = (!pp_cfg.enabled()) || (pp_cfg.role == PpRole::Head);
-    const bool need_lm_head = (!pp_cfg.enabled()) || (pp_cfg.role == PpRole::Tail) || load_all_local || need_tail_head;
+    const bool need_lm_head = (!pp_cfg.enabled()) || (pp_cfg.role == PpRole::Tail) || load_all_local || need_tail_head ||
+                              (pp_cfg.role == PpRole::Head && !dflash2_dir.empty());
     const int load_start = (!pp_cfg.enabled() || load_all_local) ? 0 : pp_layer_start;
     const int load_end = (!pp_cfg.enabled() || load_all_local) ? (cfg.num_hidden_layers - 1) : pp_layer_end;
 
@@ -1069,9 +1086,53 @@ void MuseGlimmerModel::linear_proj(
         HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
 }
 
+void MuseGlimmerModel::ensure_pp_taps_buffer(size_t need_bytes) {
+    if (need_bytes == 0u || (d_pp_taps && d_pp_taps_bytes >= need_bytes)) return;
+    if (d_pp_taps) {
+        gpu_free(d_pp_taps);
+        d_pp_taps = nullptr;
+        d_pp_taps_bytes = 0;
+    }
+    d_pp_taps = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(need_bytes));
+    d_pp_taps_bytes = need_bytes;
+}
+
+void MuseGlimmerModel::scatter_remote_taps(const PpTapBundle& remote, int row_offset) {
+    if (!df2.loaded || !d_aux_taps || remote.empty() || remote.hidden_dim != (uint32_t)cfg.hidden_size) return;
+    if (row_offset < 0 || row_offset + (int)remote.num_rows > aux_taps_stride) return;
+    const size_t D = (size_t)cfg.hidden_size;
+    const size_t rows_elems = (size_t)remote.num_rows * D;
+    for (size_t ri = 0; ri < remote.layer_ids.size(); ++ri) {
+        const uint16_t lid = remote.layer_ids[ri];
+        for (size_t ti = 0; ti < df2.target_layer_ids.size(); ++ti) {
+            if (muse_glimmer_dflash2_tap_layer_index(df2.target_layer_ids[ti]) == (int)lid) {
+                __hip_bfloat16* dst = d_aux_taps + (ti * (size_t)aux_taps_stride + (size_t)row_offset) * D;
+                const uint16_t* src = remote.data.data() + ri * rows_elems;
+                MG_CHECK_HIP(hipMemcpyAsync(dst, src, rows_elems * sizeof(uint16_t), hipMemcpyHostToDevice, stream));
+            }
+        }
+    }
+    MG_CHECK_HIP(hipStreamSynchronize(stream));
+}
+
+void MuseGlimmerModel::collect_local_pp_taps(const std::vector<uint16_t>& local_taps, int num_rows, PpTapBundle& out) {
+    out.clear();
+    if (local_taps.empty() || !d_pp_taps || num_rows <= 0) return;
+    const size_t D = (size_t)cfg.hidden_size;
+    const size_t total_elems = local_taps.size() * (size_t)num_rows * D;
+    std::vector<uint16_t> host_buf(total_elems);
+    MG_CHECK_HIP(hipMemcpyAsync(host_buf.data(), d_pp_taps, total_elems * sizeof(uint16_t), hipMemcpyDeviceToHost, stream));
+    MG_CHECK_HIP(hipStreamSynchronize(stream));
+    const size_t rows_elems = (size_t)num_rows * D;
+    for (size_t i = 0; i < local_taps.size(); ++i) {
+        out.append_layer(local_taps[i], (uint32_t)num_rows, (uint32_t)D, false, host_buf.data() + i * rows_elems);
+    }
+}
+
 void MuseGlimmerModel::forward_tokens_gpu(
     int T, int start_pos, int slot_id, bool graph_t1, bool all_logits,
-    int layer_begin, int layer_end, bool run_embed, bool run_lm_head, int aux_tok_offset) {
+    int layer_begin, int layer_end, bool run_embed, bool run_lm_head, int aux_tok_offset,
+    const std::vector<uint16_t>* pp_tap_layers) {
     const int eff_end = (layer_end < 0) ? (cfg.num_hidden_layers - 1) : layer_end;
     const int D = cfg.hidden_size;
     const int I = (tp_inter_local_ > 0) ? tp_inter_local_ : cfg.intermediate_size;
@@ -1213,6 +1274,16 @@ void MuseGlimmerModel::forward_tokens_gpu(
                 }
             }
         }
+        if (pp_tap_layers != nullptr && !pp_tap_layers->empty() && d_pp_taps) {
+            for (size_t ti = 0; ti < pp_tap_layers->size(); ++ti) {
+                if ((int)(*pp_tap_layers)[ti] == l) {
+                    __hip_bfloat16* dst_tap = d_pp_taps + ti * (size_t)T * (size_t)D;
+                    MG_CHECK_HIP(hipMemcpyAsync(
+                        dst_tap, d_hidden, (size_t)T * (size_t)D * sizeof(__hip_bfloat16),
+                        hipMemcpyDeviceToDevice, stream));
+                }
+            }
+        }
     }
 
     if (run_lm_head) {
@@ -1279,11 +1350,15 @@ int32_t MuseGlimmerModel::forward_and_greedy_impl(const int32_t* h_tokens, int T
     pp_replay_slot_if_needed(slot_id, start_pos);
     const bool is_failed_over = (tp_rank == 0) ? (pp_comm && pp_comm->is_failed_over()) : tp_failed_over_;
     if (is_pp_head && !is_failed_over) {
+        if (df2.loaded && slot_id >= 0 && slot_id < (int)df2_precommitted_len.size()) {
+            df2_precommitted_len[slot_id] = 0;
+        }
         int pos = start_pos;
         int offset = 0;
         int32_t tok = 0;
         while (offset < T) {
             const int n = std::min(max_batch_tokens, T - offset);
+            const bool is_last = (offset + n >= T);
             pp_record_slot_tokens(slot_id, pos, h_tokens + offset, n);
             MG_CHECK_HIP(hipMemcpyAsync(d_tokens, h_tokens + offset, (size_t)n * sizeof(int32_t), hipMemcpyHostToDevice, stream));
             forward_tokens_gpu(n, pos, slot_id, false, false, pp_layer_start, pp_layer_end, true, false);
@@ -1294,9 +1369,11 @@ int32_t MuseGlimmerModel::forward_and_greedy_impl(const int32_t* h_tokens, int T
                 if (pp_act_buf.size() < elems) pp_act_buf.resize(elems);
                 MG_CHECK_HIP(hipMemcpyAsync(pp_act_buf.data(), d_hidden, elems * sizeof(uint16_t), hipMemcpyDeviceToHost, stream));
                 MG_CHECK_HIP(hipStreamSynchronize(stream));
+                const std::vector<uint16_t>* tap_req = df2.loaded ? &df2_tap_layers_0based : nullptr;
                 PpTokenReturnMsg tr{};
-                if (!pp_comm || !pp_comm->send_activations(++pp_req_seq, slot_id, pos, n, 0u, pp_act_buf.data()) ||
-                    !pp_comm->recv_token_return(tr)) {
+                PpTapBundle remote_taps{};
+                if (!pp_comm || !pp_comm->send_activations(++pp_req_seq, slot_id, pos, n, 0u, pp_act_buf.data(), nullptr, tap_req) ||
+                    !pp_comm->recv_token_return(tr, nullptr, tap_req ? &remote_taps : nullptr)) {
                     PpDownstreamFailedHeader df{};
                     const bool got_df = pp_comm && pp_comm->wait_for_downstream_failed(df);
                     const uint32_t dead_rank = got_df ? df.failed_stage_rank : 1u;
@@ -1309,6 +1386,13 @@ int32_t MuseGlimmerModel::forward_and_greedy_impl(const int32_t* h_tokens, int T
                         pp_status = pp_cfg.local_fallback ? 1u : 2u;
                     }
                 } else {
+                    if (tap_req) {
+                        scatter_remote_taps(remote_taps, 0);
+                        if (!is_last && slot_id >= 0 && slot_id < (int)df2_precommitted_len.size()) {
+                            commit_dspark_context(n, pos, slot_id, 0);
+                            df2_precommitted_len[slot_id] += n;
+                        }
+                    }
                     tok = tr.token_id;
                 }
                 if (tp_size > 1) {
@@ -1465,6 +1549,9 @@ int32_t MuseGlimmerModel::forward_and_sample_impl(
     const bool is_failed_over = (tp_rank == 0) ? (pp_comm && pp_comm->is_failed_over()) : tp_failed_over_;
     if (is_pp_head && !is_failed_over) {
         record_ngram_tokens(slot_id, start_pos, h_tokens, T);
+        if (df2.loaded && slot_id >= 0 && slot_id < (int)df2_precommitted_len.size()) {
+            df2_precommitted_len[slot_id] = 0;
+        }
         int pos = start_pos;
         int offset = 0;
         int32_t tok = 0;
@@ -1481,11 +1568,13 @@ int32_t MuseGlimmerModel::forward_and_sample_impl(
                 if (pp_act_buf.size() < elems) pp_act_buf.resize(elems);
                 MG_CHECK_HIP(hipMemcpyAsync(pp_act_buf.data(), d_hidden, elems * sizeof(uint16_t), hipMemcpyDeviceToHost, stream));
                 MG_CHECK_HIP(hipStreamSynchronize(stream));
+                const std::vector<uint16_t>* tap_req = df2.loaded ? &df2_tap_layers_0based : nullptr;
                 const uint32_t flags = is_last ? kPpActFlagTailSample : 0u;
                 PpTokenReturnMsg tr{};
+                PpTapBundle remote_taps{};
                 if (!pp_comm ||
-                    !pp_comm->send_activations(++pp_req_seq, slot_id, pos, n, flags, pp_act_buf.data(), is_last ? &sp : nullptr) ||
-                    !pp_comm->recv_token_return(tr)) {
+                    !pp_comm->send_activations(++pp_req_seq, slot_id, pos, n, flags, pp_act_buf.data(), is_last ? &sp : nullptr, tap_req) ||
+                    !pp_comm->recv_token_return(tr, nullptr, tap_req ? &remote_taps : nullptr)) {
                     PpDownstreamFailedHeader df{};
                     const bool got_df = pp_comm && pp_comm->wait_for_downstream_failed(df);
                     const uint32_t dead_rank = got_df ? df.failed_stage_rank : 1u;
@@ -1498,6 +1587,13 @@ int32_t MuseGlimmerModel::forward_and_sample_impl(
                         pp_status = pp_cfg.local_fallback ? 1u : 2u;
                     }
                 } else {
+                    if (tap_req) {
+                        scatter_remote_taps(remote_taps, 0);
+                        if (!is_last && slot_id >= 0 && slot_id < (int)df2_precommitted_len.size()) {
+                            commit_dspark_context(n, pos, slot_id, 0);
+                            df2_precommitted_len[slot_id] += n;
+                        }
+                    }
                     tok = tr.token_id;
                 }
                 if (tp_size > 1) {
@@ -1607,6 +1703,9 @@ void MuseGlimmerModel::forward_logits_impl(
     pp_replay_slot_if_needed(slot_id, start_pos);
     const bool is_failed_over = (tp_rank == 0) ? (pp_comm && pp_comm->is_failed_over()) : tp_failed_over_;
     if (is_pp_head && !is_failed_over) {
+        if (df2.loaded && slot_id >= 0 && slot_id < (int)df2_precommitted_len.size()) {
+            df2_precommitted_len[slot_id] = 0;
+        }
         int pos = start_pos;
         int offset = 0;
         while (offset < T) {
@@ -1622,15 +1721,24 @@ void MuseGlimmerModel::forward_logits_impl(
                 if (pp_act_buf.size() < elems) pp_act_buf.resize(elems);
                 MG_CHECK_HIP(hipMemcpyAsync(pp_act_buf.data(), d_hidden, elems * sizeof(uint16_t), hipMemcpyDeviceToHost, stream));
                 MG_CHECK_HIP(hipStreamSynchronize(stream));
+                const std::vector<uint16_t>* tap_req = df2.loaded ? &df2_tap_layers_0based : nullptr;
                 const uint32_t flags = is_last ? kPpActFlagWantLogits : 0u;
-                bool ok = pp_comm && pp_comm->send_activations(++pp_req_seq, slot_id, pos, n, flags, pp_act_buf.data());
+                PpTapBundle remote_taps{};
+                bool ok = pp_comm && pp_comm->send_activations(++pp_req_seq, slot_id, pos, n, flags, pp_act_buf.data(), nullptr, tap_req);
                 if (ok) {
                     if (is_last) {
                         PpLogitsReturnHeader lh{};
-                        ok = pp_comm->recv_logits_return(lh, h_logits);
+                        ok = pp_comm->recv_logits_return(lh, h_logits, tap_req ? &remote_taps : nullptr);
                     } else {
                         PpTokenReturnMsg tr{};
-                        ok = pp_comm->recv_token_return(tr);
+                        ok = pp_comm->recv_token_return(tr, nullptr, tap_req ? &remote_taps : nullptr);
+                    }
+                }
+                if (ok && tap_req) {
+                    scatter_remote_taps(remote_taps, 0);
+                    if (!is_last && slot_id >= 0 && slot_id < (int)df2_precommitted_len.size()) {
+                        commit_dspark_context(n, pos, slot_id, 0);
+                        df2_precommitted_len[slot_id] += n;
                     }
                 }
                 if (!ok) {
@@ -1750,7 +1858,8 @@ void MuseGlimmerModel::forward_logits_impl(
 }
 
 void MuseGlimmerModel::forward_batch_decode_kernels_gpu(
-    int B, int layer_begin, int layer_end, bool run_embed, bool run_lm_head) {
+    int B, int layer_begin, int layer_end, bool run_embed, bool run_lm_head,
+    int aux_tok_offset, const std::vector<uint16_t>* pp_tap_layers) {
     const int D = cfg.hidden_size;
     const int I = (tp_inter_local_ > 0) ? tp_inter_local_ : cfg.intermediate_size;
     const int Hq = (tp_q_heads_ > 0) ? tp_q_heads_ : cfg.num_attention_heads;
@@ -1825,13 +1934,24 @@ void MuseGlimmerModel::forward_batch_decode_kernels_gpu(
                 B, D, cfg.post_norm_eps, cfg.rms_norm_eps, false, stream);
         }
         if (df2.loaded && d_aux_taps) {
+            const size_t aux_off = (size_t)std::max(0, aux_tok_offset);
             for (size_t ti = 0; ti < df2.target_layer_ids.size(); ++ti) {
                 if (muse_glimmer_dflash2_tap_layer_index(df2.target_layer_ids[ti]) == l) {
-                    __hip_bfloat16* dst_tap = d_aux_taps + ti * (size_t)aux_taps_stride * (size_t)D;
+                    __hip_bfloat16* dst_tap = d_aux_taps + (ti * (size_t)aux_taps_stride + aux_off) * (size_t)D;
                     MG_CHECK_HIP(hipMemcpyAsync(
                         dst_tap, d_hidden, (size_t)B * (size_t)D * sizeof(__hip_bfloat16),
                         hipMemcpyDeviceToDevice, stream));
                     break;
+                }
+            }
+        }
+        if (pp_tap_layers != nullptr && !pp_tap_layers->empty() && d_pp_taps) {
+            for (size_t ti = 0; ti < pp_tap_layers->size(); ++ti) {
+                if ((int)(*pp_tap_layers)[ti] == l) {
+                    __hip_bfloat16* dst_tap = d_pp_taps + ti * (size_t)B * (size_t)D;
+                    MG_CHECK_HIP(hipMemcpyAsync(
+                        dst_tap, d_hidden, (size_t)B * (size_t)D * sizeof(__hip_bfloat16),
+                        hipMemcpyDeviceToDevice, stream));
                 }
             }
         }
@@ -1848,7 +1968,7 @@ void MuseGlimmerModel::forward_batch_decode_kernels_gpu(
 void MuseGlimmerModel::forward_batch_decode_gpu(
     const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
     int B, bool do_argmax, int layer_begin, int layer_end, bool run_embed, bool run_lm_head,
-    bool record_ngram) {
+    bool record_ngram, int aux_tok_offset, const std::vector<uint16_t>* pp_tap_layers) {
     const int eff_begin = std::max(0, layer_begin);
     const int eff_end = (layer_end < 0) ? (cfg.num_hidden_layers - 1)
                                         : std::min(layer_end, cfg.num_hidden_layers - 1);
@@ -1898,7 +2018,7 @@ void MuseGlimmerModel::forward_batch_decode_gpu(
         return;
     }
 
-    forward_batch_decode_kernels_gpu(B, eff_begin, eff_end, run_embed, run_lm_head);
+    forward_batch_decode_kernels_gpu(B, eff_begin, eff_end, run_embed, run_lm_head, aux_tok_offset, pp_tap_layers);
     if (run_lm_head && do_argmax) {
         launch_mg_argmax_f32(d_logits_f32, B, cfg.vocab_size, d_out_ids, stream);
     }
@@ -1966,6 +2086,7 @@ void MuseGlimmerModel::forward_batch_decode_greedy_impl(
         for (int b = 0; b < B; ++b) {
             pp_record_slot_tokens(h_slots[b], h_positions[b], h_tokens + b, 1);
         }
+        const std::vector<uint16_t>* tap_req = df2.loaded ? &df2_tap_layers_0based : nullptr;
         const int req_mb = pp_wan_cfg.effective_microbatches(B, true, is_failed_over);
         const auto mb_plan = plan_pp_microbatches(B, req_mb, tp_size == 1);
         uint8_t pp_status = 0u;
@@ -1978,7 +2099,7 @@ void MuseGlimmerModel::forward_batch_decode_greedy_impl(
                 [&](int mb_idx, const PpMicrobatchSlice& sl) -> bool {
                     forward_batch_decode_gpu(
                         h_tokens + sl.offset, h_slots + sl.offset, h_positions + sl.offset,
-                        sl.count, false, pp_layer_start, pp_layer_end, true, false);
+                        sl.count, false, pp_layer_start, pp_layer_end, true, false, true, sl.offset);
                     const size_t elems = (size_t)sl.count * (size_t)cfg.hidden_size;
                     mb_act[mb_idx].resize(elems);
                     MG_CHECK_HIP(hipMemcpyAsync(mb_act[mb_idx].data(), d_hidden, elems * sizeof(uint16_t), hipMemcpyDeviceToHost, stream));
@@ -1989,16 +2110,18 @@ void MuseGlimmerModel::forward_batch_decode_greedy_impl(
                     mb_seq[mb_idx] = ++pp_req_seq;
                     return pp_comm->send_batch_activations(
                         mb_seq[mb_idx], sl.count, h_slots + sl.offset, h_positions + sl.offset,
-                        0u, mb_act[mb_idx].data());
+                        0u, mb_act[mb_idx].data(), nullptr, tap_req);
                 },
                 [&](int mb_idx, const PpMicrobatchSlice& sl) -> bool {
                     PpBatchTokenReturnHeader th{};
                     std::vector<int32_t> toks;
-                    if (!pp_comm->recv_batch_token_return(th, toks) ||
+                    PpTapBundle remote_taps{};
+                    if (!pp_comm->recv_batch_token_return(th, toks, tap_req ? &remote_taps : nullptr) ||
                         th.req_seq != mb_seq[mb_idx] || th.batch_size != sl.count ||
                         (int)toks.size() != sl.count) {
                         return false;
                     }
+                    if (tap_req) scatter_remote_taps(remote_taps, sl.offset);
                     if (h_out_tokens) {
                         std::memcpy(h_out_tokens + sl.offset, toks.data(), (size_t)sl.count * sizeof(int32_t));
                     }
@@ -2027,13 +2150,15 @@ void MuseGlimmerModel::forward_batch_decode_greedy_impl(
                 MG_CHECK_HIP(hipStreamSynchronize(stream));
                 PpBatchTokenReturnHeader th{};
                 std::vector<int32_t> toks;
+                PpTapBundle remote_taps{};
                 bool ok = pp_comm &&
-                          pp_comm->send_batch_activations(++pp_req_seq, B, h_slots, h_positions, 0u, pp_act_buf.data()) &&
-                          pp_comm->recv_batch_token_return(th, toks) &&
+                          pp_comm->send_batch_activations(++pp_req_seq, B, h_slots, h_positions, 0u, pp_act_buf.data(), nullptr, tap_req) &&
+                          pp_comm->recv_batch_token_return(th, toks, tap_req ? &remote_taps : nullptr) &&
                           th.batch_size == B && (int)toks.size() == B;
-                if (ok && h_out_tokens) {
-                    std::memcpy(h_out_tokens, toks.data(), (size_t)B * sizeof(int32_t));
-                } else if (!ok) {
+                if (ok) {
+                    if (tap_req) scatter_remote_taps(remote_taps, 0);
+                    if (h_out_tokens) std::memcpy(h_out_tokens, toks.data(), (size_t)B * sizeof(int32_t));
+                } else {
                     PpDownstreamFailedHeader df{};
                     const bool got_df = pp_comm && pp_comm->wait_for_downstream_failed(df);
                     const uint32_t dead_rank = got_df ? df.failed_stage_rank : 1u;
@@ -2175,6 +2300,7 @@ void MuseGlimmerModel::forward_batch_decode_logits_impl(
         for (int b = 0; b < B; ++b) {
             pp_record_slot_tokens(h_slots[b], h_positions[b], h_tokens + b, 1);
         }
+        const std::vector<uint16_t>* tap_req = df2.loaded ? &df2_tap_layers_0based : nullptr;
         const int req_mb = pp_wan_cfg.effective_microbatches(B, true, is_failed_over);
         const auto mb_plan = plan_pp_microbatches(B, req_mb, tp_size == 1);
         uint8_t pp_status = 0u;
@@ -2188,7 +2314,7 @@ void MuseGlimmerModel::forward_batch_decode_logits_impl(
                 [&](int mb_idx, const PpMicrobatchSlice& sl) -> bool {
                     forward_batch_decode_gpu(
                         h_tokens + sl.offset, h_slots + sl.offset, h_positions + sl.offset,
-                        sl.count, false, pp_layer_start, pp_layer_end, true, false);
+                        sl.count, false, pp_layer_start, pp_layer_end, true, false, true, sl.offset);
                     const size_t elems = (size_t)sl.count * (size_t)cfg.hidden_size;
                     mb_act[mb_idx].resize(elems);
                     MG_CHECK_HIP(hipMemcpyAsync(mb_act[mb_idx].data(), d_hidden, elems * sizeof(uint16_t), hipMemcpyDeviceToHost, stream));
@@ -2199,17 +2325,19 @@ void MuseGlimmerModel::forward_batch_decode_logits_impl(
                     mb_seq[mb_idx] = ++pp_req_seq;
                     return pp_comm->send_batch_activations(
                         mb_seq[mb_idx], sl.count, h_slots + sl.offset, h_positions + sl.offset,
-                        kPpActFlagWantLogits, mb_act[mb_idx].data());
+                        kPpActFlagWantLogits, mb_act[mb_idx].data(), nullptr, tap_req);
                 },
                 [&](int mb_idx, const PpMicrobatchSlice& sl) -> bool {
                     PpBatchLogitsReturnHeader lh{};
                     std::vector<float> slice_logits;
-                    if (!pp_comm->recv_batch_logits_return(lh, slice_logits) ||
+                    PpTapBundle remote_taps{};
+                    if (!pp_comm->recv_batch_logits_return(lh, slice_logits, tap_req ? &remote_taps : nullptr) ||
                         lh.req_seq != mb_seq[mb_idx] || lh.batch_size != sl.count ||
                         lh.vocab_size != (uint32_t)cfg.vocab_size ||
                         slice_logits.size() != (size_t)sl.count * (size_t)cfg.vocab_size) {
                         return false;
                     }
+                    if (tap_req) scatter_remote_taps(remote_taps, sl.offset);
                     std::memcpy(h_logits_flat.data() + (size_t)sl.offset * (size_t)cfg.vocab_size,
                                 slice_logits.data(), slice_logits.size() * sizeof(float));
                     return true;
@@ -2236,11 +2364,15 @@ void MuseGlimmerModel::forward_batch_decode_logits_impl(
                 MG_CHECK_HIP(hipMemcpyAsync(pp_act_buf.data(), d_hidden, elems * sizeof(uint16_t), hipMemcpyDeviceToHost, stream));
                 MG_CHECK_HIP(hipStreamSynchronize(stream));
                 PpBatchLogitsReturnHeader lh{};
+                PpTapBundle remote_taps{};
                 bool ok = pp_comm &&
-                          pp_comm->send_batch_activations(++pp_req_seq, B, h_slots, h_positions, kPpActFlagWantLogits, pp_act_buf.data()) &&
-                          pp_comm->recv_batch_logits_return(lh, h_logits_flat) &&
+                          pp_comm->send_batch_activations(++pp_req_seq, B, h_slots, h_positions, kPpActFlagWantLogits, pp_act_buf.data(), nullptr, tap_req) &&
+                          pp_comm->recv_batch_logits_return(lh, h_logits_flat, tap_req ? &remote_taps : nullptr) &&
                           lh.batch_size == B && lh.vocab_size == (uint32_t)cfg.vocab_size &&
                           h_logits_flat.size() == (size_t)B * (size_t)cfg.vocab_size;
+                if (ok && tap_req) {
+                    scatter_remote_taps(remote_taps, 0);
+                }
                 if (!ok) {
                     PpDownstreamFailedHeader df{};
                     const bool got_df = pp_comm && pp_comm->wait_for_downstream_failed(df);
@@ -2329,6 +2461,15 @@ void MuseGlimmerModel::forward_batch_decode_logits_impl(
 
 void MuseGlimmerModel::commit_dspark_context(int accepted_len, int start_pos, int slot_id, int aux_tok_offset) {
     if (!df2.loaded || !d_aux_taps || accepted_len <= 0) return;
+    if (slot_id >= 0 && slot_id < (int)df2_precommitted_len.size()) {
+        int& pre = df2_precommitted_len[slot_id];
+        if (pre > 0 && aux_tok_offset == 0 && accepted_len > pre) {
+            start_pos += pre;
+            accepted_len -= pre;
+            pre = 0;
+        }
+    }
+    if (accepted_len <= 0) return;
     const __hip_bfloat16* base = d_aux_taps + (size_t)aux_tok_offset * (size_t)cfg.hidden_size;
     df2.store_context_kv(base, aux_taps_stride, accepted_len, start_pos, slot_id);
 }
@@ -2387,8 +2528,30 @@ void MuseGlimmerModel::forward_verify_greedy(
         if (!use_spec_batch) {
             const size_t saved_ng = (spec_ngram && slot_id >= 0 && slot_id < max_slots)
                 ? slot_ngram_hist[slot_id].size() : 0u;
+            const size_t n_taps = (df2.loaded && d_aux_taps) ? df2.target_layer_ids.size() : 0u;
+            const size_t D = (size_t)cfg.hidden_size;
+            std::vector<uint16_t> seq_taps(n_taps * (size_t)L * D);
             for (int t = 0; t < L; ++t) {
                 h_out_tokens[t] = forward_and_greedy(h_tokens + t, 1, start_pos + t, slot_id);
+                if (n_taps > 0u) {
+                    for (size_t ti = 0; ti < n_taps; ++ti) {
+                        MG_CHECK_HIP(hipMemcpyAsync(
+                            seq_taps.data() + (ti * (size_t)L + (size_t)t) * D,
+                            d_aux_taps + ti * (size_t)aux_taps_stride * D,
+                            D * sizeof(uint16_t), hipMemcpyDeviceToHost, stream));
+                    }
+                    MG_CHECK_HIP(hipStreamSynchronize(stream));
+                }
+            }
+            if (n_taps > 0u) {
+                const size_t dst_off = (size_t)std::max(0, aux_tok_offset);
+                for (size_t ti = 0; ti < n_taps; ++ti) {
+                    MG_CHECK_HIP(hipMemcpyAsync(
+                        d_aux_taps + (ti * (size_t)aux_taps_stride + dst_off) * D,
+                        seq_taps.data() + ti * (size_t)L * D,
+                        (size_t)L * D * sizeof(uint16_t), hipMemcpyHostToDevice, stream));
+                }
+                MG_CHECK_HIP(hipStreamSynchronize(stream));
             }
             if (spec_ngram && slot_id >= 0 && slot_id < max_slots && slot_ngram_hist[slot_id].size() > saved_ng) {
                 slot_ngram_hist[slot_id].resize(saved_ng);
@@ -2408,14 +2571,17 @@ void MuseGlimmerModel::forward_verify_greedy(
         if (pp_act_buf.size() < elems) pp_act_buf.resize(elems);
         MG_CHECK_HIP(hipMemcpyAsync(pp_act_buf.data(), d_hidden, elems * sizeof(uint16_t), hipMemcpyDeviceToHost, stream));
         MG_CHECK_HIP(hipStreamSynchronize(stream));
+        const std::vector<uint16_t>* tap_req = df2.loaded ? &df2_tap_layers_0based : nullptr;
         PpBatchTokenReturnHeader th{};
         std::vector<int32_t> toks;
+        PpTapBundle remote_taps{};
         const uint64_t seq = ++pp_req_seq;
         const bool ok =
-            pp_comm->send_batch_activations(seq, L, pack.slot_ids.data(), pack.positions.data(), 0u, pp_act_buf.data()) &&
-            pp_comm->recv_batch_token_return(th, toks) &&
+            pp_comm->send_batch_activations(seq, L, pack.slot_ids.data(), pack.positions.data(), 0u, pp_act_buf.data(), nullptr, tap_req) &&
+            pp_comm->recv_batch_token_return(th, toks, tap_req ? &remote_taps : nullptr) &&
             th.req_seq == seq && th.batch_size == L && (int)toks.size() == L;
         if (ok) {
+            if (tap_req) scatter_remote_taps(remote_taps, aux_tok_offset);
             std::memcpy(h_out_tokens, toks.data(), (size_t)L * sizeof(int32_t));
             const auto outcome = verify_pp_spec_greedy(start_pos, h_tokens + 1, draft_k_in, h_out_tokens);
             pp_wan_telemetry.record_spec_round(draft_k_in, outcome.accepted, outcome.needs_rollback);
@@ -2536,14 +2702,17 @@ void MuseGlimmerModel::forward_batch_verify_greedy(
         if (pp_act_buf.size() < elems) pp_act_buf.resize(elems);
         MG_CHECK_HIP(hipMemcpyAsync(pp_act_buf.data(), d_hidden, elems * sizeof(uint16_t), hipMemcpyDeviceToHost, stream));
         MG_CHECK_HIP(hipStreamSynchronize(stream));
+        const std::vector<uint16_t>* tap_req = df2.loaded ? &df2_tap_layers_0based : nullptr;
         PpBatchTokenReturnHeader th{};
         std::vector<int32_t> toks;
+        PpTapBundle remote_taps{};
         const uint64_t seq = ++pp_req_seq;
         const bool ok =
-            pp_comm->send_batch_activations(seq, total, pack.slot_ids.data(), pack.positions.data(), 0u, pp_act_buf.data()) &&
-            pp_comm->recv_batch_token_return(th, toks) &&
+            pp_comm->send_batch_activations(seq, total, pack.slot_ids.data(), pack.positions.data(), 0u, pp_act_buf.data(), nullptr, tap_req) &&
+            pp_comm->recv_batch_token_return(th, toks, tap_req ? &remote_taps : nullptr) &&
             th.req_seq == seq && th.batch_size == total && (int)toks.size() == total;
         if (ok) {
+            if (tap_req) scatter_remote_taps(remote_taps, 0);
             std::memcpy(h_out_tokens, toks.data(), (size_t)total * sizeof(int32_t));
             for (int b = 0; b < B; ++b) {
                 const auto outcome = verify_pp_spec_greedy(
@@ -2647,6 +2816,7 @@ SpecVerifyResult MuseGlimmerModel::forward_verify_sampled(
             pp_wan_cfg.effective_spec_batch(true, true) && L <= max_batch_rows_ && L <= kPpMaxBatchSize;
         std::vector<float> pp_logits;
         bool ok = false;
+        const std::vector<uint16_t>* tap_req = df2.loaded ? &df2_tap_layers_0based : nullptr;
         if (use_spec_batch) {
             const auto pack = pack_pp_spec_batch(slot_id, start_pos, h_tokens[0], h_tokens + 1, draft_k_in);
             pp_record_slot_tokens(slot_id, start_pos, pack.tokens.data(), L);
@@ -2657,21 +2827,45 @@ SpecVerifyResult MuseGlimmerModel::forward_verify_sampled(
             MG_CHECK_HIP(hipMemcpyAsync(pp_act_buf.data(), d_hidden, elems * sizeof(uint16_t), hipMemcpyDeviceToHost, stream));
             MG_CHECK_HIP(hipStreamSynchronize(stream));
             PpBatchLogitsReturnHeader lh{};
+            PpTapBundle remote_taps{};
             const uint64_t seq = ++pp_req_seq;
             ok = pp_comm->send_batch_activations(
-                     seq, L, pack.slot_ids.data(), pack.positions.data(), kPpActFlagWantLogits, pp_act_buf.data()) &&
-                 pp_comm->recv_batch_logits_return(lh, pp_logits) &&
+                     seq, L, pack.slot_ids.data(), pack.positions.data(), kPpActFlagWantLogits, pp_act_buf.data(), nullptr, tap_req) &&
+                 pp_comm->recv_batch_logits_return(lh, pp_logits, tap_req ? &remote_taps : nullptr) &&
                  lh.req_seq == seq && lh.batch_size == L && lh.vocab_size == (uint32_t)cfg.vocab_size &&
                  pp_logits.size() == (size_t)L * (size_t)cfg.vocab_size;
+            if (ok && tap_req) scatter_remote_taps(remote_taps, aux_tok_offset);
         } else {
             const size_t saved_ng = (spec_ngram && slot_id >= 0 && slot_id < max_slots)
                 ? slot_ngram_hist[slot_id].size() : 0u;
+            const size_t n_taps = (df2.loaded && d_aux_taps) ? df2.target_layer_ids.size() : 0u;
+            const size_t D = (size_t)cfg.hidden_size;
+            std::vector<uint16_t> seq_taps(n_taps * (size_t)L * D);
             pp_logits.resize((size_t)L * (size_t)cfg.vocab_size);
             std::vector<float> row;
             for (int t = 0; t < L; ++t) {
                 forward_logits(h_tokens + t, 1, start_pos + t, row, slot_id);
                 std::memcpy(pp_logits.data() + (size_t)t * (size_t)cfg.vocab_size,
                             row.data(), (size_t)cfg.vocab_size * sizeof(float));
+                if (n_taps > 0u) {
+                    for (size_t ti = 0; ti < n_taps; ++ti) {
+                        MG_CHECK_HIP(hipMemcpyAsync(
+                            seq_taps.data() + (ti * (size_t)L + (size_t)t) * D,
+                            d_aux_taps + ti * (size_t)aux_taps_stride * D,
+                            D * sizeof(uint16_t), hipMemcpyDeviceToHost, stream));
+                    }
+                    MG_CHECK_HIP(hipStreamSynchronize(stream));
+                }
+            }
+            if (n_taps > 0u) {
+                const size_t dst_off = (size_t)std::max(0, aux_tok_offset);
+                for (size_t ti = 0; ti < n_taps; ++ti) {
+                    MG_CHECK_HIP(hipMemcpyAsync(
+                        d_aux_taps + (ti * (size_t)aux_taps_stride + dst_off) * D,
+                        seq_taps.data() + ti * (size_t)L * D,
+                        (size_t)L * D * sizeof(uint16_t), hipMemcpyHostToDevice, stream));
+                }
+                MG_CHECK_HIP(hipStreamSynchronize(stream));
             }
             if (spec_ngram && slot_id >= 0 && slot_id < max_slots && slot_ngram_hist[slot_id].size() > saved_ng) {
                 slot_ngram_hist[slot_id].resize(saved_ng);
@@ -2832,16 +3026,19 @@ void MuseGlimmerModel::forward_batch_verify_sampled(
         if (pp_act_buf.size() < elems) pp_act_buf.resize(elems);
         MG_CHECK_HIP(hipMemcpyAsync(pp_act_buf.data(), d_hidden, elems * sizeof(uint16_t), hipMemcpyDeviceToHost, stream));
         MG_CHECK_HIP(hipStreamSynchronize(stream));
+        const std::vector<uint16_t>* tap_req = df2.loaded ? &df2_tap_layers_0based : nullptr;
         PpBatchLogitsReturnHeader lh{};
         std::vector<float> pp_logits;
+        PpTapBundle remote_taps{};
         const uint64_t seq = ++pp_req_seq;
         const bool ok =
             pp_comm->send_batch_activations(
-                seq, total, pack.slot_ids.data(), pack.positions.data(), kPpActFlagWantLogits, pp_act_buf.data()) &&
-            pp_comm->recv_batch_logits_return(lh, pp_logits) &&
+                seq, total, pack.slot_ids.data(), pack.positions.data(), kPpActFlagWantLogits, pp_act_buf.data(), nullptr, tap_req) &&
+            pp_comm->recv_batch_logits_return(lh, pp_logits, tap_req ? &remote_taps : nullptr) &&
             lh.req_seq == seq && lh.batch_size == total && lh.vocab_size == (uint32_t)cfg.vocab_size &&
             pp_logits.size() == (size_t)total * (size_t)cfg.vocab_size;
         if (ok) {
+            if (tap_req) scatter_remote_taps(remote_taps, 0);
             for (int b = 0; b < B; ++b) {
                 const float* slot_logits = pp_logits.data() + (size_t)b * (size_t)L * (size_t)cfg.vocab_size;
                 const auto outcome = verify_pp_spec_sampled(
@@ -2955,6 +3152,7 @@ void MuseGlimmerModel::forward_batch_decode_tail_sampled_impl(
     for (int b = 0; b < B; ++b) {
         pp_record_slot_tokens(h_slots[b], h_positions[b], h_tokens + b, 1);
     }
+    const std::vector<uint16_t>* tap_req = df2.loaded ? &df2_tap_layers_0based : nullptr;
     const int req_mb = pp_wan_cfg.effective_microbatches(B, true, now_failed_over);
     const auto mb_plan = plan_pp_microbatches(B, req_mb, tp_size == 1);
     uint8_t pp_status = 0u;
@@ -2967,7 +3165,7 @@ void MuseGlimmerModel::forward_batch_decode_tail_sampled_impl(
             [&](int mb_idx, const PpMicrobatchSlice& sl) -> bool {
                 forward_batch_decode_gpu(
                     h_tokens + sl.offset, h_slots + sl.offset, h_positions + sl.offset,
-                    sl.count, false, pp_layer_start, pp_layer_end, true, false);
+                    sl.count, false, pp_layer_start, pp_layer_end, true, false, true, sl.offset);
                 const size_t elems = (size_t)sl.count * (size_t)cfg.hidden_size;
                 mb_act[mb_idx].resize(elems);
                 MG_CHECK_HIP(hipMemcpyAsync(mb_act[mb_idx].data(), d_hidden, elems * sizeof(uint16_t), hipMemcpyDeviceToHost, stream));
@@ -2978,16 +3176,18 @@ void MuseGlimmerModel::forward_batch_decode_tail_sampled_impl(
                 mb_seq[mb_idx] = ++pp_req_seq;
                 return pp_comm->send_batch_activations(
                     mb_seq[mb_idx], sl.count, h_slots + sl.offset, h_positions + sl.offset,
-                    kPpActFlagTailSample, mb_act[mb_idx].data(), sp + sl.offset);
+                    kPpActFlagTailSample, mb_act[mb_idx].data(), sp + sl.offset, tap_req);
             },
             [&](int mb_idx, const PpMicrobatchSlice& sl) -> bool {
                 PpBatchTokenReturnHeader th{};
                 std::vector<int32_t> toks;
-                if (!pp_comm->recv_batch_token_return(th, toks) ||
+                PpTapBundle remote_taps{};
+                if (!pp_comm->recv_batch_token_return(th, toks, tap_req ? &remote_taps : nullptr) ||
                     th.req_seq != mb_seq[mb_idx] || th.batch_size != sl.count ||
                     (int)toks.size() != sl.count) {
                     return false;
                 }
+                if (tap_req) scatter_remote_taps(remote_taps, sl.offset);
                 if (h_out_tokens) {
                     std::memcpy(h_out_tokens + sl.offset, toks.data(), (size_t)sl.count * sizeof(int32_t));
                 }
@@ -3016,14 +3216,16 @@ void MuseGlimmerModel::forward_batch_decode_tail_sampled_impl(
             MG_CHECK_HIP(hipStreamSynchronize(stream));
             PpBatchTokenReturnHeader th{};
             std::vector<int32_t> toks;
+            PpTapBundle remote_taps{};
             bool ok = pp_comm && sp &&
                       pp_comm->send_batch_activations(
-                          ++pp_req_seq, B, h_slots, h_positions, kPpActFlagTailSample, pp_act_buf.data(), sp) &&
-                      pp_comm->recv_batch_token_return(th, toks) &&
+                          ++pp_req_seq, B, h_slots, h_positions, kPpActFlagTailSample, pp_act_buf.data(), sp, tap_req) &&
+                      pp_comm->recv_batch_token_return(th, toks, tap_req ? &remote_taps : nullptr) &&
                       th.batch_size == B && (int)toks.size() == B;
-            if (ok && h_out_tokens) {
-                std::memcpy(h_out_tokens, toks.data(), (size_t)B * sizeof(int32_t));
-            } else if (!ok) {
+            if (ok) {
+                if (tap_req) scatter_remote_taps(remote_taps, 0);
+                if (h_out_tokens) std::memcpy(h_out_tokens, toks.data(), (size_t)B * sizeof(int32_t));
+            } else {
                 PpDownstreamFailedHeader df{};
                 const bool got_df = pp_comm && pp_comm->wait_for_downstream_failed(df);
                 const uint32_t dead_rank = got_df ? df.failed_stage_rank : 1u;
@@ -3210,7 +3412,8 @@ void MuseGlimmerModel::run_pp_worker_loop() {
         PpBatchActivationMsg batch{};
         PpSamplingParams sp{};
         std::vector<PpAssignLayersHeader> assign_chain;
-        if (!pp_comm->recv_next_upstream_message(mt, &ah, &act, &rst, &rb, &hb, &batch, -1, &sp, &assign_chain)) {
+        std::vector<uint16_t> rx_taps;
+        if (!pp_comm->recv_next_upstream_message(mt, &ah, &act, &rst, &rb, &hb, &batch, -1, &sp, &assign_chain, &rx_taps)) {
             if (!reconnect_upstream()) break;
             continue;
         }
@@ -3289,29 +3492,44 @@ void MuseGlimmerModel::run_pp_worker_loop() {
                 tp_comm.ctrl.broadcast_bytes(&cmd, sizeof(cmd));
                 tp_comm.ctrl.broadcast_bytes(act.data(), act.size() * sizeof(uint16_t));
             }
+            std::vector<uint16_t> local_taps;
+            for (uint16_t lid : rx_taps) {
+                if ((int)lid >= pp_layer_start && (int)lid <= pp_layer_end) {
+                    local_taps.push_back(lid);
+                }
+            }
+            if (!local_taps.empty()) {
+                ensure_pp_taps_buffer(local_taps.size() * (size_t)ah.T * (size_t)cfg.hidden_size * sizeof(__hip_bfloat16));
+            }
             MG_CHECK_HIP(hipMemcpyAsync(d_hidden, act.data(), act.size() * sizeof(uint16_t), hipMemcpyHostToDevice, stream));
-            forward_tokens_gpu(ah.T, ah.pos, ah.slot_id, false, all_logits, pp_layer_start, pp_layer_end, false, is_tail);
+            forward_tokens_gpu(ah.T, ah.pos, ah.slot_id, false, all_logits, pp_layer_start, pp_layer_end, false, is_tail,
+                               0, local_taps.empty() ? nullptr : &local_taps);
+            PpTapBundle local_bundle{};
+            if (!local_taps.empty()) {
+                collect_local_pp_taps(local_taps, ah.T, local_bundle);
+            }
             if (is_tail) {
                 const int n_rows = all_logits ? ah.T : 1;
+                const PpTapBundle* tap_out = local_bundle.empty() ? nullptr : &local_bundle;
                 bool sent_ok = false;
                 if (want_logits) {
                     std::vector<float> h_logits((size_t)n_rows * (size_t)cfg.vocab_size);
                     MG_CHECK_HIP(hipMemcpyAsync(h_logits.data(), d_logits_f32, h_logits.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
                     MG_CHECK_HIP(hipStreamSynchronize(stream));
-                    sent_ok = pp_comm->send_logits_return(ah.req_seq, ah.slot_id, n_rows, (uint32_t)cfg.vocab_size, h_logits.data());
+                    sent_ok = pp_comm->send_logits_return(ah.req_seq, ah.slot_id, n_rows, (uint32_t)cfg.vocab_size, h_logits.data(), tap_out);
                 } else if (tail_sample) {
                     std::vector<float> h_logits((size_t)cfg.vocab_size);
                     MG_CHECK_HIP(hipMemcpyAsync(h_logits.data(), d_logits_f32, h_logits.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
                     MG_CHECK_HIP(hipStreamSynchronize(stream));
                     const int32_t tok = pp_sample_token(h_logits.data(), cfg.vocab_size, sp, cfg.final_logit_softcapping);
-                    sent_ok = pp_comm->send_token_return(ah.req_seq, ah.slot_id, tok, ah.T);
+                    sent_ok = pp_comm->send_token_return(ah.req_seq, ah.slot_id, tok, ah.T, nullptr, 1, tap_out);
                 } else {
                     launch_mg_argmax_f32(d_logits_f32, n_rows, cfg.vocab_size, d_out_ids, stream);
                     std::vector<int32_t> toks((size_t)n_rows);
                     MG_CHECK_HIP(hipMemcpyAsync(toks.data(), d_out_ids, toks.size() * sizeof(int32_t), hipMemcpyDeviceToHost, stream));
                     MG_CHECK_HIP(hipStreamSynchronize(stream));
                     sent_ok = pp_comm->send_token_return(ah.req_seq, ah.slot_id, toks[0], ah.T,
-                                                         n_rows > 1 ? toks.data() : nullptr, n_rows);
+                                                         n_rows > 1 ? toks.data() : nullptr, n_rows, tap_out);
                 }
                 if (!sent_ok) {
                     if (!reconnect_upstream()) break;
@@ -3323,30 +3541,35 @@ void MuseGlimmerModel::run_pp_worker_loop() {
                 MG_CHECK_HIP(hipMemcpyAsync(pp_act_buf.data(), d_hidden, elems * sizeof(uint16_t), hipMemcpyDeviceToHost, stream));
                 MG_CHECK_HIP(hipStreamSynchronize(stream));
                 if (!pp_comm->send_activations(ah.req_seq, ah.slot_id, ah.pos, ah.T, ah.flags, pp_act_buf.data(),
-                                               tail_sample ? &sp : nullptr)) {
+                                               tail_sample ? &sp : nullptr, rx_taps.empty() ? nullptr : &rx_taps)) {
                     if (!handle_downstream_failure(ah.req_seq) && !reconnect_upstream()) break;
                     continue;
                 }
+                PpTapBundle merged_taps{};
                 if (want_logits) {
                     PpLogitsReturnHeader lh{};
                     std::vector<float> h_logits;
-                    if (!pp_comm->recv_logits_return(lh, h_logits)) {
+                    if (!pp_comm->recv_logits_return(lh, h_logits, &merged_taps)) {
                         if (!handle_downstream_failure(ah.req_seq) && !reconnect_upstream()) break;
                         continue;
                     }
-                    if (!pp_comm->send_logits_return(lh.req_seq, lh.slot_id, lh.num_rows, lh.vocab_size, h_logits.data())) {
+                    merged_taps.append_bundle(local_bundle);
+                    if (!pp_comm->send_logits_return(lh.req_seq, lh.slot_id, lh.num_rows, lh.vocab_size, h_logits.data(),
+                                                     merged_taps.empty() ? nullptr : &merged_taps)) {
                         if (!reconnect_upstream()) break;
                         continue;
                     }
                 } else {
                     PpTokenReturnMsg tr{};
                     std::vector<int32_t> extra;
-                    if (!pp_comm->recv_token_return(tr, &extra)) {
+                    if (!pp_comm->recv_token_return(tr, &extra, &merged_taps)) {
                         if (!handle_downstream_failure(ah.req_seq) && !reconnect_upstream()) break;
                         continue;
                     }
+                    merged_taps.append_bundle(local_bundle);
                     if (!pp_comm->send_token_return(tr.req_seq, tr.slot_id, tr.token_id, tr.accepted_len,
-                                                    extra.empty() ? nullptr : extra.data(), tr.num_tokens)) {
+                                                    extra.empty() ? nullptr : extra.data(), tr.num_tokens,
+                                                    merged_taps.empty() ? nullptr : &merged_taps)) {
                         if (!reconnect_upstream()) break;
                         continue;
                     }
@@ -3387,16 +3610,31 @@ void MuseGlimmerModel::run_pp_worker_loop() {
                 tp_comm.ctrl.broadcast_bytes(batch.positions.data(), (size_t)B * sizeof(int32_t));
                 tp_comm.ctrl.broadcast_bytes(batch.data.data(), batch.data.size() * sizeof(uint16_t));
             }
+            std::vector<uint16_t> local_taps;
+            for (uint16_t lid : batch.tap_layer_ids) {
+                if ((int)lid >= pp_layer_start && (int)lid <= pp_layer_end) {
+                    local_taps.push_back(lid);
+                }
+            }
+            if (!local_taps.empty()) {
+                ensure_pp_taps_buffer(local_taps.size() * (size_t)B * (size_t)cfg.hidden_size * sizeof(__hip_bfloat16));
+            }
             MG_CHECK_HIP(hipMemcpyAsync(d_hidden, batch.data.data(), batch.data.size() * sizeof(uint16_t), hipMemcpyHostToDevice, stream));
             forward_batch_decode_gpu(nullptr, batch.slot_ids.data(), batch.positions.data(), B,
-                                     is_tail && !want_logits && !tail_sample, pp_layer_start, pp_layer_end, false, is_tail);
+                                     is_tail && !want_logits && !tail_sample, pp_layer_start, pp_layer_end, false, is_tail,
+                                     true, 0, local_taps.empty() ? nullptr : &local_taps);
+            PpTapBundle local_bundle{};
+            if (!local_taps.empty()) {
+                collect_local_pp_taps(local_taps, B, local_bundle);
+            }
             if (is_tail) {
+                const PpTapBundle* tap_out = local_bundle.empty() ? nullptr : &local_bundle;
                 bool sent_ok = false;
                 if (want_logits) {
                     std::vector<float> h_logits((size_t)B * (size_t)cfg.vocab_size);
                     MG_CHECK_HIP(hipMemcpyAsync(h_logits.data(), d_logits_f32, h_logits.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
                     MG_CHECK_HIP(hipStreamSynchronize(stream));
-                    sent_ok = pp_comm->send_batch_logits_return(batch.hdr.req_seq, B, (uint32_t)cfg.vocab_size, h_logits.data());
+                    sent_ok = pp_comm->send_batch_logits_return(batch.hdr.req_seq, B, (uint32_t)cfg.vocab_size, h_logits.data(), tap_out);
                 } else if (tail_sample) {
                     std::vector<float> h_logits((size_t)B * (size_t)cfg.vocab_size);
                     MG_CHECK_HIP(hipMemcpyAsync(h_logits.data(), d_logits_f32, h_logits.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
@@ -3407,12 +3645,12 @@ void MuseGlimmerModel::run_pp_worker_loop() {
                             h_logits.data() + (size_t)b * (size_t)cfg.vocab_size, cfg.vocab_size,
                             batch.sample_params[(size_t)b], cfg.final_logit_softcapping);
                     }
-                    sent_ok = pp_comm->send_batch_token_return(batch.hdr.req_seq, B, toks.data());
+                    sent_ok = pp_comm->send_batch_token_return(batch.hdr.req_seq, B, toks.data(), tap_out);
                 } else {
                     std::vector<int32_t> toks((size_t)B);
                     MG_CHECK_HIP(hipMemcpyAsync(toks.data(), d_out_ids, toks.size() * sizeof(int32_t), hipMemcpyDeviceToHost, stream));
                     MG_CHECK_HIP(hipStreamSynchronize(stream));
-                    sent_ok = pp_comm->send_batch_token_return(batch.hdr.req_seq, B, toks.data());
+                    sent_ok = pp_comm->send_batch_token_return(batch.hdr.req_seq, B, toks.data(), tap_out);
                 }
                 if (!sent_ok) {
                     if (!reconnect_upstream()) break;
@@ -3425,29 +3663,35 @@ void MuseGlimmerModel::run_pp_worker_loop() {
                 MG_CHECK_HIP(hipStreamSynchronize(stream));
                 if (!pp_comm->send_batch_activations(batch.hdr.req_seq, B, batch.slot_ids.data(),
                                                      batch.positions.data(), batch.hdr.flags, pp_act_buf.data(),
-                                                     tail_sample ? batch.sample_params.data() : nullptr)) {
+                                                     tail_sample ? batch.sample_params.data() : nullptr,
+                                                     batch.tap_layer_ids.empty() ? nullptr : &batch.tap_layer_ids)) {
                     if (!handle_downstream_failure(batch.hdr.req_seq) && !reconnect_upstream()) break;
                     continue;
                 }
+                PpTapBundle merged_taps{};
                 if (want_logits) {
                     PpBatchLogitsReturnHeader lh{};
                     std::vector<float> h_logits;
-                    if (!pp_comm->recv_batch_logits_return(lh, h_logits)) {
+                    if (!pp_comm->recv_batch_logits_return(lh, h_logits, &merged_taps)) {
                         if (!handle_downstream_failure(batch.hdr.req_seq) && !reconnect_upstream()) break;
                         continue;
                     }
-                    if (!pp_comm->send_batch_logits_return(lh.req_seq, lh.batch_size, lh.vocab_size, h_logits.data())) {
+                    merged_taps.append_bundle(local_bundle);
+                    if (!pp_comm->send_batch_logits_return(lh.req_seq, lh.batch_size, lh.vocab_size, h_logits.data(),
+                                                           merged_taps.empty() ? nullptr : &merged_taps)) {
                         if (!reconnect_upstream()) break;
                         continue;
                     }
                 } else {
                     PpBatchTokenReturnHeader th{};
                     std::vector<int32_t> toks;
-                    if (!pp_comm->recv_batch_token_return(th, toks)) {
+                    if (!pp_comm->recv_batch_token_return(th, toks, &merged_taps)) {
                         if (!handle_downstream_failure(batch.hdr.req_seq) && !reconnect_upstream()) break;
                         continue;
                     }
-                    if (!pp_comm->send_batch_token_return(th.req_seq, th.batch_size, toks.data())) {
+                    merged_taps.append_bundle(local_bundle);
+                    if (!pp_comm->send_batch_token_return(th.req_seq, th.batch_size, toks.data(),
+                                                          merged_taps.empty() ? nullptr : &merged_taps)) {
                         if (!reconnect_upstream()) break;
                         continue;
                     }
