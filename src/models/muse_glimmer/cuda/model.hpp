@@ -6,6 +6,7 @@
 #include "models/muse_glimmer/cuda/kernels.cuh"
 #include "ngram_drafter.hpp"
 #include "pp_comm.hpp"
+#include "pp_wan_scheduler.hpp"
 #include "prefix_cache.hpp"
 #include "runtime_profile.hpp"
 #include "safetensors.hpp"
@@ -103,6 +104,8 @@ public:
     bool spec_ngram = false;
     std::string dflash2_dir;
     PpConfig pp_cfg;
+    PpWanSchedulerConfig pp_wan_cfg;
+    PpWanTelemetry pp_wan_telemetry;
     std::unique_ptr<PpComm> pp_comm;
     int pp_layer_start = 0;
     int pp_layer_end = -1;
@@ -269,12 +272,7 @@ public:
     }
     void forward_verify_greedy(const int32_t* h_tokens, int L, int start_pos, int32_t* h_out_tokens, int slot_id = 0, int aux_tok_offset = 0);
     void forward_batch_verify_greedy(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
-                                     int B, int L, int32_t* h_out_tokens) {
-        for (int b = 0; b < B; ++b) {
-            forward_verify_greedy(h_tokens + (size_t)b * (size_t)L, L, h_positions[b],
-                                  h_out_tokens + (size_t)b * (size_t)L, h_slots[b], b * L);
-        }
-    }
+                                     int B, int L, int32_t* h_out_tokens);
     SpecVerifyResult forward_verify_sampled(
         const int32_t* h_tokens, int L, int start_pos,
         float temp, float top_p, std::mt19937& rng,
@@ -295,20 +293,7 @@ public:
         const int* top_ks = nullptr,
         const std::vector<std::vector<std::pair<double, int32_t>>>* const* draft_dists = nullptr,
         const float* min_ps = nullptr,
-        const DryRepetitionTracker* const* dry_trackers = nullptr) {
-        for (int b = 0; b < B; ++b) {
-            h_out_results[b] = forward_verify_sampled(
-                h_tokens + (size_t)b * (size_t)L, L, h_positions[b],
-                temps[b], top_ps[b], *rngs[b],
-                think_trackers ? think_trackers[b] : nullptr,
-                top_ks ? top_ks[b] : 0,
-                draft_dists ? draft_dists[b] : nullptr,
-                min_ps ? min_ps[b] : 0.0f,
-                dry_trackers ? dry_trackers[b] : nullptr,
-                h_slots[b],
-                b * L);
-        }
-    }
+        const DryRepetitionTracker* const* dry_trackers = nullptr);
     void rollback_conv_states(int accepted_len, int slot_id = 0);
     void rollback_conv_states_batch(const int32_t* h_accepted_lens, const int32_t* h_slot_ids, int B) {
         for (int b = 0; b < B; ++b) {
@@ -377,14 +362,18 @@ private:
     void forward_batch_decode_gpu(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
                                   int B, bool do_argmax,
                                   int layer_begin = 0, int layer_end = -1,
-                                  bool run_embed = true, bool run_lm_head = true);
+                                  bool run_embed = true, bool run_lm_head = true,
+                                  bool record_ngram = true);
     std::string lm_prefix_;
     int sliding_kv_cap_ = 2048;
+    int max_batch_rows_ = 16;
     uint64_t pp_bytes_per_layer_ = 1ull;
 
     bool load_pp_layer_range(int ls, int le, bool need_tail_head, uint64_t& out_used, uint64_t& out_total);
     void reset_cache_kv_only(int slot_id);
     void pp_record_slot_tokens(int slot_id, int start_pos, const int32_t* toks, int n);
+    void pp_rollback_slot_state(int slot_id, int new_pos);
+    void record_ngram_tokens(int slot_id, int start_pos, const int32_t* toks, int n);
     void pp_apply_rebalanced_range(int new_ls, int new_le, bool promoted_to_tail);
     void pp_enter_local_fallback_after_replay_failure(int active_slot_id);
     void pp_replay_slot_if_needed(int slot_id, int target_pos);

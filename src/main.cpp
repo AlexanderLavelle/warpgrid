@@ -4038,6 +4038,7 @@ int main(int argc, char** argv) {
             mgmodel.dflash2_dir = dflash2_dir;
             mgmodel.spec_ngram = spec_ngram;
             mgmodel.draft_k = (draft_k > 0) ? draft_k : (!dflash2_dir.empty() ? 3 : (spec_ngram ? 5 : 0));
+            mgmodel.pp_wan_cfg = pp_wan_cfg;
             if (pp_cfg.enabled()) {
                 if (!pp_listen_host_explicit) pp_cfg.listen_host = bind_host;
                 pp_cfg.tp_size = static_cast<uint32_t>(std::max(1, tp_size));
@@ -4224,7 +4225,7 @@ int main(int argc, char** argv) {
                 served_name, served_name_explicit, model_dir));
             server.set_prefill_scout(scout_cfg);
             if (mgmodel.pp_comm) {
-                server.set_pipeline_parallel_comm(mgmodel.pp_comm.get());
+                server.set_pipeline_parallel_comm(mgmodel.pp_comm.get(), &mgmodel.pp_wan_telemetry);
             }
             ink::SignalShutdownGuard sig_guard(server);
             server.run();
@@ -4255,6 +4256,7 @@ int main(int argc, char** argv) {
             if (!bench_mode && bench_prefill == 0 && mgmodel.draft_k > max_mg_server_k) {
                 mgmodel.draft_k = max_mg_server_k;
             }
+            mgmodel.pp_wan_cfg = pp_wan_cfg;
             if (pp_cfg.enabled()) {
                 if (!pp_listen_host_explicit) pp_cfg.listen_host = bind_host;
                 pp_cfg.tp_size = static_cast<uint32_t>(std::max(1, tp_size));
@@ -4432,7 +4434,7 @@ int main(int argc, char** argv) {
                 served_name, served_name_explicit, model_dir));
             server.set_prefill_scout(scout_cfg);
             if (mgmodel.pp_comm) {
-                server.set_pipeline_parallel_comm(mgmodel.pp_comm.get());
+                server.set_pipeline_parallel_comm(mgmodel.pp_comm.get(), &mgmodel.pp_wan_telemetry);
             }
             ink::SignalShutdownGuard sig_guard(server);
             server.run();

@@ -3,6 +3,7 @@
 #include "models/muse_glimmer/config.hpp"
 #include "ngram_drafter.hpp"
 #include "pp_comm.hpp"
+#include "pp_wan_scheduler.hpp"
 #include "prefix_cache.hpp"
 #include "runtime_profile.hpp"
 #include "safetensors.hpp"
@@ -34,6 +35,8 @@ public:
     bool profile_stages = false;
     std::string dflash2_dir;
     PpConfig pp_cfg;
+    PpWanSchedulerConfig pp_wan_cfg;
+    PpWanTelemetry pp_wan_telemetry;
     std::unique_ptr<PpComm> pp_comm;
     int pp_layer_start = 0;
     int pp_layer_end = -1;
@@ -166,6 +169,7 @@ private:
     std::unique_ptr<Impl> impl_;
     std::string lm_prefix_;
     int sliding_kv_cap_ = 2048;
+    int max_batch_rows_ = 16;
     uint64_t pp_bytes_per_layer_ = 1ull;
 
     bool load_pp_layer_range(int ls, int le, bool need_tail_head, uint64_t& mem_used, uint64_t& mem_total);
@@ -173,6 +177,8 @@ private:
     bool try_pp_rebalance_on_head(uint32_t dead_stage_rank, bool truncate_beyond_dead = false);
     bool pp_fallback_head_after_replay_failure(int active_slot_id);
     void pp_record_slot_tokens(int slot_id, int start_pos, const int32_t* toks, int n);
+    void pp_rollback_slot_state(int slot_id, int new_pos);
+    void record_ngram_tokens(int slot_id, int start_pos, const int32_t* toks, int n);
     void pp_replay_slot_if_needed(int slot_id, int target_pos);
     int32_t pp_replay_slot_pipeline_greedy(int slot_id);
     void pp_replay_slot_pipeline_logits(int slot_id, std::vector<float>& h_logits);

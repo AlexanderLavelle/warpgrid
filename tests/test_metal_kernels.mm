@@ -12518,6 +12518,159 @@ int main() {
                 EXPECT_TRUE(std::fabs(got - ref) < 2e-2f);
             }
         });
+        run_test("muse_glimmer_metal_pp_spec_batch_same_slot_attn_parity", []() {
+            auto p_qk = g_ctx.pso("mg_qk_norm_rope_kv_write");
+            auto p_attn = g_ctx.pso("mg_attn_gated_decode");
+            auto p_qk_b = g_ctx.pso("mg_qk_norm_rope_kv_write_batch");
+            auto p_attn_b = g_ctx.pso("mg_attn_gated_batch");
+            EXPECT_TRUE(p_qk != nil && p_attn != nil && p_qk_b != nil && p_attn_b != nil);
+
+            struct MgQkRopeParams {
+                uint32_t T;
+                uint32_t start_pos;
+                uint32_t Hq;
+                uint32_t Hkv;
+                uint32_t HD;
+                uint32_t kv_cap;
+                uint32_t slot_id;
+                uint64_t slot_stride;
+                float rope_theta;
+                float eps;
+                float qk_scale;
+            };
+            struct MgAttnParams {
+                uint32_t T;
+                uint32_t start_pos;
+                uint32_t Hq;
+                uint32_t Hkv;
+                uint32_t HD;
+                uint32_t kv_cap;
+                uint32_t sliding_window;
+                uint32_t slot_id;
+                uint64_t slot_stride;
+            };
+
+            const uint32_t Hq = 4u, Hkv = 2u, HD = 128u;
+            const uint32_t W = 64u, kv_cap = 256u;
+            const uint32_t prefix_len = 12u;
+            const uint32_t spec_B = 6u;
+            const uint64_t slot_stride = (uint64_t)kv_cap * (uint64_t)(Hkv * HD);
+            const size_t kv_bytes = 2ull * slot_stride * sizeof(uint16_t);
+            auto bkc = g_ctx.buf(kv_bytes);
+            auto bvc = g_ctx.buf(kv_bytes);
+            std::memset(bkc.contents, 0, kv_bytes);
+            std::memset(bvc.contents, 0, kv_bytes);
+
+            std::mt19937 rng(20261223u);
+            std::uniform_real_distribution<float> ud(-0.5f, 0.5f);
+            auto make_bf16 = [&](size_t n) {
+                std::vector<uint16_t> v(n);
+                for (size_t i = 0; i < n; ++i) v[i] = f32_to_bf16(ud(rng));
+                return v;
+            };
+
+            const size_t q_row = (size_t)Hq * HD;
+            const size_t k_row = (size_t)Hkv * HD;
+            auto q_pref = make_bf16((size_t)prefix_len * q_row);
+            auto g_pref = make_bf16((size_t)prefix_len * q_row);
+            auto k_pref = make_bf16((size_t)prefix_len * k_row);
+            auto v_pref = make_bf16((size_t)prefix_len * k_row);
+            auto q_spec = make_bf16((size_t)spec_B * q_row);
+            auto g_spec = make_bf16((size_t)spec_B * q_row);
+            auto k_spec = make_bf16((size_t)spec_B * k_row);
+            auto v_spec = make_bf16((size_t)spec_B * k_row);
+
+            auto run_single = [&](const uint16_t* hq, const uint16_t* hg,
+                                  const uint16_t* hk, const uint16_t* hv,
+                                  uint32_t T, uint32_t start_pos, uint32_t slot_id,
+                                  std::vector<uint16_t>& out) {
+                auto bq = g_ctx.buf((size_t)T * q_row * 2u, hq);
+                auto bg = g_ctx.buf((size_t)T * q_row * 2u, hg);
+                auto bk = g_ctx.buf((size_t)T * k_row * 2u, hk);
+                auto bv = g_ctx.buf((size_t)T * k_row * 2u, hv);
+                auto bout = g_ctx.buf((size_t)T * q_row * 2u);
+                MgQkRopeParams qkp{T, start_pos, Hq, Hkv, HD, kv_cap, slot_id, slot_stride, 500000.0f, 1e-5f, 3.87f};
+                MgAttnParams attnp{T, start_pos, Hq, Hkv, HD, kv_cap, W, slot_id, slot_stride};
+                id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:p_qk];
+                [enc setBuffer:bq offset:0 atIndex:0];
+                [enc setBuffer:bk offset:0 atIndex:1];
+                [enc setBuffer:bv offset:0 atIndex:2];
+                [enc setBuffer:bkc offset:0 atIndex:3];
+                [enc setBuffer:bvc offset:0 atIndex:4];
+                [enc setBytes:&qkp length:sizeof(qkp) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(Hq + Hkv, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                [enc setComputePipelineState:p_attn];
+                [enc setBuffer:bq offset:0 atIndex:0];
+                [enc setBuffer:bg offset:0 atIndex:1];
+                [enc setBuffer:bkc offset:0 atIndex:2];
+                [enc setBuffer:bvc offset:0 atIndex:3];
+                [enc setBuffer:bout offset:0 atIndex:4];
+                [enc setBytes:&attnp length:sizeof(attnp) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(Hq, T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc endEncoding];
+                EXPECT_TRUE(g_ctx.run_cb(cb));
+                out.resize((size_t)T * q_row);
+                std::memcpy(out.data(), bout.contents, out.size() * 2u);
+            };
+
+            std::vector<uint16_t> unused;
+            run_single(q_pref.data(), g_pref.data(), k_pref.data(), v_pref.data(), prefix_len, 0u, 0u, unused);
+            run_single(q_pref.data(), g_pref.data(), k_pref.data(), v_pref.data(), prefix_len, 0u, 1u, unused);
+
+            std::vector<int32_t> b_slots(spec_B, 0);
+            std::vector<int32_t> b_pos(spec_B);
+            for (uint32_t b = 0; b < spec_B; ++b) b_pos[b] = (int32_t)(prefix_len + b);
+
+            auto bq = g_ctx.buf(q_spec.size() * 2u, q_spec.data());
+            auto bg = g_ctx.buf(g_spec.size() * 2u, g_spec.data());
+            auto bk = g_ctx.buf(k_spec.size() * 2u, k_spec.data());
+            auto bv = g_ctx.buf(v_spec.size() * 2u, v_spec.data());
+            auto bout = g_ctx.buf(q_spec.size() * 2u);
+            auto d_slots = g_ctx.buf(b_slots.size() * sizeof(int32_t), b_slots.data());
+            auto d_pos = g_ctx.buf(b_pos.size() * sizeof(int32_t), b_pos.data());
+            MgQkRopeParams qkp_b{spec_B, 0u, Hq, Hkv, HD, kv_cap, 0u, slot_stride, 500000.0f, 1e-5f, 3.87f};
+            MgAttnParams attnp_b{spec_B, 0u, Hq, Hkv, HD, kv_cap, W, 0u, slot_stride};
+            id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:p_qk_b];
+            [enc setBuffer:bq offset:0 atIndex:0];
+            [enc setBuffer:bk offset:0 atIndex:1];
+            [enc setBuffer:bv offset:0 atIndex:2];
+            [enc setBuffer:bkc offset:0 atIndex:3];
+            [enc setBuffer:bvc offset:0 atIndex:4];
+            [enc setBuffer:d_slots offset:0 atIndex:5];
+            [enc setBuffer:d_pos offset:0 atIndex:6];
+            [enc setBytes:&qkp_b length:sizeof(qkp_b) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(Hq + Hkv, spec_B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [enc setComputePipelineState:p_attn_b];
+            [enc setBuffer:bq offset:0 atIndex:0];
+            [enc setBuffer:bg offset:0 atIndex:1];
+            [enc setBuffer:bkc offset:0 atIndex:2];
+            [enc setBuffer:bvc offset:0 atIndex:3];
+            [enc setBuffer:bout offset:0 atIndex:4];
+            [enc setBuffer:d_slots offset:0 atIndex:5];
+            [enc setBuffer:d_pos offset:0 atIndex:6];
+            [enc setBytes:&attnp_b length:sizeof(attnp_b) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(Hq, spec_B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc endEncoding];
+            EXPECT_TRUE(g_ctx.run_cb(cb));
+            std::vector<uint16_t> out_batch(q_spec.size());
+            std::memcpy(out_batch.data(), bout.contents, out_batch.size() * 2u);
+
+            std::vector<uint16_t> out_seq(q_spec.size());
+            for (uint32_t b = 0; b < spec_B; ++b) {
+                std::vector<uint16_t> step_out;
+                run_single(q_spec.data() + b * q_row, g_spec.data() + b * q_row,
+                           k_spec.data() + b * k_row, v_spec.data() + b * k_row,
+                           1u, prefix_len + b, 1u, step_out);
+                std::memcpy(out_seq.data() + b * q_row, step_out.data(), q_row * 2u);
+            }
+            for (size_t i = 0; i < out_batch.size(); ++i) {
+                EXPECT_TRUE(out_batch[i] == out_seq[i]);
+            }
+        });
         run_test("nemochonk_wide_residual_parity", []() {
             auto p_emb = g_ctx.pso("nc_embed_broadcast");
             auto p_wr = g_ctx.pso("nc_wide_residual_write");

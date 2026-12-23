@@ -40610,6 +40610,41 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(tsnap.totals.hedge_wins >= 1u);
         EXPECT_TRUE(tsnap.totals.hedge_dedup_drops >= 1u);
     });
+    run_test("muse_glimmer_pp_wan_scheduler_fields_and_policy", []() {
+#if defined(WARPGRID_METAL) || !defined(WARPGRID_NO_CUDA)
+        static_assert(std::is_same_v<decltype(ink::MuseGlimmerModel::pp_wan_cfg), ink::PpWanSchedulerConfig>,
+                      "MuseGlimmerModel must expose pp_wan_cfg");
+        static_assert(std::is_same_v<decltype(ink::MuseGlimmerModel::pp_wan_telemetry), ink::PpWanTelemetry>,
+                      "MuseGlimmerModel must expose pp_wan_telemetry");
+#endif
+        ink::PpWanSchedulerConfig cfg{};
+        EXPECT_TRUE(cfg.effective_spec_batch(true, true));
+        EXPECT_TRUE(!cfg.effective_spec_batch(false, true));
+        EXPECT_TRUE(!cfg.effective_spec_batch(true, false));
+        cfg.spec_batch_explicit = true;
+        cfg.spec_batch_enabled = false;
+        EXPECT_TRUE(!cfg.effective_spec_batch(true, true));
+        cfg.spec_batch_enabled = true;
+        EXPECT_TRUE(cfg.effective_spec_batch(true, true));
+        EXPECT_EQ(cfg.effective_microbatches(4, true, false), 1);
+        cfg.microbatches = 2;
+        EXPECT_EQ(cfg.effective_microbatches(4, true, false), 2);
+        EXPECT_EQ(cfg.effective_microbatches(1, true, false), 1);
+        EXPECT_EQ(cfg.effective_microbatches(4, true, true), 1);
+
+        ink::PpWanTelemetry tel{};
+        tel.record_spec_round(5, 3, true);
+        tel.record_spec_round(5, 5, false);
+        tel.record_microbatch_step(4.5);
+        const auto snap = tel.snapshot();
+        EXPECT_EQ(snap.pp_spec_rounds, 2u);
+        EXPECT_EQ(snap.pp_spec_drafted, 10u);
+        EXPECT_EQ(snap.pp_spec_accepted, 8u);
+        EXPECT_EQ(snap.pp_spec_rollbacks, 1u);
+        EXPECT_TRUE(std::fabs(snap.pp_spec_rtt_amortization - 5.0) < 1e-6);
+        EXPECT_EQ(snap.pp_microbatch_steps, 1u);
+        EXPECT_TRUE(std::fabs(snap.pp_microbatch_overlap_ms - 4.5) < 1e-6);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }
