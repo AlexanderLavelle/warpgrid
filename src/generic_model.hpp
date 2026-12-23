@@ -33,7 +33,9 @@
 // (src/vulkan/vk_gguf_backend.hpp); Q/K/V and gate/up run as one fused batched-GEMM submit each. Every
 // other matrix, attention, norms, RoPE and the KV cache stay on this CPU engine.
 #include "elastic_decode.hpp"
+#include "fitq_loader.hpp"
 #include "gguf_loader.hpp"
+#include <deque>
 #include "hw_affinity.hpp"
 #include "memory_budget.hpp"
 #include "model_family.hpp"
@@ -388,12 +390,25 @@ struct GenericConfig {
     std::vector<uint8_t> layer_is_swa;
 };
 
+struct FitqMatrixView {
+    const FitqTensorMeta* meta = nullptr;
+    const uint8_t* primary = nullptr;
+    const uint16_t* scales = nullptr;
+    const uint32_t* sign_in = nullptr;
+    const uint32_t* sign_out = nullptr;
+    std::vector<uint8_t> owned_primary;
+    std::vector<uint8_t> owned_scales;
+    std::vector<uint8_t> owned_sin;
+    std::vector<uint8_t> owned_sout;
+};
+
 struct GgufMatrix {
     uint32_t type = 0;
     const uint8_t* data = nullptr;
     int64_t K = 0;
     int64_t N = 0;
     size_t row_bytes = 0;
+    const FitqMatrixView* fitq = nullptr;
     const uint8_t* row(int64_t n) const { return data + (size_t)n * row_bytes; }
 };
 
@@ -769,6 +784,8 @@ public:
     GenericConfig cfg;
     ModelFamilyInfo family_info;
     gguf::GgufFile gguf;
+    FitqFile fitq;
+    bool is_fitq() const { return is_fitq_; }
 
     // Knobs matching OpenAIServer / main.cpp expectations (same names as Qwen4Model)
     int max_slots = 4;
@@ -927,64 +944,97 @@ public:
         think_id_ = -1;
         think_end_id_ = -1;
         std::string file = path;
+        bool use_fitq = false;
+        std::string fitq_dir;
         std::error_code ec;
         if (std::filesystem::is_directory(path, ec)) {
-            file = find_gguf_in_dir(path);
-            if (file.empty()) {
-                throw std::runtime_error("generic engine: no .gguf file in " + path +
-                                         " (safetensors checkpoints of this family must be converted to GGUF first)");
+            size_t fitq_count = 0u;
+            for (const auto& entry : std::filesystem::directory_iterator(path, ec)) {
+                if (ec) break;
+                std::error_code fec;
+                if (entry.is_regular_file(fec) && entry.path().extension() == ".fitq") ++fitq_count;
+            }
+            if (fitq_count > 1u) {
+                (void)find_fitq_file(path);
+            }
+            if (fitq_count == 1u) {
+                file = find_fitq_file(path);
+                use_fitq = true;
+                fitq_dir = path;
+            } else {
+                file = find_gguf_in_dir(path);
+                if (file.empty()) {
+                    throw std::runtime_error("generic engine: no .gguf file in " + path +
+                                             " (safetensors checkpoints of this family must be converted to GGUF first)");
+                }
             }
         }
         plugin_.reset();
         plugin_ids_.clear();
         plugin_out_ = -1;
 #ifdef WARPGRID_VULKAN
-        // Release any zero-copy imported Vulkan host mappings before gguf.open() unmaps the previous file.
         vk_.reset();
         vk_pool_.reset();
 #endif
-        gguf.open(file);
-        const uint64_t avail_at_open = read_host_avail_bytes();
-        if (!quiet && avail_at_open > 0 && gguf.file_size() > (avail_at_open * 9ull) / 10ull) {
-            fprintf(stderr,
-                    "[generic] WARNING: model file (%.2f GiB) exceeds 90%% of MemAvailable (%.2f GiB); "
-                    "page-cache thrashing or OOM may occur (consider --kv-int4, smaller --max-seq-len, or a smaller quant)\n",
-                    (double)gguf.file_size() / (1024.0 * 1024.0 * 1024.0),
-                    (double)avail_at_open / (1024.0 * 1024.0 * 1024.0));
-        }
-        if (prewarm_mmap && cold_moe_pct <= 0) {
-            if (!quiet) {
-                fprintf(stderr, "[generic] prewarming mmap weight pages (%.2f GiB)...\n",
-                        (double)gguf.file_size() / (1024.0 * 1024.0 * 1024.0));
+        is_fitq_ = use_fitq;
+        fitq_views_.clear();
+        if (use_fitq) {
+            gguf.close();
+            fitq.open(file, true);
+            rope_freq_factors_.clear();
+            family_info = detect_model_family(fitq_dir);
+            if (!family_info.runnable_generic) {
+                throw std::runtime_error("generic engine cannot run FITQ model '" + fitq_dir + "': " +
+                                         (family_info.note.empty() ? std::string("unsupported architecture") : family_info.note));
             }
-            gguf.prewarm();
-        } else if (cold_moe_pct <= 0 && prewarm_threads > 0 && should_prewarm_file(gguf.file_size(), read_mem_available_bytes(), read_mem_total_bytes())) {
-            const auto pw0 = std::chrono::steady_clock::now();
-            const size_t pw_bytes = gguf.prewarm_page_cache(prewarm_threads);
-            const double pw_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - pw0).count();
-            if (!quiet) {
-                fprintf(stderr, "[generic] page cache prewarmed: %.2f GB in %.2f s (%.0f MB/s, %d threads)\n",
-                        (double)pw_bytes / 1e9, pw_s, pw_s > 0.0 ? (double)pw_bytes / 1e6 / pw_s : 0.0, prewarm_threads);
+            read_config_fitq(fitq_dir);
+            load_weights_fitq();
+        } else {
+            fitq.close();
+            fitq_config_text_.clear();
+            gguf.open(file);
+            const uint64_t avail_at_open = read_host_avail_bytes();
+            if (!quiet && avail_at_open > 0 && gguf.file_size() > (avail_at_open * 9ull) / 10ull) {
+                fprintf(stderr,
+                        "[generic] WARNING: model file (%.2f GiB) exceeds 90%% of MemAvailable (%.2f GiB); "
+                        "page-cache thrashing or OOM may occur (consider --kv-int4, smaller --max-seq-len, or a smaller quant)\n",
+                        (double)gguf.file_size() / (1024.0 * 1024.0 * 1024.0),
+                        (double)avail_at_open / (1024.0 * 1024.0 * 1024.0));
             }
-        }
-        rope_freq_factors_.clear(); // a reload must not inherit the previous checkpoint's rope_freqs.weight
-        family_info = detect_from_gguf(gguf);
-        if (!family_info.runnable_generic) {
-            throw std::runtime_error("generic engine cannot run '" + family_info.arch + "' (" +
-                                     model_family_name(family_info.family) + "): " +
-                                     (family_info.note.empty() ? std::string("unsupported architecture") : family_info.note));
-        }
-        read_config();
-        load_weights();
-        {
-            const auto* tok_arr = gguf.get_arr_str("tokenizer.ggml.tokens");
-            if (tok_arr) {
-                for (size_t i = 0; i < tok_arr->size(); ++i) {
-                    const std::string& s = (*tok_arr)[i];
-                    if (s == "<think>") {
-                        think_id_ = (int32_t)i;
-                    } else if (s == "</think>") {
-                        think_end_id_ = (int32_t)i;
+            if (prewarm_mmap && cold_moe_pct <= 0) {
+                if (!quiet) {
+                    fprintf(stderr, "[generic] prewarming mmap weight pages (%.2f GiB)...\n",
+                            (double)gguf.file_size() / (1024.0 * 1024.0 * 1024.0));
+                }
+                gguf.prewarm();
+            } else if (cold_moe_pct <= 0 && prewarm_threads > 0 && should_prewarm_file(gguf.file_size(), read_mem_available_bytes(), read_mem_total_bytes())) {
+                const auto pw0 = std::chrono::steady_clock::now();
+                const size_t pw_bytes = gguf.prewarm_page_cache(prewarm_threads);
+                const double pw_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - pw0).count();
+                if (!quiet) {
+                    fprintf(stderr, "[generic] page cache prewarmed: %.2f GB in %.2f s (%.0f MB/s, %d threads)\n",
+                            (double)pw_bytes / 1e9, pw_s, pw_s > 0.0 ? (double)pw_bytes / 1e6 / pw_s : 0.0, prewarm_threads);
+                }
+            }
+            rope_freq_factors_.clear();
+            family_info = detect_from_gguf(gguf);
+            if (!family_info.runnable_generic) {
+                throw std::runtime_error("generic engine cannot run '" + family_info.arch + "' (" +
+                                         model_family_name(family_info.family) + "): " +
+                                         (family_info.note.empty() ? std::string("unsupported architecture") : family_info.note));
+            }
+            read_config();
+            load_weights();
+            {
+                const auto* tok_arr = gguf.get_arr_str("tokenizer.ggml.tokens");
+                if (tok_arr) {
+                    for (size_t i = 0; i < tok_arr->size(); ++i) {
+                        const std::string& s = (*tok_arr)[i];
+                        if (s == "<think>") {
+                            think_id_ = (int32_t)i;
+                        } else if (s == "</think>") {
+                            think_end_id_ = (int32_t)i;
+                        }
                     }
                 }
             }
@@ -1240,7 +1290,7 @@ public:
             int eff_dec = pool_.size();
             if (decode_threads > 0) {
                 eff_dec = decode_threads;
-            } else if (n_threads <= 0 && gguf.file_size() <= (2500ull << 20)) {
+            } else if (n_threads <= 0 && model_file_size() <= (2500ull << 20)) {
                 const int phys_p = topo.physical_p_cores;
                 const int phys_all = std::max(1, topo.physical_p_cores + topo.physical_e_cores);
                 const int target_dec = (phys_p >= 4) ? std::min(8, phys_p) : std::min(8, std::max(4, phys_all));
@@ -1385,7 +1435,7 @@ public:
                                   std::to_string(cfg.q_lora_rank) + ",v=" + std::to_string(cfg.v_head_dim) + ")").c_str()
                                : "");
             fprintf(stderr, "[generic] weights %s (%.2f GB mmap), KV %s %.1f KB/token (%.2f GB at %d ctx/slot), %d slots, %d threads\n",
-                    weight_types_summary().c_str(), (double)gguf.file_size() / 1e9, kv_cache_type_name(kv_type),
+                    weight_types_summary().c_str(), (double)model_file_size() / 1e9, kv_cache_type_name(kv_type),
                     kv_bytes_per_token() / 1024.0, kv_bytes_per_token() * (double)max_seq_len / 1e9, max_seq_len,
                     max_slots, pool_.size());
             fprintf(stderr, "[generic] matmul: %s; prefix cache: %d shared KV blocks of %d tokens%s%s\n",
@@ -2875,6 +2925,10 @@ private:
     uint64_t kv_private_budget_bytes_ = 0;                // strict ceiling on lazily allocated private KV pages
     std::array<uint8_t, 32> model_sha256_{};              // full 256-bit SHA-256 model + KV-config digest
     SsdPrefixCacheStore ssd_store_;
+    bool is_fitq_ = false;
+    std::string fitq_config_text_;
+    std::deque<FitqMatrixView> fitq_views_;
+    size_t model_file_size() const { return is_fitq_ ? fitq.file_size() : gguf.file_size(); }
     std::unique_ptr<GenericTransformerModel> draft_model_;
     std::vector<std::vector<int32_t>> slot_history_; // per-slot token history for N-gram PLD & draft model sync
     std::vector<int> draft_pos_;                     // draft_model_ KV cursor per slot
@@ -2935,7 +2989,7 @@ private:
 
     uint64_t pp_estimate_bytes_per_layer_unlocked() const {
         const uint64_t nl = static_cast<uint64_t>(std::max(1, cfg.num_layers));
-        const uint64_t w_per_layer = gguf.file_size() / nl;
+        const uint64_t w_per_layer = model_file_size() / nl;
         const uint64_t kv_per_layer =
             (static_cast<uint64_t>(total_tok_bytes_) * static_cast<uint64_t>(max_seq_len) *
              static_cast<uint64_t>(max_slots)) / nl;
@@ -3764,11 +3818,12 @@ private:
         add_u64((uint64_t)k_row_type_);
         add_u64((uint64_t)v_row_type_);
         add_u64((uint64_t)sink_tokens_);
-        add_u64((uint64_t)gguf.file_size());
-        // Full byte-for-byte hash for checkpoints <= 64 MiB; full tensor metadata + head/tail/128-stride samples
-        // across every tensor for multi-GB models so any weight change is caught in <20 ms.
+        add_u64((uint64_t)model_file_size());
         constexpr size_t kFullHashCap = 64ULL << 20;
-        if (gguf.file_size() <= kFullHashCap && gguf.raw_data() != nullptr) {
+        if (is_fitq_) {
+            add_str(fitq.weights_sha256());
+            add_str(fitq_config_text_);
+        } else if (gguf.file_size() <= kFullHashCap && gguf.raw_data() != nullptr) {
             h.update(gguf.raw_data(), gguf.file_size());
         } else {
             for (const auto& t : gguf.tensors()) {
@@ -3842,6 +3897,229 @@ private:
                                  ? &ngram_gate_[(size_t)slot_id]
                                  : nullptr;
         return ngram_draft(hist, anchor_tok, k, out_drafts, ng, think_id_, think_end_id_);
+    }
+
+    void read_config_fitq(const std::string& dir) {
+        std::string cfg_text;
+        if (!detail::read_safe_child_text_file(dir, "config.json", cfg_text)) {
+            throw std::runtime_error("FITQ directory missing config.json: " + dir);
+        }
+        fitq_config_text_ = cfg_text;
+        const json::Value root = json::parse(cfg_text);
+        const json::Value& tc = (root.contains("text_config") && root["text_config"].is_object()) ? root["text_config"] : root;
+        cfg = GenericConfig{};
+        cfg.arch = family_info.arch.empty() ? std::string("llama") : family_info.arch;
+        cfg.name = family_info.name.empty() ? cfg.arch : family_info.name;
+        cfg.family = family_info.family;
+        cfg.hidden_size = tc["hidden_size"].as_int(0);
+        cfg.num_layers = tc["num_hidden_layers"].as_int(0);
+        cfg.num_heads = tc["num_attention_heads"].as_int(0);
+        cfg.num_kv_heads = tc.contains("num_key_value_heads") ? tc["num_key_value_heads"].as_int(cfg.num_heads) : cfg.num_heads;
+        cfg.intermediate_size = tc["intermediate_size"].as_int(0);
+        cfg.expert_count = tc.contains("num_experts") ? tc["num_experts"].as_int(0)
+                                                      : (tc.contains("num_local_experts") ? tc["num_local_experts"].as_int(0) : 0);
+        cfg.expert_used_count = tc.contains("num_experts_per_tok") ? tc["num_experts_per_tok"].as_int(0) : 0;
+        cfg.expert_ffn_length = tc.contains("moe_intermediate_size") ? tc["moe_intermediate_size"].as_int(cfg.intermediate_size)
+                                                                     : cfg.intermediate_size;
+        cfg.shared_expert_ffn_length = tc.contains("shared_expert_intermediate_size") ? tc["shared_expert_intermediate_size"].as_int(0) : 0;
+        cfg.leading_dense_blocks = tc.contains("first_k_dense_replace") ? tc["first_k_dense_replace"].as_int(0) : 0;
+        cfg.expert_gating_func = 1;
+        cfg.expert_weights_norm = tc.contains("norm_topk_prob") ? tc["norm_topk_prob"].as_bool(true) : true;
+        cfg.expert_weights_scale = (float)tc["routed_scaling_factor"].as_double(1.0);
+        if (cfg.intermediate_size <= 0 && cfg.expert_count > 0) cfg.intermediate_size = cfg.expert_ffn_length;
+        if (cfg.hidden_size <= 0 || cfg.num_layers <= 0 || cfg.num_heads <= 0 || cfg.num_kv_heads <= 0 ||
+            cfg.intermediate_size <= 0 || cfg.num_heads % cfg.num_kv_heads != 0) {
+            throw std::runtime_error("FITQ config.json has invalid transformer hyper-parameters");
+        }
+        cfg.head_dim = tc.contains("head_dim") && tc["head_dim"].as_int(0) > 0
+                           ? tc["head_dim"].as_int(0)
+                           : (cfg.hidden_size / cfg.num_heads);
+        cfg.v_head_dim = cfg.head_dim;
+        cfg.rms_eps = (float)tc["rms_norm_eps"].as_double(1e-6);
+        cfg.rope_theta = (float)tc["rope_theta"].as_double(10000.0);
+        cfg.rope_dim = cfg.head_dim;
+        cfg.rope_neox = true;
+        cfg.no_rope_layer_step = tc.contains("no_rope_layer_interval") && !tc["no_rope_layer_interval"].is_null()
+                                     ? tc["no_rope_layer_interval"].as_int(0)
+                                     : gguf_arch_default_no_rope_layer_step(cfg.arch);
+        if (cfg.no_rope_layer_step < 0) cfg.no_rope_layer_step = 0;
+        cfg.context_length = tc.contains("max_position_embeddings") ? tc["max_position_embeddings"].as_i64(4096) : 4096;
+        if (tc.contains("sliding_window") && !tc["sliding_window"].is_null()) {
+            const int64_t sw = tc["sliding_window"].as_i64(0);
+            cfg.sliding_window_size = (sw > 0 && sw < (int64_t)std::numeric_limits<int>::max()) ? (int)sw : 0;
+        }
+        if (tc.contains("rope_scaling") && tc["rope_scaling"].is_object()) {
+            const json::Value& r = tc["rope_scaling"];
+            if (r.contains("type") && r["type"].is_string()) cfg.rope_scaling_type = r["type"].as_str();
+            else if (r.contains("rope_type") && r["rope_type"].is_string()) cfg.rope_scaling_type = r["rope_type"].as_str();
+            if (!rope_scaling_type_supported(cfg.rope_scaling_type)) {
+                throw std::runtime_error("FITQ: unsupported rope_scaling type '" + cfg.rope_scaling_type + "'");
+            }
+            const bool llama3_rope = (cfg.rope_scaling_type == "llama3");
+            cfg.rope_scaling_factor = (float)r["factor"].as_double(llama3_rope ? 8.0 : 1.0);
+            if (cfg.rope_scaling_factor <= 0.0f) cfg.rope_scaling_factor = 1.0f;
+            cfg.rope_orig_ctx = r.contains("original_max_position_embeddings")
+                                    ? r["original_max_position_embeddings"].as_i64(llama3_rope ? 8192 : 0)
+                                    : (llama3_rope ? 8192 : 0);
+            cfg.rope_low_freq_factor = (float)r["low_freq_factor"].as_double(1.0);
+            cfg.rope_high_freq_factor = (float)r["high_freq_factor"].as_double(4.0);
+            if (cfg.rope_low_freq_factor <= 0.0f) cfg.rope_low_freq_factor = 1.0f;
+            if (cfg.rope_high_freq_factor <= 0.0f) cfg.rope_high_freq_factor = 4.0f;
+            cfg.yarn_beta_fast = (float)r["beta_fast"].as_double(32.0);
+            cfg.yarn_beta_slow = (float)r["beta_slow"].as_double(1.0);
+            cfg.yarn_attn_factor = (float)r["attention_factor"].as_double(1.0);
+            if (cfg.yarn_attn_factor <= 0.0f) cfg.yarn_attn_factor = 1.0f;
+        }
+        cfg.vocab_size = tc["vocab_size"].as_int(0);
+        cfg.n_vocab_tokens = cfg.vocab_size;
+        cfg.tied_embeddings = tc.contains("tie_word_embeddings") ? tc["tie_word_embeddings"].as_bool(false) : false;
+    }
+
+    const uint8_t* fitq_bind_part(const std::string& tname, const std::string& pname, std::vector<uint8_t>& owned) const {
+        const uint8_t* p = fitq.part_ptr(tname, pname);
+        if (p != nullptr) return p;
+        const auto sp = fitq.part_span(tname, pname);
+        owned.resize(sp.second);
+        fitq.read_part(tname, pname, owned.data(), sp.second);
+        return owned.data();
+    }
+
+    GgufMatrix fitq_mat_any(const std::vector<std::string>& candidates, int64_t K, int64_t N, bool required = true) {
+        std::string found;
+        for (const auto& c : candidates) {
+            if (fitq.has(c)) {
+                found = c;
+                break;
+            }
+        }
+        if (found.empty()) {
+            if (required) throw std::runtime_error("FITQ missing tensor: " + (candidates.empty() ? std::string("<none>") : candidates[0]));
+            return {};
+        }
+        const FitqTensorMeta& m = fitq.require_known(found);
+        if (m.shape.size() != 2u || m.shape[1] != K || (N > 0 && m.shape[0] != N)) {
+            throw std::runtime_error("FITQ tensor '" + found + "' shape mismatch");
+        }
+        fitq_views_.emplace_back();
+        FitqMatrixView& fv = fitq_views_.back();
+        fv.meta = &m;
+        if (m.kind == FitqKind::Packed) {
+            fv.primary = fitq_bind_part(m.name, "streams", fv.owned_primary);
+            fv.scales = reinterpret_cast<const uint16_t*>(fitq_bind_part(m.name, "s_row", fv.owned_scales));
+            if (m.has_sign_in) fv.sign_in = reinterpret_cast<const uint32_t*>(fitq_bind_part(m.sign_in, "bits", fv.owned_sin));
+            if (m.rot_out > 1u) fv.sign_out = reinterpret_cast<const uint32_t*>(fitq_bind_part(m.name, "out_signs", fv.owned_sout));
+        } else if (m.kind == FitqKind::Plain8) {
+            fv.primary = fitq_bind_part(m.name, "u8", fv.owned_primary);
+            fv.scales = reinterpret_cast<const uint16_t*>(fitq_bind_part(m.name, "s_row", fv.owned_scales));
+            if (m.has_sign_in) fv.sign_in = reinterpret_cast<const uint32_t*>(fitq_bind_part(m.sign_in, "bits", fv.owned_sin));
+            if (m.rot_out > 1u) fv.sign_out = reinterpret_cast<const uint32_t*>(fitq_bind_part(m.name, "out_signs", fv.owned_sout));
+        } else if (m.kind == FitqKind::Int8Row) {
+            fv.primary = fitq_bind_part(m.name, "u8", fv.owned_primary);
+            fv.scales = reinterpret_cast<const uint16_t*>(fitq_bind_part(m.name, "scale", fv.owned_scales));
+        } else if (m.kind == FitqKind::PackedRow) {
+            fv.primary = fitq_bind_part(m.name, "streams", fv.owned_primary);
+            fv.scales = reinterpret_cast<const uint16_t*>(fitq_bind_part(m.name, "scale", fv.owned_scales));
+        } else if (m.kind == FitqKind::Exact) {
+            fv.primary = fitq_bind_part(m.name, "data", fv.owned_primary);
+        } else {
+            throw std::runtime_error("FITQ tensor '" + found + "' has unsupported matrix kind " + m.kind_str);
+        }
+        GgufMatrix gm;
+        gm.data = fv.primary;
+        gm.K = m.shape[1];
+        gm.N = m.shape[0];
+        gm.fitq = &fv;
+        return gm;
+    }
+
+    std::vector<float> fitq_vec_any(const std::vector<std::string>& candidates, int64_t n, bool required = true) const {
+        for (const auto& c : candidates) {
+            if (fitq.has(c)) {
+                auto v = fitq.dequant_matrix_f32(c);
+                if (static_cast<int64_t>(v.size()) != n) {
+                    throw std::runtime_error("FITQ vector '" + c + "' length mismatch");
+                }
+                return v;
+            }
+        }
+        if (required) throw std::runtime_error("FITQ missing vector: " + (candidates.empty() ? std::string("<none>") : candidates[0]));
+        return {};
+    }
+
+    void load_weights_fitq() {
+        const int D = cfg.hidden_size, I = cfg.intermediate_size, hd = cfg.head_dim;
+        const auto& nm = fitq.names();
+        tok_embd = fitq_mat_any({nm.embedding, "model.embed_tokens.weight", "embed_tokens.weight", "embed.weight"}, D, 0);
+        output = fitq_mat_any({nm.head, "lm_head.weight", "output.weight"}, D, 0, false);
+        cfg.tied_embeddings = (output.data == nullptr);
+        if (cfg.tied_embeddings) output = tok_embd;
+        cfg.vocab_size = static_cast<int>(output.N);
+        cfg.unpadded_vocab_size = cfg.vocab_size;
+        if (cfg.n_vocab_tokens <= 0 || cfg.n_vocab_tokens > cfg.vocab_size) cfg.n_vocab_tokens = cfg.vocab_size;
+        output_norm = fitq_vec_any({"model.norm.weight", "norm.weight", "output_norm.weight"}, D);
+        per_layer_tok_embd = {};
+        per_layer_model_proj = {};
+        per_layer_proj_norm.clear();
+
+        layers.assign(static_cast<size_t>(cfg.num_layers), GenericLayer{});
+        for (int l = 0; l < cfg.num_layers; ++l) {
+            const std::string p = nm.layers + std::to_string(l) + ".";
+            GenericLayer& L = layers[static_cast<size_t>(l)];
+            L.num_kv_heads = cfg.num_kv_heads;
+            L.head_dim = hd;
+            L.rope_dim = cfg.rope_dim;
+            L.is_swa = (cfg.sliding_window_size > 0);
+            L.sliding_window = cfg.sliding_window_size;
+            L.has_kv = true;
+            L.kv_source = l;
+            const int l_qd = cfg.num_heads * hd;
+            const int l_kvd = cfg.num_kv_heads * hd;
+
+            L.attn_norm = fitq_vec_any({p + "input_layernorm.weight", p + "attention_norm.weight", p + "attn_norm.weight"}, D);
+            L.ffn_norm = fitq_vec_any({p + "post_attention_layernorm.weight", p + "ffn_norm.weight"}, D);
+            L.wq = fitq_mat_any({p + "self_attn.q_proj.weight", p + "attn_q.weight"}, D, l_qd);
+            L.wk = fitq_mat_any({p + "self_attn.k_proj.weight", p + "attn_k.weight"}, D, l_kvd);
+            L.wv = fitq_mat_any({p + "self_attn.v_proj.weight", p + "attn_v.weight"}, D, l_kvd);
+            L.has_v_proj = (L.wv.data != nullptr);
+            L.wo = fitq_mat_any({p + "self_attn.o_proj.weight", p + "attn_output.weight"}, l_qd, D);
+            L.bq = fitq_vec_any({p + "self_attn.q_proj.bias", p + "attn_q.bias"}, l_qd, false);
+            L.bk = fitq_vec_any({p + "self_attn.k_proj.bias", p + "attn_k.bias"}, l_kvd, false);
+            L.bv = fitq_vec_any({p + "self_attn.v_proj.bias", p + "attn_v.bias"}, l_kvd, false);
+            L.q_norm = fitq_vec_any({p + "self_attn.q_norm.weight", p + "attn_q_norm.weight"}, hd, false);
+            L.k_norm = fitq_vec_any({p + "self_attn.k_norm.weight", p + "attn_k_norm.weight"}, hd, false);
+            if (!L.bq.empty() || !L.bk.empty() || !L.bv.empty()) cfg.qkv_bias = true;
+            if (!L.q_norm.empty() || !L.k_norm.empty()) cfg.qk_norm = true;
+
+            const bool layer_is_moe = cfg.expert_count > 0 && l >= cfg.leading_dense_blocks &&
+                                      (fitq.has(p + "mlp.gate.weight") || fitq.has(p + "block_sparse_moe.gate.weight"));
+            L.is_moe = layer_is_moe;
+            if (layer_is_moe) {
+                const int E = cfg.expert_count;
+                const int Ie = cfg.expert_ffn_length;
+                L.ffn_gate_inp = fitq_mat_any({p + "mlp.gate.weight", p + "block_sparse_moe.gate.weight"}, D, E);
+                L.ffn_gate_inp_b = fitq_vec_any({p + "mlp.gate.bias", p + "block_sparse_moe.gate.bias"}, E, false);
+                L.exp_gate.resize(static_cast<size_t>(E));
+                L.exp_up.resize(static_cast<size_t>(E));
+                L.exp_down.resize(static_cast<size_t>(E));
+                for (int e = 0; e < E; ++e) {
+                    const std::string ep = p + nm.experts + "." + std::to_string(e) + ".";
+                    L.exp_gate[static_cast<size_t>(e)] = fitq_mat_any({ep + "gate_proj.weight", ep + "w1.weight"}, D, Ie);
+                    L.exp_up[static_cast<size_t>(e)] = fitq_mat_any({ep + "up_proj.weight", ep + "w3.weight"}, D, Ie);
+                    L.exp_down[static_cast<size_t>(e)] = fitq_mat_any({ep + "down_proj.weight", ep + "w2.weight"}, Ie, D);
+                }
+                if (fitq.has(p + "mlp.shared_expert.gate_proj.weight")) {
+                    const int Is = cfg.shared_expert_ffn_length > 0 ? cfg.shared_expert_ffn_length : Ie;
+                    L.sh_gate = fitq_mat_any({p + "mlp.shared_expert.gate_proj.weight"}, D, Is);
+                    L.sh_up = fitq_mat_any({p + "mlp.shared_expert.up_proj.weight"}, D, Is);
+                    L.sh_down = fitq_mat_any({p + "mlp.shared_expert.down_proj.weight"}, Is, D);
+                    L.sh_gate_inp = fitq_mat_any({p + "mlp.shared_expert_gate.weight"}, D, 1, false);
+                }
+            } else {
+                L.w_gate = fitq_mat_any({p + "mlp.gate_proj.weight", p + "ffn_gate.weight"}, D, I);
+                L.w_up = fitq_mat_any({p + "mlp.up_proj.weight", p + "ffn_up.weight"}, D, I);
+                L.w_down = fitq_mat_any({p + "mlp.down_proj.weight", p + "ffn_down.weight"}, I, D);
+            }
+        }
     }
 
     // ---- config / weights ----
@@ -4315,6 +4593,7 @@ private:
     }
 
     std::string weight_types_summary() const {
+        if (is_fitq_) return "FITQ";
         int counts[64] = {};
         auto add = [&](const GgufMatrix& m) { if (m.data && m.type < 64) ++counts[m.type]; };
         for (const auto& L : layers) {
@@ -4451,7 +4730,7 @@ private:
 
     // ---- matmul: y[t*N + n] = dot(W[n], x[t*K]) (+ bias) ----
     bool uses_q8(const GgufMatrix& W) const {
-        return q8_activations && W.data && W.K % 32 == 0 && gguf::q8_dot_supported(W.type);
+        return !W.fitq && q8_activations && W.data && W.K % 32 == 0 && gguf::q8_dot_supported(W.type);
     }
 
     // Quantize T activation rows once (Q8_0 blocks); reused by every matmul that reads the same input
@@ -4477,8 +4756,95 @@ private:
     // xq: x already quantized (same rows, same K) or nullptr. Integer-quantized weights run the INT8 GEMM:
     // each weight row is decoded once per tile of up to 4 tokens (bit-identical per token to a 1-token tile,
     // so prefill chunking and batched decode never change a token's numbers).
+    static void dequant_fitq_row(const FitqMatrixView& fv, int64_t row, float* out) {
+        const FitqTensorMeta& m = *fv.meta;
+        const size_t d = static_cast<size_t>(m.shape[1]);
+        if (m.kind == FitqKind::Int8Row) {
+            const float sr = fitq_f16_to_f32(fv.scales[row]);
+            const uint8_t* src = fv.primary + static_cast<size_t>(row) * d;
+            for (size_t c = 0; c < d; ++c) out[c] = sr * static_cast<float>(static_cast<int>(src[c]) - 128);
+            return;
+        }
+        if (m.kind == FitqKind::PackedRow) {
+            const FitqCodeSpec* spec = fitq_code_spec(m.code);
+            if (!spec) throw std::runtime_error("FITQ unknown packedrow code");
+            const size_t full_pieces = d / 256u;
+            const size_t rem = d & 255u;
+            const size_t row_stride = static_cast<size_t>(fitq_packedrow_stride_words(*spec, static_cast<uint64_t>(d)));
+            const float centre = static_cast<float>(static_cast<double>(spec->centre256) / 256.0);
+            const float unit_f = static_cast<float>(m.unit);
+            const float sr = fitq_f16_to_f32(fv.scales[row]);
+            const uint32_t* rw = reinterpret_cast<const uint32_t*>(fv.primary) + static_cast<size_t>(row) * row_stride;
+            uint8_t q[256];
+            for (size_t p = 0; p < full_pieces; ++p) {
+                fitq_decode_tile_u8(*spec, rw + p * static_cast<size_t>(spec->W), q);
+                for (size_t i = 0; i < 256u; ++i) out[p * 256u + i] = ((static_cast<float>(q[i]) - centre) * unit_f) * sr;
+            }
+            if (rem > 0u) {
+                fitq_decode_ring_u8(*spec, rw + full_pieces * static_cast<size_t>(spec->W), static_cast<int>(rem), q);
+                for (size_t i = 0; i < rem; ++i) out[full_pieces * 256u + i] = ((static_cast<float>(q[i]) - centre) * unit_f) * sr;
+            }
+            return;
+        }
+        if (m.kind == FitqKind::Exact) {
+            const size_t isz = fitq_dtype_itemsize(m.dtype);
+            fitq_dequant_exact_f32(m.dtype, fv.primary + static_cast<size_t>(row) * d * isz, d, out);
+            return;
+        }
+        std::vector<float> full(static_cast<size_t>(m.shape[0]) * d);
+        fitq_dequant_matrix_f32(m, fv.primary, fv.scales, fv.sign_in, fv.sign_out, full.data());
+        std::memcpy(out, full.data() + static_cast<size_t>(row) * d, d * sizeof(float));
+    }
+
+    void matmul_fitq(const FitqMatrixView& fv, const float* x, int T, float* y, const std::vector<float>* bias) {
+        const FitqTensorMeta& m = *fv.meta;
+        const int64_t N = m.shape[0];
+        const int64_t K = m.shape[1];
+        const bool has_bias = bias && !bias->empty();
+        CpuThreadPool& active_pool = (T == 1 && use_decode_pool_) ? decode_pool_ : pool_;
+        if (m.kind == FitqKind::Int8Row || m.kind == FitqKind::PackedRow || m.kind == FitqKind::Exact) {
+            const int nthr = active_pool.size();
+            const int64_t chunk = std::max<int64_t>(8, (N + (int64_t)nthr * 4 - 1) / ((int64_t)nthr * 4));
+            const int n_tasks = (int)((N + chunk - 1) / chunk);
+            active_pool.run(n_tasks, [&](int task, int) {
+                const int64_t n0 = (int64_t)task * chunk, n1 = std::min(N, n0 + chunk);
+                std::vector<float> row_buf(static_cast<size_t>(K));
+                for (int64_t n = n0; n < n1; ++n) {
+                    dequant_fitq_row(fv, n, row_buf.data());
+                    const float b = has_bias ? (*bias)[(size_t)n] : 0.0f;
+                    for (int t = 0; t < T; ++t) {
+                        const float* xt = x + (size_t)t * (size_t)K;
+                        double acc = 0.0;
+                        for (int64_t c = 0; c < K; ++c) acc += (double)row_buf[(size_t)c] * (double)xt[(size_t)c];
+                        y[(size_t)t * (size_t)N + (size_t)n] = (float)acc + b;
+                    }
+                }
+            });
+            return;
+        }
+        if (T > 1) {
+            active_pool.run(T, [&](int t, int) {
+                float* yt = y + (size_t)t * (size_t)N;
+                fitq_linear_f32(m, fv.primary, fv.scales, fv.sign_in, fv.sign_out,
+                                x + (size_t)t * (size_t)K, yt);
+                if (has_bias) {
+                    for (int64_t n = 0; n < N; ++n) yt[n] += (*bias)[(size_t)n];
+                }
+            });
+        } else {
+            fitq_linear_f32(m, fv.primary, fv.scales, fv.sign_in, fv.sign_out, x, y);
+            if (has_bias) {
+                for (int64_t n = 0; n < N; ++n) y[n] += (*bias)[(size_t)n];
+            }
+        }
+    }
+
     void matmul(const GgufMatrix& W, const float* x, int T, float* y, const std::vector<float>* bias = nullptr,
                 const gguf::Q8ActBuffer* xq = nullptr) {
+        if (W.fitq) {
+            matmul_fitq(*W.fitq, x, T, y, bias);
+            return;
+        }
         const int64_t N = W.N, K = W.K;
         CpuThreadPool& active_pool = (T == 1 && use_decode_pool_) ? decode_pool_ : pool_;
         const int nthr = active_pool.size();
@@ -4595,6 +4961,12 @@ private:
         vk_ids_.assign(layers.size(), VkLayerIds{});
         vk_out_ = -1;
         vk_gpu_kv_len_ = 0;
+        if (is_fitq_) {
+            if (use_vulkan || !vulkan_devices.empty()) {
+                throw std::runtime_error("generic engine: --vulkan GGUF offload is not supported for FITQ checkpoints");
+            }
+            return;
+        }
 #ifdef WARPGRID_VULKAN
         vk_.reset();
         vk_pool_.reset();
@@ -5024,6 +5396,9 @@ private:
         plugin_out_ = -1;
         plugin_.reset();
         if (plugin_path.empty()) return;
+        if (is_fitq_) {
+            throw std::runtime_error("generic engine: --plugin GGUF offload is not supported for FITQ checkpoints");
+        }
         auto pl = std::make_unique<AcceleratorPlugin>();
         pl->load(plugin_path, plugin_config, host_env);
         auto up_if = [&](const GgufMatrix& m, int vk_id) -> int {
@@ -5948,7 +6323,11 @@ private:
         if (do_embed) {
             for (int t = 0; t < T; ++t) {
                 float* xt = x_.data() + (size_t)t * D;
-                gguf::dequant_row(tok_embd.type, tok_embd.row(toks[t]), xt, D);
+                if (tok_embd.fitq) {
+                    dequant_fitq_row(*tok_embd.fitq, toks[t], xt);
+                } else {
+                    gguf::dequant_row(tok_embd.type, tok_embd.row(toks[t]), xt, D);
+                }
                 if (cfg.embed_scale != 1.0f) {
                     for (int d = 0; d < D; ++d) xt[d] *= cfg.embed_scale;
                 }

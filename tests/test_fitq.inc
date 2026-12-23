@@ -644,3 +644,448 @@ static void test_fitq_synthetic_container_roundtrip_and_negative_security() {
         fs::remove(up, ec);
     }
 }
+
+namespace fitq_test {
+
+static inline uint16_t f32_to_bf16_bits(float f) {
+    uint32_t u = 0u;
+    std::memcpy(&u, &f, 4u);
+    return static_cast<uint16_t>(u >> 16);
+}
+
+static inline uint16_t f32_to_f16_bits(float f) {
+    uint32_t x = 0u;
+    std::memcpy(&x, &f, 4u);
+    uint32_t sign = (x >> 16) & 0x8000u;
+    int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = x & 0x7FFFFFu;
+    if (exp <= 0) return static_cast<uint16_t>(sign);
+    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (mant >> 13));
+}
+
+static inline std::vector<uint8_t> make_f32_vec_bytes(const std::vector<float>& v) {
+    std::vector<uint8_t> out(v.size() * 4u);
+    std::memcpy(out.data(), v.data(), out.size());
+    return out;
+}
+
+static inline std::vector<uint8_t> make_bf16_vec_bytes(const std::vector<float>& v) {
+    std::vector<uint8_t> out(v.size() * 2u);
+    for (size_t i = 0; i < v.size(); ++i) {
+        uint16_t b = f32_to_bf16_bits(v[i]);
+        out[2u * i] = static_cast<uint8_t>(b & 0xFFu);
+        out[2u * i + 1u] = static_cast<uint8_t>((b >> 8) & 0xFFu);
+    }
+    return out;
+}
+
+static inline std::vector<uint8_t> make_f16_scales_bytes(size_t n, uint16_t bits) {
+    std::vector<uint8_t> out(n * 2u);
+    for (size_t i = 0; i < n; ++i) {
+        out[2u * i] = static_cast<uint8_t>(bits & 0xFFu);
+        out[2u * i + 1u] = static_cast<uint8_t>((bits >> 8) & 0xFFu);
+    }
+    return out;
+}
+
+static inline std::vector<uint8_t> make_u32_pattern_bytes(size_t n_words, uint32_t seed) {
+    std::vector<uint8_t> out(n_words * 4u);
+    uint32_t st = seed;
+    for (size_t i = 0; i < n_words; ++i) {
+        st = st * 1664525u + 1013904223u;
+        out[4u * i + 0u] = static_cast<uint8_t>(st & 0xFFu);
+        out[4u * i + 1u] = static_cast<uint8_t>((st >> 8) & 0xFFu);
+        out[4u * i + 2u] = static_cast<uint8_t>((st >> 16) & 0xFFu);
+        out[4u * i + 3u] = static_cast<uint8_t>((st >> 24) & 0xFFu);
+    }
+    return out;
+}
+
+static inline void add_packed_tensor(
+    std::map<std::string, std::map<std::string, std::vector<uint8_t>>>& parts,
+    std::map<std::string, std::string>& bodies,
+    const std::string& name,
+    const char* code_name,
+    int layer,
+    const char* role,
+    size_t N,
+    size_t K,
+    uint32_t rot_in,
+    const std::string& sign_in,
+    uint32_t rot_out,
+    uint32_t seed) {
+    const ink::FitqCodeSpec* spec = ink::fitq_code_by_name(code_name);
+    const size_t n_tiles = (N / 16u) * (K / 16u);
+    parts[name]["streams"] = make_u32_pattern_bytes(n_tiles * spec->W, seed);
+    parts[name]["s_row"] = make_f16_scales_bytes(N, f32_to_f16_bits(0.125f));
+    if (rot_out > 1u) {
+        const size_t nw = (N + 31u) / 32u;
+        std::vector<uint8_t> os(nw * 4u, 0u);
+        uint32_t mask = (N < 32u) ? ((1u << N) - 1u) : 0xFFFFFFFFu;
+        uint32_t bits = (0xA55A3CC3u ^ seed) & mask;
+        std::memcpy(os.data(), &bits, 4u);
+        parts[name]["out_signs"] = std::move(os);
+    }
+    char cbuf[64];
+    std::snprintf(cbuf, sizeof(cbuf), "%.17g", static_cast<double>(spec->centre256) / 256.0);
+    std::string body =
+        "\"L\":" + std::to_string(spec->L) +
+        ",\"V\":" + std::to_string(spec->V) +
+        ",\"centre\":" + std::string(cbuf) +
+        ",\"code\":\"" + std::string(code_name) + "\"" +
+        ",\"effort\":\"fast\"" +
+        ",\"kS\":" + std::to_string(spec->kS) +
+        ",\"kind\":\"packed\"" +
+        ",\"layer\":" + std::to_string(layer) +
+        ",\"role\":\"" + std::string(role) + "\"" +
+        ",\"rot_in\":" + std::to_string(rot_in) +
+        ",\"rot_out\":" + std::to_string(rot_out) +
+        ",\"shape\":[" + std::to_string(N) + "," + std::to_string(K) + "]" +
+        ",\"sign_in\":" + (rot_in > 1u ? json::escape_str(sign_in) : std::string("null")) +
+        ",\"unit\":0.0078125";
+    bodies[name] = std::move(body);
+}
+
+static inline void add_plain8_tensor(
+    std::map<std::string, std::map<std::string, std::vector<uint8_t>>>& parts,
+    std::map<std::string, std::string>& bodies,
+    const std::string& name,
+    int layer,
+    const char* role,
+    size_t N,
+    size_t K,
+    uint32_t rot_in,
+    const std::string& sign_in,
+    uint32_t rot_out,
+    uint32_t seed) {
+    std::vector<uint8_t> u8(N * K);
+    uint32_t st = seed;
+    for (size_t i = 0; i < u8.size(); ++i) {
+        st = st * 1664525u + 1013904223u;
+        u8[i] = static_cast<uint8_t>(112u + ((st >> 24) & 31u));
+    }
+    parts[name]["u8"] = std::move(u8);
+    parts[name]["s_row"] = make_f16_scales_bytes(N, f32_to_f16_bits(0.015625f));
+    if (rot_out > 1u) {
+        const size_t nw = (N + 31u) / 32u;
+        std::vector<uint8_t> os(nw * 4u, 0u);
+        uint32_t mask = (N < 32u) ? ((1u << N) - 1u) : 0xFFFFFFFFu;
+        uint32_t bits = (0x5AA5C33Cu ^ seed) & mask;
+        std::memcpy(os.data(), &bits, 4u);
+        parts[name]["out_signs"] = std::move(os);
+    }
+    bodies[name] =
+        "\"kind\":\"plain8\""
+        ",\"layer\":" + std::to_string(layer) +
+        ",\"role\":\"" + std::string(role) + "\"" +
+        ",\"rot_in\":" + std::to_string(rot_in) +
+        ",\"rot_out\":" + std::to_string(rot_out) +
+        ",\"shape\":[" + std::to_string(N) + "," + std::to_string(K) + "]" +
+        ",\"sign_in\":" + (rot_in > 1u ? json::escape_str(sign_in) : std::string("null"));
+}
+
+static inline void ref_matvec_f32(const std::vector<float>& W, size_t N, size_t K, const float* x, float* y) {
+    for (size_t r = 0; r < N; ++r) {
+        double acc = 0.0;
+        for (size_t c = 0; c < K; ++c) acc += static_cast<double>(W[r * K + c]) * static_cast<double>(x[c]);
+        y[r] = static_cast<float>(acc);
+    }
+}
+
+}
+
+static void test_fitq_auto_detect_and_ambiguous_dir() {
+    using namespace fitq_test;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path base = fs::temp_directory_path() / ("warpgrid_fitq_detect_" + std::to_string(getpid()));
+    fs::remove_all(base, ec);
+    const fs::path single_dir = base / "single";
+    const fs::path multi_dir = base / "multi";
+    const fs::path plain_dir = base / "plain_cfg";
+    fs::create_directories(single_dir, ec);
+    fs::create_directories(multi_dir, ec);
+    fs::create_directories(plain_dir, ec);
+
+    const std::string cfg_json =
+        "{\"model_type\":\"llama\",\"hidden_size\":32,\"num_hidden_layers\":1,"
+        "\"num_attention_heads\":2,\"num_key_value_heads\":2,\"intermediate_size\":32,"
+        "\"vocab_size\":32,\"max_position_embeddings\":64,\"rms_norm_eps\":1e-6,\"rope_theta\":10000.0}";
+    std::vector<uint8_t> cfg_bytes(cfg_json.begin(), cfg_json.end());
+
+    std::map<std::string, std::map<std::string, std::vector<uint8_t>>> parts;
+    std::map<std::string, std::string> bodies;
+    parts["n.weight"]["data"] = make_f32_vec_bytes({1.0f, 1.0f, 1.0f, 1.0f});
+    bodies["n.weight"] = "\"dtype\":\"F32\",\"kind\":\"exact\",\"layer\":-1,\"role\":\"norms\",\"shape\":[4]";
+    const auto fitq_bytes = build_synthetic_fitq_bytes(parts, bodies);
+
+    write_file_bytes(single_dir / "config.json", cfg_bytes);
+    write_file_bytes(single_dir / "model.fitq", fitq_bytes);
+
+    write_file_bytes(multi_dir / "config.json", cfg_bytes);
+    write_file_bytes(multi_dir / "a.fitq", fitq_bytes);
+    write_file_bytes(multi_dir / "b.fitq", fitq_bytes);
+
+    write_file_bytes(plain_dir / "config.json", cfg_bytes);
+
+    const ink::ModelFamilyInfo f_single = ink::detect_model_family(single_dir.string());
+    EXPECT_TRUE(f_single.source == ink::ModelSource::Fitq);
+    EXPECT_TRUE(f_single.runnable_generic);
+    EXPECT_TRUE(ink::routes_to_generic(f_single));
+
+    const ink::ModelFamilyInfo f_multi = ink::detect_model_family(multi_dir.string());
+    EXPECT_TRUE(f_multi.family == ink::ModelFamily::Unknown);
+    EXPECT_TRUE(!f_multi.runnable_generic);
+    EXPECT_TRUE(f_multi.note.find("Ambiguous FITQ") != std::string::npos ||
+                f_multi.note.find(".fitq") != std::string::npos);
+
+    bool load_multi_threw = false;
+    try {
+        ink::GenericTransformerModel m;
+        m.quiet = true;
+        m.load(multi_dir.string(), 64, 16, 1);
+    } catch (const std::exception&) {
+        load_multi_threw = true;
+    }
+    EXPECT_TRUE(load_multi_threw);
+
+    const ink::ModelFamilyInfo f_plain = ink::detect_model_family(plain_dir.string());
+    EXPECT_TRUE(f_plain.source == ink::ModelSource::ConfigJson);
+    EXPECT_TRUE(f_plain.family == ink::ModelFamily::LlamaGeneric);
+
+    std::string resolved_cfg;
+    EXPECT_TRUE(ink::detail::resolve_safe_child_path(single_dir.string(), "config.json", resolved_cfg));
+    EXPECT_TRUE(!ink::detail::resolve_safe_child_path(single_dir.string(), "../config.json", resolved_cfg));
+    EXPECT_TRUE(!ink::detail::resolve_safe_child_path(single_dir.string() + "/../single", "config.json", resolved_cfg));
+    EXPECT_TRUE(!ink::detail::resolve_safe_child_path(single_dir.string(), "sub/config.json", resolved_cfg));
+
+    fs::remove_all(base, ec);
+}
+
+static void test_fitq_e2e_tiny_transformer_forward_parity() {
+    using namespace fitq_test;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path base = fs::temp_directory_path() / ("warpgrid_fitq_e2e_" + std::to_string(getpid()));
+    fs::remove_all(base, ec);
+
+    const int D = 32;
+    const int I = 32;
+    const int V = 32;
+    const int H = 2;
+    const int HD = 16;
+
+    {
+        const fs::path dir = base / "dense";
+        fs::create_directories(dir, ec);
+        const std::string cfg_json =
+            "{\"model_type\":\"llama\",\"hidden_size\":32,\"num_hidden_layers\":1,"
+            "\"num_attention_heads\":2,\"num_key_value_heads\":2,\"intermediate_size\":32,"
+            "\"head_dim\":16,\"vocab_size\":32,\"max_position_embeddings\":64,"
+            "\"rms_norm_eps\":1e-6,\"rope_theta\":10000.0,\"tie_word_embeddings\":false}";
+        write_file_bytes(dir / "config.json", std::vector<uint8_t>(cfg_json.begin(), cfg_json.end()));
+
+        std::map<std::string, std::map<std::string, std::vector<uint8_t>>> parts;
+        std::map<std::string, std::string> bodies;
+
+        std::vector<uint8_t> sign_bits(4u);
+        const uint32_t s_pat = 0x96A5C35Au;
+        std::memcpy(sign_bits.data(), &s_pat, 4u);
+        parts["signs.in_32"]["bits"] = sign_bits;
+        bodies["signs.in_32"] = "\"block\":32,\"kind\":\"signs\",\"layer\":-1,\"n\":32,\"role\":\"signs\",\"shape\":[32]";
+
+        std::vector<uint8_t> emb_u8(V * D);
+        for (int r = 0; r < V; ++r) {
+            for (int c = 0; c < D; ++c) {
+                emb_u8[static_cast<size_t>(r * D + c)] = static_cast<uint8_t>(96 + ((r * 13 + c * 7) & 63));
+            }
+        }
+        parts["embed.weight"]["u8"] = std::move(emb_u8);
+        parts["embed.weight"]["scale"] = make_f16_scales_bytes(V, f32_to_f16_bits(0.03125f));
+        bodies["embed.weight"] = "\"kind\":\"int8row\",\"layer\":-1,\"role\":\"embedding\",\"shape\":[32,32]";
+
+        std::vector<float> ones_f32(D, 1.0f);
+        for (int i = 0; i < D; ++i) ones_f32[static_cast<size_t>(i)] = 0.85f + 0.01f * static_cast<float>(i);
+        parts["model.norm.weight"]["data"] = make_f32_vec_bytes(ones_f32);
+        bodies["model.norm.weight"] = "\"dtype\":\"F32\",\"kind\":\"exact\",\"layer\":-1,\"role\":\"norms\",\"shape\":[32]";
+
+        parts["layers.0.input_layernorm.weight"]["data"] = make_f32_vec_bytes(ones_f32);
+        bodies["layers.0.input_layernorm.weight"] = "\"dtype\":\"F32\",\"kind\":\"exact\",\"layer\":0,\"role\":\"norms\",\"shape\":[32]";
+
+        parts["layers.0.post_attention_layernorm.weight"]["data"] = make_bf16_vec_bytes(ones_f32);
+        bodies["layers.0.post_attention_layernorm.weight"] = "\"dtype\":\"BF16\",\"kind\":\"exact\",\"layer\":0,\"role\":\"norms\",\"shape\":[32]";
+
+        add_packed_tensor(parts, bodies, "layers.0.self_attn.q_proj.weight", "t3", 0, "attn", D, D, 32u, "signs.in_32", 16u, 11u);
+        add_packed_tensor(parts, bodies, "layers.0.self_attn.k_proj.weight", "t4", 0, "attn", D, D, 32u, "signs.in_32", 1u, 22u);
+        add_packed_tensor(parts, bodies, "layers.0.self_attn.v_proj.weight", "t2", 0, "attn", D, D, 1u, "", 1u, 33u);
+        add_plain8_tensor(parts, bodies, "layers.0.self_attn.o_proj.weight", 0, "attn", D, D, 32u, "signs.in_32", 1u, 44u);
+        add_packed_tensor(parts, bodies, "layers.0.mlp.gate_proj.weight", "t5", 0, "mlp", I, D, 32u, "signs.in_32", 1u, 55u);
+        add_packed_tensor(parts, bodies, "layers.0.mlp.up_proj.weight", "t3p5", 0, "mlp", I, D, 32u, "signs.in_32", 1u, 66u);
+        add_packed_tensor(parts, bodies, "layers.0.mlp.down_proj.weight", "t6", 0, "mlp", D, I, 32u, "signs.in_32", 16u, 77u);
+        add_plain8_tensor(parts, bodies, "lm_head.weight", -1, "head", V, D, 32u, "signs.in_32", 16u, 88u);
+
+        const auto fbytes = build_synthetic_fitq_bytes(parts, bodies);
+        write_file_bytes(dir / "tiny_dense.fitq", fbytes);
+
+        ink::GenericTransformerModel model;
+        model.quiet = true;
+        model.n_threads = 2;
+        model.load(dir.string(), 64, 16, 1);
+        EXPECT_TRUE(model.is_fitq());
+
+        const int32_t prompt[3] = {1, 5, 11};
+        std::vector<float> got_logits0, got_logits1;
+        model.forward_logits(prompt, 3, 0, got_logits0, 0);
+        const int32_t got_tok0 = static_cast<int32_t>(std::max_element(got_logits0.begin(), got_logits0.end()) - got_logits0.begin());
+        model.forward_logits(&got_tok0, 1, 3, got_logits1, 0);
+        const int32_t got_tok1 = static_cast<int32_t>(std::max_element(got_logits1.begin(), got_logits1.end()) - got_logits1.begin());
+
+        ink::FitqFile ff;
+        ff.open((dir / "tiny_dense.fitq").string(), true);
+        const auto emb = ff.dequant_matrix_f32("embed.weight");
+        const auto n_in = ff.dequant_matrix_f32("layers.0.input_layernorm.weight");
+        const auto n_ff = ff.dequant_matrix_f32("layers.0.post_attention_layernorm.weight");
+        const auto n_out = ff.dequant_matrix_f32("model.norm.weight");
+        const auto wq = ff.dequant_matrix_f32("layers.0.self_attn.q_proj.weight");
+        const auto wk = ff.dequant_matrix_f32("layers.0.self_attn.k_proj.weight");
+        const auto wv = ff.dequant_matrix_f32("layers.0.self_attn.v_proj.weight");
+        const auto wo = ff.dequant_matrix_f32("layers.0.self_attn.o_proj.weight");
+        const auto wg = ff.dequant_matrix_f32("layers.0.mlp.gate_proj.weight");
+        const auto wu = ff.dequant_matrix_f32("layers.0.mlp.up_proj.weight");
+        const auto wd = ff.dequant_matrix_f32("layers.0.mlp.down_proj.weight");
+        const auto wh = ff.dequant_matrix_f32("lm_head.weight");
+
+        const int32_t seq[4] = {1, 5, 11, got_tok0};
+        std::vector<std::vector<float>> k_cache(4, std::vector<float>(D, 0.0f));
+        std::vector<std::vector<float>> v_cache(4, std::vector<float>(D, 0.0f));
+        std::vector<float> ref_logits_step2(V), ref_logits_step3(V);
+        for (int pos = 0; pos < 4; ++pos) {
+            std::vector<float> x(emb.begin() + seq[pos] * D, emb.begin() + (seq[pos] + 1) * D);
+            std::vector<float> xn(D), q(D), k(D), v(D), ao(D), o(D);
+            ink::rms_norm_row(x.data(), n_in.data(), xn.data(), D, 1e-6f);
+            ref_matvec_f32(wq, D, D, xn.data(), q.data());
+            ref_matvec_f32(wk, D, D, xn.data(), k.data());
+            ref_matvec_f32(wv, D, D, xn.data(), v.data());
+            std::vector<float> cs(HD);
+            model.rope.angles(pos, cs.data());
+            for (int h = 0; h < H; ++h) {
+                ink::RopeTable::apply(q.data() + h * HD, cs.data(), HD, model.cfg.rope_neox);
+                ink::RopeTable::apply(k.data() + h * HD, cs.data(), HD, model.cfg.rope_neox);
+            }
+            k_cache[static_cast<size_t>(pos)] = k;
+            v_cache[static_cast<size_t>(pos)] = v;
+            const float inv_s = 1.0f / std::sqrt(static_cast<float>(HD));
+            for (int h = 0; h < H; ++h) {
+                std::vector<float> sc(static_cast<size_t>(pos + 1));
+                float mx = -1e30f;
+                for (int j = 0; j <= pos; ++j) {
+                    float s = 0.0f;
+                    for (int d = 0; d < HD; ++d) s += q[h * HD + d] * k_cache[j][h * HD + d];
+                    sc[j] = s * inv_s;
+                    if (sc[j] > mx) mx = sc[j];
+                }
+                float sum = 0.0f;
+                for (int j = 0; j <= pos; ++j) { sc[j] = std::exp(sc[j] - mx); sum += sc[j]; }
+                for (int d = 0; d < HD; ++d) {
+                    float acc = 0.0f;
+                    for (int j = 0; j <= pos; ++j) acc += (sc[j] / sum) * v_cache[j][h * HD + d];
+                    ao[h * HD + d] = acc;
+                }
+            }
+            ref_matvec_f32(wo, D, D, ao.data(), o.data());
+            for (int d = 0; d < D; ++d) x[d] += o[d];
+            ink::rms_norm_row(x.data(), n_ff.data(), xn.data(), D, 1e-6f);
+            std::vector<float> g(I), u(I), ffn(D);
+            ref_matvec_f32(wg, I, D, xn.data(), g.data());
+            ref_matvec_f32(wu, I, D, xn.data(), u.data());
+            for (int i = 0; i < I; ++i) g[i] = (g[i] / (1.0f + std::exp(-g[i]))) * u[i];
+            ref_matvec_f32(wd, D, I, g.data(), ffn.data());
+            for (int d = 0; d < D; ++d) x[d] += ffn[d];
+            ink::rms_norm_row(x.data(), n_out.data(), xn.data(), D, 1e-6f);
+            std::vector<float> logits(V);
+            ref_matvec_f32(wh, V, D, xn.data(), logits.data());
+            if (pos == 2) ref_logits_step2 = logits;
+            if (pos == 3) ref_logits_step3 = logits;
+        }
+
+        int32_t ref_tok0 = static_cast<int32_t>(std::max_element(ref_logits_step2.begin(), ref_logits_step2.end()) - ref_logits_step2.begin());
+        int32_t ref_tok1 = static_cast<int32_t>(std::max_element(ref_logits_step3.begin(), ref_logits_step3.end()) - ref_logits_step3.begin());
+        EXPECT_EQ(got_tok0, ref_tok0);
+        EXPECT_EQ(got_tok1, ref_tok1);
+        for (int v = 0; v < V; ++v) {
+            EXPECT_TRUE(std::fabs(got_logits0[v] - ref_logits_step2[v]) < 1e-3f);
+            EXPECT_TRUE(std::fabs(got_logits1[v] - ref_logits_step3[v]) < 1e-3f);
+        }
+    }
+
+    {
+        const fs::path dir = base / "moe";
+        fs::create_directories(dir, ec);
+        const std::string cfg_json =
+            "{\"model_type\":\"qwen3_7_moe\",\"hidden_size\":32,\"num_hidden_layers\":1,"
+            "\"num_attention_heads\":2,\"num_key_value_heads\":2,\"intermediate_size\":32,"
+            "\"moe_intermediate_size\":32,\"num_experts\":2,\"num_experts_per_tok\":1,"
+            "\"head_dim\":16,\"vocab_size\":32,\"max_position_embeddings\":64,"
+            "\"rms_norm_eps\":1e-6,\"rope_theta\":10000.0,\"tie_word_embeddings\":true}";
+        write_file_bytes(dir / "config.json", std::vector<uint8_t>(cfg_json.begin(), cfg_json.end()));
+
+        std::map<std::string, std::map<std::string, std::vector<uint8_t>>> parts;
+        std::map<std::string, std::string> bodies;
+
+        const ink::FitqCodeSpec* spec4 = ink::fitq_code_by_name("t4");
+        const size_t stride4 = static_cast<size_t>(ink::fitq_packedrow_stride_words(*spec4, D));
+        parts["embed.weight"]["streams"] = make_u32_pattern_bytes(V * stride4, 901u);
+        parts["embed.weight"]["scale"] = make_f16_scales_bytes(V, f32_to_f16_bits(0.125f));
+        char c4[64];
+        std::snprintf(c4, sizeof(c4), "%.17g", static_cast<double>(spec4->centre256) / 256.0);
+        bodies["embed.weight"] =
+            "\"L\":" + std::to_string(spec4->L) + ",\"V\":" + std::to_string(spec4->V) +
+            ",\"centre\":" + std::string(c4) + ",\"code\":\"t4\",\"effort\":\"fast\",\"kS\":" +
+            std::to_string(spec4->kS) + ",\"kind\":\"packedrow\",\"layer\":-1,\"role\":\"embedding\","
+            "\"shape\":[32,32],\"unit\":0.0078125";
+
+        std::vector<float> ones_f32(D, 1.0f);
+        parts["model.norm.weight"]["data"] = make_f32_vec_bytes(ones_f32);
+        bodies["model.norm.weight"] = "\"dtype\":\"F32\",\"kind\":\"exact\",\"layer\":-1,\"role\":\"norms\",\"shape\":[32]";
+        parts["layers.0.input_layernorm.weight"]["data"] = make_f32_vec_bytes(ones_f32);
+        bodies["layers.0.input_layernorm.weight"] = "\"dtype\":\"F32\",\"kind\":\"exact\",\"layer\":0,\"role\":\"norms\",\"shape\":[32]";
+        parts["layers.0.post_attention_layernorm.weight"]["data"] = make_f32_vec_bytes(ones_f32);
+        bodies["layers.0.post_attention_layernorm.weight"] = "\"dtype\":\"F32\",\"kind\":\"exact\",\"layer\":0,\"role\":\"norms\",\"shape\":[32]";
+
+        add_packed_tensor(parts, bodies, "layers.0.self_attn.q_proj.weight", "t3", 0, "attn", D, D, 1u, "", 1u, 101u);
+        add_packed_tensor(parts, bodies, "layers.0.self_attn.k_proj.weight", "t3", 0, "attn", D, D, 1u, "", 1u, 102u);
+        add_packed_tensor(parts, bodies, "layers.0.self_attn.v_proj.weight", "t3", 0, "attn", D, D, 1u, "", 1u, 103u);
+        add_packed_tensor(parts, bodies, "layers.0.self_attn.o_proj.weight", "t3", 0, "attn", D, D, 1u, "", 1u, 104u);
+
+        std::vector<float> router_w(2 * D, 0.0f);
+        for (int c = 0; c < D; ++c) { router_w[c] = 0.05f; router_w[D + c] = -0.02f; }
+        parts["layers.0.mlp.gate.weight"]["data"] = make_f32_vec_bytes(router_w);
+        bodies["layers.0.mlp.gate.weight"] = "\"dtype\":\"F32\",\"kind\":\"exact\",\"layer\":0,\"role\":\"router\",\"shape\":[2,32]";
+
+        for (int e = 0; e < 2; ++e) {
+            const std::string ep = "layers.0.mlp.experts." + std::to_string(e) + ".";
+            add_packed_tensor(parts, bodies, ep + "gate_proj.weight", "t3", 0, "moe", I, D, 1u, "", 1u, 200u + e * 10u);
+            add_packed_tensor(parts, bodies, ep + "up_proj.weight", "t4", 0, "moe", I, D, 1u, "", 1u, 201u + e * 10u);
+            add_packed_tensor(parts, bodies, ep + "down_proj.weight", "t3", 0, "moe", D, I, 1u, "", 1u, 202u + e * 10u);
+        }
+
+        const auto fbytes = build_synthetic_fitq_bytes(parts, bodies);
+        write_file_bytes(dir / "tiny_moe.fitq", fbytes);
+
+        ink::GenericTransformerModel model;
+        model.quiet = true;
+        model.n_threads = 2;
+        model.load(dir.string(), 64, 16, 1);
+        EXPECT_TRUE(model.is_fitq());
+        EXPECT_TRUE(model.layers[0].is_moe);
+        const int32_t tok = 3;
+        std::vector<float> moe_logits;
+        model.forward_logits(&tok, 1, 0, moe_logits, 0);
+        const int32_t out_tok = static_cast<int32_t>(std::max_element(moe_logits.begin(), moe_logits.end()) - moe_logits.begin());
+        EXPECT_TRUE(out_tok >= 0 && out_tok < V);
+        for (int v = 0; v < V; ++v) EXPECT_TRUE(std::isfinite(moe_logits[v]));
+    }
+
+    fs::remove_all(base, ec);
+}

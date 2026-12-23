@@ -228,11 +228,46 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
     }
 
     ink::Tokenizer tok;
-    ink::configure_tokenizer_from_gguf(model.gguf, model.family_info, tok);
+    if (model.is_fitq()) {
+        std::string tok_path;
+        if (ink::detail::resolve_safe_child_path(o.model_path, "tokenizer.json", tok_path)) {
+            tok.load(tok_path);
+            if (tok.find_special_or_vocab("<|turn>", -1) >= 0 && tok.find_special_or_vocab("<turn|>", -1) >= 0) {
+                tok.set_chat_template(ink::Tokenizer::ChatTemplate::Gemma4);
+            } else if (model.family_info.family == ink::ModelFamily::DeepSeekDistill ||
+                       (model.family_info.family == ink::ModelFamily::DeepSeekV2MLA && model.family_info.deepseek_r1_template)) {
+                tok.set_chat_template(ink::Tokenizer::ChatTemplate::DeepSeekR1);
+            } else if (tok.find_special_or_vocab("<|im_start|>", -1) >= 0) {
+                tok.chatml_think_mode = (model.cfg.arch.rfind("qwen3_7", 0) == 0 || model.cfg.arch.rfind("qwen37", 0) == 0) ? 1 : 0;
+                tok.set_chat_template(ink::Tokenizer::ChatTemplate::ChatML);
+            } else if (tok.find_special_or_vocab("<|start_header_id|>", -1) >= 0) {
+                tok.set_chat_template(ink::Tokenizer::ChatTemplate::Llama3);
+            }
+            std::string cfg_txt;
+            if (ink::detail::read_safe_child_text_file(o.model_path, "config.json", cfg_txt)) {
+                auto cj = json::parse(cfg_txt);
+                const auto& tc = (cj.contains("text_config") && cj["text_config"].is_object()) ? cj["text_config"] : cj;
+                if (tc.contains("eos_token_id")) {
+                    const auto& ev = tc["eos_token_id"];
+                    if (ev.is_number()) {
+                        tok.eos_id = ev.as_int(tok.eos_id);
+                    } else if (ev.is_array() && !ev.arr.empty()) {
+                        tok.eos_id = ev.arr[0].as_int(tok.eos_id);
+                        if (ev.arr.size() > 1 && ev.arr[1].is_number()) tok.eos_alt_id = ev.arr[1].as_int(-1);
+                    }
+                }
+            }
+        } else if (o.bench_prefill <= 0) {
+            throw std::runtime_error("FITQ directory missing tokenizer.json: " + o.model_path);
+        }
+    } else {
+        ink::configure_tokenizer_from_gguf(model.gguf, model.family_info, tok);
+    }
     if (o.served_name.empty() || o.served_name == "Inkling-2-Mini") o.served_name = model.cfg.name;
     fprintf(stderr, "[warpgrid] Generic engine: family=%s (detected from %s as %s), chat template=%d\n",
             ink::model_family_name(model.family_info.family),
-            fam.source == ink::ModelSource::Gguf ? "GGUF" : "config.json", ink::model_family_name(fam.family),
+            fam.source == ink::ModelSource::Fitq ? "FITQ" : (fam.source == ink::ModelSource::Gguf ? "GGUF" : "config.json"),
+            ink::model_family_name(fam.family),
             (int)tok.chat_template);
 
     if (o.bench_prefill > 0) {
@@ -2529,6 +2564,92 @@ int main(int argc, char** argv) {
     }
 
     try {
+        auto make_generic_run_opts = [&]() -> GenericRunOptions {
+            GenericRunOptions o;
+            o.model_path = model_dir;
+            o.served_name = served_name;
+            o.served_name_explicit = served_name_explicit;
+            o.bind_host = bind_host;
+            o.port = port;
+            o.max_seq = max_seq;
+            o.max_chunk = max_chunk;
+            o.max_slots = max_slots;
+            o.cpu_threads = cpu_threads;
+            o.decode_threads = decode_threads;
+            o.cpu_pin = cpu_pin;
+            o.prewarm_mmap = prewarm_mmap;
+            o.kv_int4 = kv_int4;
+            o.kv_q8 = kv_q8;
+            o.bench_mode = bench_mode;
+            o.profile_mode = profile_mode;
+            o.bench_tokens = bench_tokens;
+            o.bench_prefill = bench_prefill;
+            o.bench_prompt = bench_prompt;
+            o.otlp_endpoint = otlp_endpoint;
+            o.api_key = api_key;
+            o.default_temp = default_temp;
+            o.default_top_p = default_top_p;
+            o.default_top_k = default_top_k;
+            o.default_min_p = default_min_p;
+            o.default_dry_multiplier = default_dry_multiplier;
+            o.default_dry_base = default_dry_base;
+            o.default_dry_allowed_length = default_dry_allowed_length;
+            o.default_dry_penalty_last_n = default_dry_penalty_last_n;
+            o.default_thinking_budget = default_thinking_budget;
+            o.default_reserve_answer_tokens = default_reserve_answer_tokens;
+            o.verbose = verbose;
+            o.loop_stop = loop_stop;
+            o.loop_action = loop_action;
+            o.loop_nudge = loop_nudge;
+            o.loop_tool_threshold = loop_tool_threshold;
+            o.dashboard = dashboard;
+            o.dashboard_cors_origin = dashboard_cors_origin;
+            o.use_vulkan = use_vulkan;
+            o.vulkan_device = vulkan_device;
+            o.vulkan_devices = vulkan_devices;
+            o.vk_prefill_min_t = vk_prefill_min_t;
+            o.tp_force = tp_force;
+            o.vulkan_kv_fp16 = vulkan_kv_fp16;
+            o.prewarm = prewarm;
+            o.vulkan_budget_gb = vram_budget_gb;
+            o.ram_budget_gb = ram_budget_gb;
+            o.kv_budget_gb = kv_budget_gb;
+            o.ssd_cache_dir = ssd_cache_dir;
+            o.ssd_cache_gb = ssd_cache_gb;
+            o.draft_model_path = draft_model_path;
+            o.spec_ngram = spec_ngram;
+            o.draft_k = draft_k;
+            o.plugin_path = plugin_path;
+            o.plugin_config = plugin_config;
+            o.cold_moe_pct = ds_cold_moe.cold_pct;
+            o.cold_moe_cache_mb = ds_cold_moe.cache_mb >= 0 ? ds_cold_moe.cache_mb : 64;
+            o.hot_experts_path = ds_cold_moe.hot_experts_path;
+            o.export_expert_profile_path = ds_cold_moe.export_profile_path;
+            o.pp_cfg = pp_cfg;
+            o.pp_wan_cfg = pp_wan_cfg;
+            o.pp_listen_host_explicit = pp_listen_host_explicit;
+            o.cluster_disc_opts = cluster_disc_opts;
+            return o;
+        };
+        {
+            std::error_code fec;
+            if (!model_dir.empty() && std::filesystem::is_directory(model_dir, fec)) {
+                size_t fitq_count = 0u;
+                for (const auto& entry : std::filesystem::directory_iterator(model_dir, fec)) {
+                    if (fec) break;
+                    std::error_code rfec;
+                    if (entry.is_regular_file(rfec) && entry.path().extension() == ".fitq") ++fitq_count;
+                }
+                if (fitq_count > 1u) {
+                    (void)ink::find_fitq_file(model_dir);
+                }
+                if (fitq_count == 1u) {
+                    const ink::ModelFamilyInfo fam = ink::detect_model_family(model_dir);
+                    if (tp_size > 1) throw std::runtime_error("--tp-size > 1 is not supported by the generic CPU engine");
+                    return run_generic_model(make_generic_run_opts(), fam);
+                }
+            }
+        }
 #if !defined(WARPGRID_NO_CUDA)
 #if 1
         // Detect DeepSeek-V4.1 (EXL3 directory or GGUF with deepseek41 architecture, or TP worker without --model)
@@ -4323,71 +4444,7 @@ int main(int argc, char** argv) {
             const ink::ModelFamilyInfo fam = ink::detect_model_family(model_dir);
             if (ink::routes_to_generic(fam)) {
                 if (tp_size > 1) throw std::runtime_error("--tp-size > 1 is not supported by the generic CPU engine");
-                GenericRunOptions o;
-                o.model_path = model_dir;
-                o.served_name = served_name;
-                o.served_name_explicit = served_name_explicit;
-                o.bind_host = bind_host;
-                o.port = port;
-                o.max_seq = max_seq;
-                o.max_chunk = max_chunk;
-                o.max_slots = max_slots;
-                o.cpu_threads = cpu_threads;
-                o.decode_threads = decode_threads;
-                o.cpu_pin = cpu_pin;
-                o.prewarm_mmap = prewarm_mmap;
-                o.kv_int4 = kv_int4;
-                o.kv_q8 = kv_q8;
-                o.bench_mode = bench_mode;
-                o.profile_mode = profile_mode;
-                o.bench_tokens = bench_tokens;
-                o.bench_prefill = bench_prefill;
-                o.bench_prompt = bench_prompt;
-                o.otlp_endpoint = otlp_endpoint;
-                o.api_key = api_key;
-                o.default_temp = default_temp;
-                o.default_top_p = default_top_p;
-                o.default_top_k = default_top_k;
-                o.default_min_p = default_min_p;
-                o.default_dry_multiplier = default_dry_multiplier;
-                o.default_dry_base = default_dry_base;
-                o.default_dry_allowed_length = default_dry_allowed_length;
-                o.default_dry_penalty_last_n = default_dry_penalty_last_n;
-                o.default_thinking_budget = default_thinking_budget;
-                o.default_reserve_answer_tokens = default_reserve_answer_tokens;
-                o.verbose = verbose;
-                o.loop_stop = loop_stop;
-                o.loop_action = loop_action;
-                o.loop_nudge = loop_nudge;
-                o.loop_tool_threshold = loop_tool_threshold;
-                o.dashboard = dashboard;
-                o.dashboard_cors_origin = dashboard_cors_origin;
-                o.use_vulkan = use_vulkan;
-                o.vulkan_device = vulkan_device;
-                o.vulkan_devices = vulkan_devices;
-                o.vk_prefill_min_t = vk_prefill_min_t;
-                o.tp_force = tp_force;
-                o.vulkan_kv_fp16 = vulkan_kv_fp16;
-                o.prewarm = prewarm;
-                o.vulkan_budget_gb = vram_budget_gb;
-                o.ram_budget_gb = ram_budget_gb;
-                o.kv_budget_gb = kv_budget_gb;
-                o.ssd_cache_dir = ssd_cache_dir;
-                o.ssd_cache_gb = ssd_cache_gb;
-                o.draft_model_path = draft_model_path;
-                o.spec_ngram = spec_ngram;
-                o.draft_k = draft_k;
-                o.plugin_path = plugin_path;
-                o.plugin_config = plugin_config;
-                o.cold_moe_pct = ds_cold_moe.cold_pct;
-                o.cold_moe_cache_mb = ds_cold_moe.cache_mb >= 0 ? ds_cold_moe.cache_mb : 64;
-                o.hot_experts_path = ds_cold_moe.hot_experts_path;
-                o.export_expert_profile_path = ds_cold_moe.export_profile_path;
-                o.pp_cfg = pp_cfg;
-                o.pp_wan_cfg = pp_wan_cfg;
-                o.pp_listen_host_explicit = pp_listen_host_explicit;
-                o.cluster_disc_opts = cluster_disc_opts;
-                return run_generic_model(std::move(o), fam);
+                return run_generic_model(make_generic_run_opts(), fam);
             }
 #if defined(WARPGRID_NO_CUDA)
             (void)served_name; (void)port; (void)max_chunk_explicit; (void)max_slots_explicit; (void)no_gemv;

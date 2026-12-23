@@ -17209,6 +17209,8 @@ int main(int argc, char** argv) {
     run_test("test_fitq_19_official_conformance_vectors", test_fitq_19_official_conformance_vectors);
     run_test("test_fitq_hadamard_signs_and_dequant_kinds", test_fitq_hadamard_signs_and_dequant_kinds);
     run_test("test_fitq_synthetic_container_roundtrip_and_negative_security", test_fitq_synthetic_container_roundtrip_and_negative_security);
+    run_test("test_fitq_auto_detect_and_ambiguous_dir", test_fitq_auto_detect_and_ambiguous_dir);
+    run_test("test_fitq_e2e_tiny_transformer_forward_parity", test_fitq_e2e_tiny_transformer_forward_parity);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
     run_test("test_safetensors_portable_read_into_and_errors", test_safetensors_portable_read_into_and_errors);
     run_test("test_tokenizer_render_chat_and_tools", test_tokenizer_render_chat_and_tools);
