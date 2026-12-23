@@ -41855,6 +41855,217 @@ int main(int argc, char** argv) {
             EXPECT_EQ(spec_seq[i], ref_seq[i]);
         }
     });
+    run_test("test_android_mobile_external_drafter_parity_and_modes", []() {
+        wg_mobile_unload();
+        EXPECT_EQ(wg_mobile_clear_external_drafter(), 0);
+        EXPECT_EQ(wg_mobile_init(), 0);
+
+        EXPECT_TRUE(wg_mobile_set_external_drafter(nullptr, nullptr, nullptr, nullptr, 4) < 0);
+
+        int32_t tok_buf[16];
+        EXPECT_TRUE(wg_mobile_tokenize_draft_text("hello", tok_buf, 16) < 0);
+
+        e7::TinySpec sp;
+        sp.arch = "llama";
+        sp.bias = false;
+        sp.template_kind = "llama3";
+        sp.seed = 77;
+        const std::string path = e7::tmp_path("mobile_ext_drafter_parity.gguf");
+        (void)e7::build_tiny_gguf(sp, path);
+        EXPECT_EQ(wg_mobile_load_model(path.c_str(), 512, 2, 0, 1), 0);
+
+        EXPECT_TRUE(wg_mobile_tokenize_draft_text(nullptr, tok_buf, 16) < 0);
+        EXPECT_TRUE(wg_mobile_tokenize_draft_text("hello", nullptr, 16) < 0);
+        EXPECT_TRUE(wg_mobile_tokenize_draft_text("hello", tok_buf, -1) < 0);
+        EXPECT_EQ(wg_mobile_tokenize_draft_text("", tok_buf, 16), 0);
+        const int n_toks = wg_mobile_tokenize_draft_text("alpha beta gamma", tok_buf, 16);
+        EXPECT_TRUE(n_toks > 0);
+        int32_t tok_cap[1];
+        EXPECT_EQ(wg_mobile_tokenize_draft_text("alpha beta gamma", tok_cap, 1), 1);
+        EXPECT_EQ(tok_cap[0], tok_buf[0]);
+
+        auto collect = [](const char* piece, void* ud) -> int {
+            if (piece) *static_cast<std::string*>(ud) += piece;
+            return 0;
+        };
+
+        const char* prompt = "alpha beta gamma alpha beta gamma alpha beta gamma";
+        EXPECT_EQ(wg_mobile_set_spec_ngram(0, 5), 0);
+        auto m_off = json::parse(wg_mobile_metrics_json());
+        EXPECT_EQ(m_off["spec_mode"].as_str(), std::string("off"));
+
+        std::string out_base;
+        const int n_base = wg_mobile_generate(prompt, 14, 0.0f, collect, &out_base);
+        EXPECT_TRUE(n_base >= 8);
+
+        struct MockDrafter {
+            enum Mode { RECORD_ONLY, ACCEPT_ALL, ACCEPT_PARTIAL, ACCEPT_NONE, RETURN_ERROR };
+            Mode mode = RECORD_ONLY;
+            std::vector<int32_t> ref_tokens;
+            std::vector<int32_t> synced_tokens;
+            int reset_calls = 0;
+            int draft_calls = 0;
+            int prompt_len = -1;
+            int32_t first_tok = -1;
+            int vocab_limit = 256;
+        };
+
+        auto draft_cb = [](void* ud,
+                           const int32_t* ctx,
+                           int32_t ctx_len,
+                           int32_t max_k,
+                           int32_t* out_toks,
+                           int32_t* out_len) -> int {
+            auto* d = static_cast<MockDrafter*>(ud);
+            d->draft_calls += 1;
+            if (d->prompt_len < 0 && ctx_len > 0) {
+                d->prompt_len = ctx_len - 1;
+                d->first_tok = ctx[ctx_len - 1];
+            }
+            if (d->mode == MockDrafter::RECORD_ONLY) {
+                *out_len = 0;
+                return 0;
+            }
+            if (d->mode == MockDrafter::RETURN_ERROR) {
+                *out_len = 0;
+                return -1;
+            }
+            const int gen_so_far = ctx_len - d->prompt_len;
+            int k = 0;
+            for (int i = 0; i < max_k; ++i) {
+                const int idx = gen_so_far + i;
+                if (idx >= static_cast<int>(d->ref_tokens.size())) break;
+                const int32_t truth = d->ref_tokens[static_cast<size_t>(idx)];
+                if (d->mode == MockDrafter::ACCEPT_ALL) {
+                    out_toks[k++] = truth;
+                } else if (d->mode == MockDrafter::ACCEPT_PARTIAL) {
+                    out_toks[k++] = (i < 2) ? truth : ((truth + 1) % d->vocab_limit);
+                } else {
+                    out_toks[k++] = (truth + 1) % d->vocab_limit;
+                }
+            }
+            *out_len = k;
+            return 0;
+        };
+
+        auto sync_cb = [](void* ud, const int32_t* acc_toks, int32_t acc_len) {
+            auto* d = static_cast<MockDrafter*>(ud);
+            for (int32_t i = 0; i < acc_len; ++i) {
+                d->synced_tokens.push_back(acc_toks[i]);
+            }
+        };
+
+        auto reset_cb = [](void* ud) {
+            auto* d = static_cast<MockDrafter*>(ud);
+            d->reset_calls += 1;
+            d->synced_tokens.clear();
+        };
+
+        MockDrafter mock;
+        mock.mode = MockDrafter::RECORD_ONLY;
+        EXPECT_EQ(wg_mobile_set_external_drafter(draft_cb, sync_cb, reset_cb, &mock, 0), 0);
+        auto m_ext_cfg = json::parse(wg_mobile_metrics_json());
+        EXPECT_EQ(m_ext_cfg["spec_mode"].as_str(), std::string("external_tpu"));
+        EXPECT_EQ(m_ext_cfg["external_draft_k"].as_int(0), 4);
+
+        EXPECT_EQ(wg_mobile_set_external_drafter(draft_cb, sync_cb, reset_cb, &mock, 99), 0);
+        auto m_ext_clamp = json::parse(wg_mobile_metrics_json());
+        EXPECT_EQ(m_ext_clamp["external_draft_k"].as_int(0), 7);
+
+        EXPECT_EQ(wg_mobile_set_external_drafter(draft_cb, sync_cb, reset_cb, &mock, 4), 0);
+        std::string out_rec;
+        const int n_rec = wg_mobile_generate(prompt, 14, 0.0f, collect, &out_rec);
+        EXPECT_EQ(n_rec, n_base);
+        EXPECT_EQ(out_rec, out_base);
+        EXPECT_EQ(mock.reset_calls, 1);
+        EXPECT_EQ(static_cast<int>(mock.synced_tokens.size()), n_base - 1);
+
+        mock.ref_tokens.clear();
+        mock.ref_tokens.push_back(mock.first_tok);
+        mock.ref_tokens.insert(mock.ref_tokens.end(), mock.synced_tokens.begin(), mock.synced_tokens.end());
+        EXPECT_EQ(static_cast<int>(mock.ref_tokens.size()), n_base);
+
+        mock.mode = MockDrafter::ACCEPT_ALL;
+        std::string out_all;
+        const int n_all = wg_mobile_generate(prompt, 14, 0.0f, collect, &out_all);
+        EXPECT_EQ(n_all, n_base);
+        EXPECT_EQ(out_all, out_base);
+        EXPECT_EQ(mock.reset_calls, 2);
+        EXPECT_EQ(static_cast<int>(mock.synced_tokens.size()), n_base - 1);
+        for (size_t i = 0; i < mock.synced_tokens.size(); ++i) {
+            EXPECT_EQ(mock.synced_tokens[i], mock.ref_tokens[i + 1]);
+        }
+        auto m_all = json::parse(wg_mobile_metrics_json());
+        EXPECT_EQ(m_all["spec_mode"].as_str(), std::string("external_tpu"));
+        EXPECT_TRUE(m_all["external_draft_steps"].as_int(0) > 0);
+        EXPECT_TRUE(m_all["external_draft_accepted"].as_int(0) > 0);
+        EXPECT_TRUE(m_all["external_draft_mean_a"].as_double(0.0) > 1.5);
+
+        mock.mode = MockDrafter::ACCEPT_PARTIAL;
+        std::string out_part;
+        const int n_part = wg_mobile_generate(prompt, 14, 0.0f, collect, &out_part);
+        EXPECT_EQ(n_part, n_base);
+        EXPECT_EQ(out_part, out_base);
+        EXPECT_EQ(mock.reset_calls, 3);
+        EXPECT_EQ(static_cast<int>(mock.synced_tokens.size()), n_base - 1);
+        for (size_t i = 0; i < mock.synced_tokens.size(); ++i) {
+            EXPECT_EQ(mock.synced_tokens[i], mock.ref_tokens[i + 1]);
+        }
+        auto m_part = json::parse(wg_mobile_metrics_json());
+        EXPECT_TRUE(m_part["external_draft_steps"].as_int(0) > 0);
+        EXPECT_TRUE(m_part["external_draft_accepted"].as_int(0) > 0);
+        EXPECT_TRUE(m_part["external_draft_mean_a"].as_double(0.0) > 1.0);
+
+        mock.mode = MockDrafter::ACCEPT_NONE;
+        std::string out_none;
+        const int n_none = wg_mobile_generate(prompt, 14, 0.0f, collect, &out_none);
+        EXPECT_EQ(n_none, n_base);
+        EXPECT_EQ(out_none, out_base);
+        EXPECT_EQ(mock.reset_calls, 4);
+        EXPECT_EQ(static_cast<int>(mock.synced_tokens.size()), n_base - 1);
+        auto m_none = json::parse(wg_mobile_metrics_json());
+        EXPECT_TRUE(m_none["external_draft_steps"].as_int(0) > 0);
+        EXPECT_EQ(m_none["external_draft_accepted"].as_int(0), 0);
+        EXPECT_TRUE(std::abs(m_none["external_draft_mean_a"].as_double(0.0) - 1.0) < 1e-6);
+
+        EXPECT_EQ(wg_mobile_set_spec_ngram(1, 5), 0);
+        mock.mode = MockDrafter::RETURN_ERROR;
+        std::string out_fb;
+        const int n_fb = wg_mobile_generate(prompt, 14, 0.0f, collect, &out_fb);
+        EXPECT_EQ(n_fb, n_base);
+        EXPECT_EQ(out_fb, out_base);
+        auto m_fb = json::parse(wg_mobile_metrics_json());
+        EXPECT_EQ(m_fb["spec_mode"].as_str(), std::string("external_tpu"));
+        EXPECT_EQ(m_fb["external_draft_steps"].as_int(0), 0);
+        EXPECT_EQ(m_fb["external_draft_accepted"].as_int(0), 0);
+        EXPECT_TRUE(std::abs(m_fb["external_draft_mean_a"].as_double(0.0)) < 1e-6);
+
+        struct CancelCtx {
+            int calls = 0;
+        } cctx;
+        auto cancel_cb = [](const char*, void* ud) -> int {
+            auto* c = static_cast<CancelCtx*>(ud);
+            c->calls += 1;
+            if (c->calls >= 2) {
+                wg_mobile_cancel();
+            }
+            return 0;
+        };
+        mock.mode = MockDrafter::ACCEPT_ALL;
+        const int n_cancel = wg_mobile_generate(prompt, 14, 0.0f, cancel_cb, &cctx);
+        EXPECT_TRUE(n_cancel >= 2 && n_cancel < 14);
+        auto m_cancel = json::parse(wg_mobile_metrics_json());
+        EXPECT_TRUE(m_cancel["last_cancelled"].as_bool(false));
+
+        EXPECT_EQ(wg_mobile_clear_external_drafter(), 0);
+        auto m_ngram = json::parse(wg_mobile_metrics_json());
+        EXPECT_EQ(m_ngram["spec_mode"].as_str(), std::string("ngram"));
+        EXPECT_EQ(m_ngram["external_draft_k"].as_int(-1), 0);
+
+        wg_mobile_unload();
+        EXPECT_TRUE(wg_mobile_tokenize_draft_text("alpha", tok_buf, 16) < 0);
+        EXPECT_EQ(wg_mobile_set_spec_ngram(1, 5), 0);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }
