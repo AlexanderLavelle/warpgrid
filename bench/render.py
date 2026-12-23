@@ -6,6 +6,7 @@ import argparse
 import sys
 from pathlib import Path
 
+from bench.eval_spec import DEFAULT_EVALS_ROOT, EvalError, QualityEvalResult, load_eval_store, sort_evals
 from bench.spec import Box, Build, SpecError, Suite, load_suite, server_capacity
 from bench.store import (
     DEFAULT_ROOT,
@@ -61,7 +62,8 @@ METHODS = (
 
 
 TEXT_COLUMNS = {"Mode", "Workload", "Method", "Shape", "Metric", "Flag", "Box", "Tier", "Version", "Kind",
-                "Language", "Compile check", "Status", "Memory", "Usable", "Bandwidth", "Latest result"}
+                "Language", "Compile check", "Status", "Memory", "Usable", "Bandwidth", "Latest result",
+                "Model", "Quant", "Thinking"}
 BACKENDS = {"cuda": "CUDA", "rocm": "ROCm", "metal": "Metal"}
 SEE_ALSO = (
     ("bench/README.md", "how to run the suite on a box and regenerate this file"),
@@ -410,8 +412,13 @@ Configuration: `--eval-thinking`, `temp=1.0`, `c=8`, `max_output_tokens=4096`; s
 | CRUXEval (`500` draws) | `96.60%` | **`96.91%`** | `+0.31 pp` |"""
 
 
-def render_benchmarks(suite: Suite, results: list[Result], include_highlights: bool = False) -> str:
-    """Return the whole BENCHMARKS.md text for ``suite`` and ``results``."""
+def render_benchmarks(
+    suite: Suite,
+    results: list[Result],
+    include_highlights: bool = False,
+    evals: list[QualityEvalResult] | None = None,
+) -> str:
+    """Return the whole BENCHMARKS.md text for ``suite``, ``results``, and optional quality ``evals``."""
     results = sort_results(suite, results)
     parts = [
         "# `warpgrid` Benchmarks & Performance Metrics",
@@ -423,6 +430,8 @@ def render_benchmarks(suite: Suite, results: list[Result], include_highlights: b
     for number, tier in enumerate(suite.tiers, start=1):
         parts.append(_tier(suite, results, tier.id, f"## {number}. {tier.title}"))
     parts.append(_cross_platform(suite, results))
+    if evals:
+        parts.append(_quality_evals(suite, sort_evals(suite, evals)))
     if include_highlights:
         parts.append(V0103_HIGHLIGHTS)
         parts.append(V0102_HIGHLIGHTS)
@@ -677,6 +686,62 @@ def _cross_platform(suite: Suite, results: list[Result]) -> str:
     return "\n\n".join(parts)
 
 
+def _pct_cell(value: float | None) -> str:
+    return f"{value:.1f}%" if value is not None else NO_VALUE
+
+
+def _quality_evals(suite: Suite, evals: list[QualityEvalResult]) -> str:
+    eval_labels = {
+        "lcb": "LCB",
+        "cruxeval": "CRUXEval",
+        "ifeval": "IFEval",
+        "mmlu_pro": "MMLU-Pro",
+    }
+    present_gbench: list[str] = []
+    for preferred in ("lcb", "cruxeval", "ifeval", "mmlu_pro"):
+        if any(e.gbench and preferred in e.gbench.evals for e in evals):
+            present_gbench.append(preferred)
+    for item in evals:
+        if item.gbench:
+            for name in sorted(item.gbench.evals):
+                if name not in present_gbench:
+                    present_gbench.append(name)
+    has_teb = any(e.teb_hardmode is not None for e in evals)
+
+    header = ["Box", "Model", "Quant", "Version", "Thinking", "Max Tokens"]
+    header += [eval_labels.get(name, name) for name in present_gbench]
+    if has_teb:
+        header += ["TEB Overall", "TEB Hardmode (Cat P)", "Seed"]
+
+    rows = []
+    for item in evals:
+        box = suite.boxes.get(item.box)
+        box_title = box.title if box is not None else item.box
+        row = [
+            box_title,
+            item.model,
+            item.quant,
+            f"`{item.warpgrid_version}`",
+            "on" if item.thinking else "off",
+            f"{item.max_output_tokens:,}",
+        ]
+        for name in present_gbench:
+            metric = item.gbench.evals.get(name) if item.gbench else None
+            row.append(_pct_cell(metric.score_pct) if metric is not None else NO_VALUE)
+        if has_teb:
+            teb = item.teb_hardmode
+            row.append(_pct_cell(teb.overall_pct) if teb is not None else NO_VALUE)
+            row.append(_pct_cell(teb.hardmode_pct) if teb is not None else NO_VALUE)
+            row.append(str(teb.seed) if teb is not None else NO_VALUE)
+        rows.append(row)
+
+    intro = (
+        "Normalized quality results from `bench/evals/` generated via `python3 -m bench.run_quality` "
+        "(`gbench` with `GBENCH_LCB_INCLUDE_SELF_REPAIR=0` by default and `tool-eval-bench --hardmode`)."
+    )
+    return "\n\n".join(["## Quality Evals (`gbench` + TEB Hardmode)", intro, _table(header, rows)])
+
+
 def _read(path: Path) -> str:
     return path.read_bytes().decode("utf-8")
 
@@ -686,6 +751,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python3 -m bench.render")
     parser.add_argument("--suite", default=str(DEFAULT_SUITE))
     parser.add_argument("--root", default=str(DEFAULT_ROOT))
+    parser.add_argument("--evals-root", default=str(DEFAULT_EVALS_ROOT))
     parser.add_argument("--benchmarks", default=str(DEFAULT_BENCHMARKS))
     parser.add_argument("--community", default=str(DEFAULT_COMMUNITY))
     parser.add_argument("--check", action="store_true", help="exit 1 if a document differs from a fresh render")
@@ -694,16 +760,20 @@ def main(argv: list[str] | None = None) -> int:
     try:
         suite = load_suite(args.suite)
         results = load_store(Path(args.root), suite)
+        evals = load_eval_store(Path(args.evals_root), suite)
         community_path = Path(args.community)
         expected = {
             Path(args.benchmarks): render_benchmarks(
-                suite, results, include_highlights=(Path(args.benchmarks).resolve() == DEFAULT_BENCHMARKS.resolve())
+                suite,
+                results,
+                include_highlights=(Path(args.benchmarks).resolve() == DEFAULT_BENCHMARKS.resolve()),
+                evals=evals,
             ),
             community_path: apply_region(
                 _read(community_path), render_community_region(suite, results)
             ),
         }
-    except (SpecError, ResultError, RenderError, OSError) as exc:
+    except (SpecError, ResultError, EvalError, RenderError, OSError) as exc:
         print(f"error: {exc}")
         return 1
 
