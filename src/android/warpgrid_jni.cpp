@@ -215,4 +215,24 @@ Java_com_warpgrid_android_WarpGridNative_nativeLastError(JNIEnv* env, jobject /*
     return utf8_to_jstring(env, wg_mobile_last_error());
 }
 
+JNIEXPORT jint JNICALL
+Java_com_warpgrid_android_WarpGridNative_nativeSetSpecNgram(JNIEnv*,
+                                                            jobject,
+                                                            jboolean enabled,
+                                                            jint draft_k) {
+    return static_cast<jint>(wg_mobile_set_spec_ngram(enabled == JNI_TRUE ? 1 : 0, static_cast<int>(draft_k)));
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_warpgrid_android_WarpGridNative_nativeGetSpecNgramEnabled(JNIEnv*, jobject) {
+    return wg_mobile_get_spec_ngram(nullptr) != 0 ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_warpgrid_android_WarpGridNative_nativeGetSpecNgramDraftK(JNIEnv*, jobject) {
+    int draft_k = 5;
+    (void)wg_mobile_get_spec_ngram(&draft_k);
+    return static_cast<jint>(draft_k);
+}
+
 }  // extern "C"

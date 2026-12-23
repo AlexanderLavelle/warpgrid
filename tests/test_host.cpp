@@ -41702,6 +41702,159 @@ int main(int argc, char** argv) {
         EXPECT_EQ(got_rollback.slot_id, 0);
         EXPECT_EQ(got_rollback.new_pos, 5);
     });
+    run_test("test_vulkan_spv_mt_tile8_and_tile16_valid", []() {
+        namespace spv = warpgrid::vulkan::spirv;
+        const auto shaders_nosg = spv::build_all(false);
+        const auto shaders_sg = spv::build_all(true);
+        EXPECT_EQ(shaders_nosg.size(), static_cast<size_t>(spv::Kernel::count));
+        EXPECT_EQ(shaders_sg.size(), static_cast<size_t>(spv::Kernel::count));
+        for (const auto& s : shaders_nosg) {
+            EXPECT_EQ(spv::validate(s.code), std::string(""));
+        }
+        for (const auto& s : shaders_sg) {
+            EXPECT_EQ(spv::validate(s.code), std::string(""));
+        }
+        const spv::Kernel mt_kernels[] = {
+            spv::Kernel::gemv_q2_k_gguf_mt,
+            spv::Kernel::gemv_q4_0_gguf_mt,
+            spv::Kernel::gemv_q4_k_gguf_mt,
+            spv::Kernel::gemv_q6_k_gguf_mt,
+            spv::Kernel::gemv_q8_0_gguf_mt,
+            spv::Kernel::gemv_q2_k_gguf_mt8,
+            spv::Kernel::gemv_q4_0_gguf_mt8,
+            spv::Kernel::gemv_q4_k_gguf_mt8,
+            spv::Kernel::gemv_q6_k_gguf_mt8,
+            spv::Kernel::gemv_q8_0_gguf_mt8,
+            spv::Kernel::gemv_q2_k_gguf_mt16,
+            spv::Kernel::gemv_q4_0_gguf_mt16,
+            spv::Kernel::gemv_q4_k_gguf_mt16,
+            spv::Kernel::gemv_q6_k_gguf_mt16,
+            spv::Kernel::gemv_q8_0_gguf_mt16,
+        };
+        for (spv::Kernel k : mt_kernels) {
+            const auto& sh = shaders_nosg[static_cast<size_t>(k)];
+            EXPECT_TRUE(!sh.code.empty());
+            EXPECT_EQ(sh.num_bindings, 3u);
+            EXPECT_EQ(sh.push_constant_bytes, 24u);
+            EXPECT_EQ(spv::validate(sh.code), std::string(""));
+        }
+        EXPECT_EQ(spv::mt_shared_bytes(4u), 2048u);
+        EXPECT_EQ(spv::mt_shared_bytes(8u), 4096u);
+        EXPECT_EQ(spv::mt_shared_bytes(16u), 8192u);
+        EXPECT_EQ(spv::select_mt_tile(2u, 16384u), 4u);
+        EXPECT_EQ(spv::select_mt_tile(4u, 16384u), 4u);
+        EXPECT_EQ(spv::select_mt_tile(5u, 16384u), 8u);
+        EXPECT_EQ(spv::select_mt_tile(8u, 16384u), 8u);
+        EXPECT_EQ(spv::select_mt_tile(9u, 16384u), 16u);
+        EXPECT_EQ(spv::select_mt_tile(16u, 16384u), 16u);
+        EXPECT_EQ(spv::select_mt_tile(9u, 4096u), 8u);
+        EXPECT_EQ(spv::select_mt_tile(8u, 2048u), 4u);
+        for (uint32_t win : {512u, 1024u, 4096u}) {
+            uint32_t kv_ring = 1u;
+            while (kv_ring < win + 64u) kv_ring <<= 1u;
+            EXPECT_TRUE(spv::swa_kv_ring_rollback_safe(win, kv_ring, 16u));
+            EXPECT_TRUE(!spv::swa_kv_ring_rollback_safe(win, win, 8u));
+        }
+    });
+    run_test("test_android_mobile_spec_ngram_wiring_and_kv_rollback_parity", []() {
+        wg_mobile_unload();
+        EXPECT_EQ(wg_mobile_init(), 0);
+        int dk = 0;
+        EXPECT_EQ(wg_mobile_get_spec_ngram(&dk), 1);
+        EXPECT_EQ(dk, 5);
+        EXPECT_EQ(wg_mobile_set_spec_ngram(1, 99), 0);
+        EXPECT_EQ(wg_mobile_get_spec_ngram(&dk), 1);
+        EXPECT_EQ(dk, 7);
+        EXPECT_EQ(wg_mobile_set_spec_ngram(1, 0), 0);
+        EXPECT_EQ(wg_mobile_get_spec_ngram(&dk), 1);
+        EXPECT_EQ(dk, 5);
+
+        e7::TinySpec sp;
+        sp.arch = "llama";
+        sp.bias = false;
+        sp.template_kind = "llama3";
+        sp.seed = 77;
+        const std::string path = e7::tmp_path("mobile_spec_ngram_parity.gguf");
+        (void)e7::build_tiny_gguf(sp, path);
+        EXPECT_EQ(wg_mobile_load_model(path.c_str(), 512, 2, 0, 1), 0);
+
+        auto collect = [](const char* piece, void* ud) -> int {
+            if (piece) *static_cast<std::string*>(ud) += piece;
+            return 0;
+        };
+        const char* prompt = "alpha beta gamma alpha beta gamma alpha beta gamma";
+        EXPECT_EQ(wg_mobile_set_spec_ngram(0, 5), 0);
+        std::string out_base;
+        const int n_base = wg_mobile_generate(prompt, 16, 0.0f, collect, &out_base);
+        EXPECT_TRUE(n_base >= 1);
+        auto m_base = json::parse(wg_mobile_metrics_json());
+        EXPECT_TRUE(!m_base["spec_ngram_enabled"].as_bool(true));
+
+        EXPECT_EQ(wg_mobile_set_spec_ngram(1, 5), 0);
+        std::string out_spec;
+        const int n_spec = wg_mobile_generate(prompt, 16, 0.0f, collect, &out_spec);
+        EXPECT_EQ(n_spec, n_base);
+        EXPECT_EQ(out_spec, out_base);
+        auto m_spec = json::parse(wg_mobile_metrics_json());
+        EXPECT_TRUE(m_spec["spec_ngram_enabled"].as_bool(false));
+        EXPECT_EQ(m_spec["spec_draft_k"].as_int(0), 5);
+        EXPECT_TRUE(m_spec.contains("last_spec_steps"));
+        EXPECT_TRUE(m_spec.contains("last_spec_drafted"));
+        EXPECT_TRUE(m_spec.contains("last_spec_accepted"));
+        EXPECT_TRUE(m_spec.contains("last_spec_mean_a"));
+
+        wg_mobile_unload();
+        EXPECT_EQ(wg_mobile_set_spec_ngram(1, 5), 0);
+
+        ink::GenericTransformerModel gm;
+        gm.quiet = true;
+        gm.kv_type = ink::KvCacheType::Q8;
+        gm.spec_ngram = true;
+        gm.draft_k = 5;
+        gm.load(path, 512, 64, 1);
+        std::vector<int32_t> ptoks = {1, 2, 3, 4, 5, 2, 3, 4};
+        gm.reset_cache(0);
+        int32_t ref_tok = gm.forward_and_greedy(ptoks.data(), static_cast<int>(ptoks.size()), 0, 0);
+        std::vector<int32_t> ref_seq{ref_tok};
+        int rpos = static_cast<int>(ptoks.size());
+        for (int i = 0; i < 12; ++i) {
+            ref_tok = gm.forward_and_greedy(&ref_tok, 1, rpos++, 0);
+            ref_seq.push_back(ref_tok);
+        }
+
+        gm.reset_cache(0);
+        int32_t cur_tok = gm.forward_and_greedy(ptoks.data(), static_cast<int>(ptoks.size()), 0, 0);
+        gm.commit_dspark_context(static_cast<int>(ptoks.size()), 0, 0);
+        std::vector<int32_t> spec_seq{cur_tok};
+        int spos = static_cast<int>(ptoks.size());
+        int32_t verify_in[8], verify_out[8];
+        verify_in[0] = cur_tok;
+        verify_in[1] = ref_seq[1];
+        verify_in[2] = (ref_seq[2] + 1) % gm.cfg.n_vocab_tokens;
+        verify_in[3] = (ref_seq[3] + 2) % gm.cfg.n_vocab_tokens;
+        verify_in[4] = (ref_seq[4] + 3) % gm.cfg.n_vocab_tokens;
+        verify_in[5] = (ref_seq[5] + 4) % gm.cfg.n_vocab_tokens;
+        gm.forward_verify_greedy(verify_in, 6, spos, verify_out, 0);
+        int acc = 0;
+        for (int j = 0; j < 5; ++j) {
+            if (verify_out[j] == verify_in[j + 1]) ++acc;
+            else break;
+        }
+        EXPECT_EQ(acc, 1);
+        gm.commit_dspark_context(acc + 1, spos, 0);
+        for (int j = 0; j < acc; ++j) spec_seq.push_back(verify_in[j + 1]);
+        cur_tok = verify_out[acc];
+        spec_seq.push_back(cur_tok);
+        spos += acc + 1;
+        while (spec_seq.size() < ref_seq.size()) {
+            cur_tok = gm.forward_and_greedy(&cur_tok, 1, spos++, 0);
+            spec_seq.push_back(cur_tok);
+        }
+        EXPECT_EQ(spec_seq.size(), ref_seq.size());
+        for (size_t i = 0; i < ref_seq.size(); ++i) {
+            EXPECT_EQ(spec_seq[i], ref_seq[i]);
+        }
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

@@ -690,7 +690,9 @@ public:
         const uint32_t dn_epb = E / 2u;
 
         const wv::DeviceInfo& di = ctx_->info();
-        const uint64_t max_tok_bytes = std::max<uint64_t>({uint64_t(D), uint64_t(I), uint64_t(max_qd), uint64_t(K_top) * Ie}) * 4ull;
+        const uint64_t max_tok_bytes = std::max<uint64_t>(
+            {uint64_t(D), uint64_t(I), uint64_t(max_qd), uint64_t(K_top) * Ie,
+             compute_all_logits ? uint64_t(V) : 0ull}) * 4ull;
         const int tmax = static_cast<int>(std::max<uint64_t>(
             1, std::min<uint64_t>({compute_all_logits ? 16ull : 64ull, uint64_t(di.max_wg_count[1]), uint64_t(di.max_wg_count[2]),
                                    di.max_storage_buffer_range / std::max<uint64_t>(1, max_tok_bytes)})));
@@ -1683,9 +1685,7 @@ private:
             else k_->gemv_gguf(b, m.fmt, m.view(), xv, yv, m.N, m.K, acc, tc);
             return;
         }
-        if (!m.f32 && tc >= 2 &&
-            (m.fmt == warpgrid::vulkan::GgufFmt::Q4_K || m.fmt == warpgrid::vulkan::GgufFmt::Q6_K ||
-             m.fmt == warpgrid::vulkan::GgufFmt::Q4_0)) {
+        if (!m.f32 && tc >= 2 && warpgrid::vulkan::VkKernels::has_mt_kernel(m.fmt)) {
             for (const auto& sl : m.slices) {
                 const warpgrid::vulkan::BufView ws(sl.buf, 0, VK_WHOLE_SIZE);
                 k_->gemv_gguf_mt_strided(b, m.fmt, ws, xv, yv, sl.row_count, m.K, tc, acc, m.N, sl.row_start);

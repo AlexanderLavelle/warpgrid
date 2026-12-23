@@ -97,6 +97,10 @@ WG_MOBILE_API const char* wg_mobile_metrics_json(void);
 // Backed by thread_local storage; valid until the next call on the same thread.
 WG_MOBILE_API const char* wg_mobile_last_error(void);
 
+WG_MOBILE_API int wg_mobile_set_spec_ngram(int enabled, int draft_k);
+
+WG_MOBILE_API int wg_mobile_get_spec_ngram(int* out_draft_k);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif
@@ -399,6 +403,10 @@ struct MobileMetrics {
     bool last_cancelled = false;
     bool vulkan_requested = false;
     bool vulkan_fallback = false;
+    int last_spec_steps = 0;
+    int last_spec_drafted = 0;
+    int last_spec_accepted = 0;
+    double last_spec_mean_a = 0.0;
     uint64_t total_requests = 0;
     uint64_t total_generated_tokens = 0;
 };
@@ -437,6 +445,8 @@ struct MobileEngine {
 
     std::shared_ptr<LoadedModel> active_model;
     MobileMetrics metrics;
+    bool spec_ngram_enabled = true;
+    int spec_draft_k = 5;
     std::string last_error;
 
     void set_error(const std::string& msg) {
@@ -506,12 +516,16 @@ struct MobileEngine {
         MobileMetrics m_snap;
         bool is_gen = false;
         bool is_unloading = false;
+        bool spec_en = false;
+        int spec_k = 0;
         {
             std::lock_guard<std::mutex> lk(mu);
             lm = active_model;
             m_snap = metrics;
             is_gen = generating.load(std::memory_order_acquire);
             is_unloading = unload_pending.load(std::memory_order_acquire);
+            spec_en = spec_ngram_enabled;
+            spec_k = spec_draft_k;
         }
 
         const auto mem = read_mem_stats();
@@ -555,6 +569,12 @@ struct MobileEngine {
         os << "\"last_prefill_tps\":" << m_snap.last_prefill_tps << ",";
         os << "\"last_decode_tps\":" << m_snap.last_decode_tps << ",";
         os << "\"last_cancelled\":" << (m_snap.last_cancelled ? "true" : "false") << ",";
+        os << "\"spec_ngram_enabled\":" << (spec_en ? "true" : "false") << ",";
+        os << "\"spec_draft_k\":" << spec_k << ",";
+        os << "\"last_spec_steps\":" << m_snap.last_spec_steps << ",";
+        os << "\"last_spec_drafted\":" << m_snap.last_spec_drafted << ",";
+        os << "\"last_spec_accepted\":" << m_snap.last_spec_accepted << ",";
+        os << "\"last_spec_mean_a\":" << m_snap.last_spec_mean_a << ",";
         os << "\"total_requests\":" << m_snap.total_requests << ",";
         os << "\"total_generated_tokens\":" << m_snap.total_generated_tokens;
         os << "}";
@@ -611,6 +631,8 @@ WG_MOBILE_API int wg_mobile_load_model(const char* model_path,
     // Refuse concurrent load while a generation or another load is actively running; release previous model
     // before mapping the new GGUF so peak RAM never doubles on 4 GB Android devices.
     std::shared_ptr<LoadedModel> prev_model;
+    bool use_spec_ngram = true;
+    int eff_draft_k = 5;
     {
         std::lock_guard<std::mutex> lk(eng.mu);
         if (eng.generating.load(std::memory_order_acquire) || eng.loading.load(std::memory_order_acquire)) {
@@ -620,6 +642,8 @@ WG_MOBILE_API int wg_mobile_load_model(const char* model_path,
         eng.loading.store(true, std::memory_order_release);
         eng.cancel_flag.store(false, std::memory_order_relaxed);
         eng.unload_pending.store(false, std::memory_order_relaxed);
+        use_spec_ngram = eng.spec_ngram_enabled;
+        eff_draft_k = eng.spec_draft_k;
         prev_model = std::move(eng.active_model);
         eng.loaded.store(false, std::memory_order_release);
     }
@@ -641,6 +665,8 @@ WG_MOBILE_API int wg_mobile_load_model(const char* model_path,
         m->n_threads = (threads > 0) ? threads : 0;
         m->cpu_pin = true;
         m->use_vulkan = enable_vk;
+        m->spec_ngram = use_spec_ngram;
+        m->draft_k = use_spec_ngram ? eff_draft_k : 0;
         m->load(model_path, eff_seq, eff_chunk, /*n_slots=*/1);
         return m;
     };
@@ -771,6 +797,10 @@ WG_MOBILE_API int wg_mobile_generate(const char* prompt,
         double decode_tps = 0.0;
         double kv_allocated_mb = 0.0;
         bool cancelled = false;
+        int spec_steps = 0;
+        int spec_drafted = 0;
+        int spec_accepted = 0;
+        double spec_mean_a = 0.0;
     } run_res;
 
     struct GenFinishGuard {
@@ -791,6 +821,10 @@ WG_MOBILE_API int wg_mobile_generate(const char* prompt,
                     eng.metrics.last_decode_tps = res.decode_tps;
                     eng.metrics.kv_allocated_mb = res.kv_allocated_mb;
                     eng.metrics.last_cancelled = res.cancelled;
+                    eng.metrics.last_spec_steps = res.spec_steps;
+                    eng.metrics.last_spec_drafted = res.spec_drafted;
+                    eng.metrics.last_spec_accepted = res.spec_accepted;
+                    eng.metrics.last_spec_mean_a = res.spec_mean_a;
                     eng.metrics.total_requests += 1;
                     eng.metrics.total_generated_tokens += static_cast<uint64_t>(res.generated_tokens);
                 }
@@ -857,10 +891,11 @@ WG_MOBILE_API int wg_mobile_generate(const char* prompt,
             const bool is_last_chunk = (p + n >= prompt_len);
             if (is_last_chunk && temp > 0.0f) {
                 model.forward_logits(ids.data() + p, n, p, logits, 0);
-                next_tok = ink::sample_token(logits, temp, /*top_p=*/0.95f, rng, 0.0f, -1, 0.0f, /*top_k=*/40);
+                next_tok = ink::sample_token(logits, temp, 0.95f, rng, model.cfg.final_logit_softcapping, -1, 0.0f, 40);
             } else {
                 next_tok = model.forward_and_greedy(ids.data() + p, n, p, 0);
             }
+            if (model.draft_k > 0) model.commit_dspark_context(n, p, 0);
             p += n;
         }
         const auto t_prefill = std::chrono::steady_clock::now();
@@ -868,6 +903,9 @@ WG_MOBILE_API int wg_mobile_generate(const char* prompt,
         Utf8StreamBuffer utf8;
         int generated = 0;
         int pos = prompt_len;
+        int spec_steps = 0;
+        int spec_drafted = 0;
+        int spec_accepted = 0;
 
         auto emit_token = [&](int32_t tid) -> bool {
             if (callback == nullptr) return true;
@@ -885,14 +923,77 @@ WG_MOBILE_API int wg_mobile_generate(const char* prompt,
         if (!cancelled && !tok.is_stop_token(next_tok)) {
             generated = 1;
             if (emit_token(next_tok)) {
+                int32_t drafts[8], verify_in[9], verify_out[9];
                 while (!cancelled && generated < limit_tokens && pos < model.max_seq_len) {
                     if (eng.cancel_flag.load(std::memory_order_acquire)) {
                         cancelled = true;
                         break;
                     }
+                    if (model.draft_k > 0 && model.spec_ngram) {
+                        const int cur_k = std::min({model.draft_k, 7, limit_tokens - generated, model.max_seq_len - pos - 1});
+                        const int n_draft = (cur_k > 0) ? model.try_draft_tokens(next_tok, pos, cur_k, drafts, 0) : 0;
+                        if (n_draft > 0) {
+                            verify_in[0] = next_tok;
+                            for (int j = 0; j < n_draft; ++j) verify_in[j + 1] = drafts[j];
+                            int acc = 0;
+                            int32_t bonus_tok = 0;
+                            if (temp > 0.0f) {
+                                const auto sr = model.forward_verify_sampled(
+                                    verify_in, n_draft + 1, pos, temp, 0.95f, rng, nullptr, 40, nullptr, 0.0f, nullptr, 0);
+                                acc = sr.accepted;
+                                bonus_tok = sr.next_token;
+                            } else {
+                                model.forward_verify_greedy(verify_in, n_draft + 1, pos, verify_out, 0);
+                                for (int j = 0; j < n_draft; ++j) {
+                                    if (verify_out[j] == drafts[j]) ++acc;
+                                    else break;
+                                }
+                                bonus_tok = verify_out[acc];
+                            }
+                            const int emitted = acc + 1;
+                            model.commit_dspark_context(emitted, pos, 0);
+                            spec_steps += 1;
+                            spec_drafted += n_draft;
+                            spec_accepted += acc;
+                            bool hit_stop = false;
+                            for (int j = 0; j < acc; ++j) {
+                                if (eng.cancel_flag.load(std::memory_order_acquire)) {
+                                    cancelled = true;
+                                    hit_stop = true;
+                                    break;
+                                }
+                                if (tok.is_stop_token(drafts[j])) {
+                                    hit_stop = true;
+                                    break;
+                                }
+                                ++generated;
+                                if (!emit_token(drafts[j]) || generated >= limit_tokens) {
+                                    hit_stop = true;
+                                    break;
+                                }
+                            }
+                            if (!hit_stop && !cancelled && generated < limit_tokens) {
+                                if (eng.cancel_flag.load(std::memory_order_acquire)) {
+                                    cancelled = true;
+                                    hit_stop = true;
+                                } else {
+                                    next_tok = bonus_tok;
+                                    if (tok.is_stop_token(next_tok)) {
+                                        hit_stop = true;
+                                    } else {
+                                        ++generated;
+                                        if (!emit_token(next_tok)) hit_stop = true;
+                                    }
+                                }
+                            }
+                            pos += emitted;
+                            if (hit_stop) break;
+                            continue;
+                        }
+                    }
                     if (temp > 0.0f) {
                         model.forward_logits(&next_tok, 1, pos++, logits, 0);
-                        next_tok = ink::sample_token(logits, temp, /*top_p=*/0.95f, rng, 0.0f, -1, 0.0f, /*top_k=*/40);
+                        next_tok = ink::sample_token(logits, temp, 0.95f, rng, model.cfg.final_logit_softcapping, -1, 0.0f, 40);
                     } else {
                         next_tok = model.forward_and_greedy(&next_tok, 1, pos++, 0);
                     }
@@ -926,6 +1027,10 @@ WG_MOBILE_API int wg_mobile_generate(const char* prompt,
         run_res.decode_tps = (decode_steps > 0 && decode_ms > 1e-6) ? ((double)decode_steps * 1000.0 / decode_ms) : 0.0;
         run_res.kv_allocated_mb = static_cast<double>(model.kv_bytes_allocated()) / (1024.0 * 1024.0);
         run_res.cancelled = cancelled;
+        run_res.spec_steps = spec_steps;
+        run_res.spec_drafted = spec_drafted;
+        run_res.spec_accepted = spec_accepted;
+        run_res.spec_mean_a = (spec_steps > 0) ? (static_cast<double>(spec_accepted + spec_steps) / static_cast<double>(spec_steps)) : 0.0;
         eng.set_error("");
         return generated;
     } catch (const std::exception& e) {
@@ -981,6 +1086,32 @@ WG_MOBILE_API const char* wg_mobile_last_error(void) {
     static thread_local std::string tl_err;
     tl_err = warpgrid::mobile::detail::engine().get_error_copy();
     return tl_err.c_str();
+}
+
+WG_MOBILE_API int wg_mobile_set_spec_ngram(int enabled, int draft_k) {
+    auto& eng = warpgrid::mobile::detail::engine();
+    std::lock_guard<std::mutex> lk(eng.mu);
+    if (eng.generating.load(std::memory_order_acquire) || eng.loading.load(std::memory_order_acquire)) {
+        eng.set_error("cannot change spec_ngram while generation or load is in progress");
+        return WG_MOBILE_ERR_BUSY;
+    }
+    const bool en = (enabled != 0);
+    const int k = (draft_k <= 0) ? 5 : std::clamp(draft_k, 1, 7);
+    eng.spec_ngram_enabled = en;
+    eng.spec_draft_k = k;
+    if (eng.active_model && eng.active_model->model) {
+        eng.active_model->model->spec_ngram = en;
+        eng.active_model->model->draft_k = en ? k : 0;
+    }
+    eng.set_error("");
+    return WG_MOBILE_OK;
+}
+
+WG_MOBILE_API int wg_mobile_get_spec_ngram(int* out_draft_k) {
+    auto& eng = warpgrid::mobile::detail::engine();
+    std::lock_guard<std::mutex> lk(eng.mu);
+    if (out_draft_k) *out_draft_k = eng.spec_draft_k;
+    return eng.spec_ngram_enabled ? 1 : 0;
 }
 
 }  // extern "C"

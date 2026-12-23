@@ -382,7 +382,7 @@ public:
 
     explicit VkKernels(VkContext& ctx, bool force_no_subgroups = false, uint32_t force_subgroup_size = 0)
         : ctx_(&ctx) {
-        static_assert(static_cast<uint32_t>(Kernel::count) == 45);
+        static_assert(static_cast<uint32_t>(Kernel::count) == 57);
         const DeviceInfo& di = ctx.info();
         const bool can_ssc = ctx.has_subgroup_size_control() && di.required_subgroup_size_compute;
         const SubgroupPolicy pol = select_mobile_subgroup_policy(
@@ -427,7 +427,13 @@ public:
                                  {Kernel::gemv_moe_q4_0_down_acc, 16u},      {Kernel::gemv_q2_k_gguf, sizeof(PcGemv)},
                                  {Kernel::gemv_moe_q2_k_gate_up_gelu, 16u},  {Kernel::gemm_q2_k_gguf, sizeof(PcGemm)},
                                  {Kernel::gemv_q4_k_gguf_mt, sizeof(PcGemvMt)}, {Kernel::gemv_q6_k_gguf_mt, sizeof(PcGemvMt)},
-                                 {Kernel::gemv_q4_0_gguf_mt, sizeof(PcGemvMt)}};
+                                 {Kernel::gemv_q4_0_gguf_mt, sizeof(PcGemvMt)}, {Kernel::gemv_q2_k_gguf_mt, sizeof(PcGemvMt)},
+                                 {Kernel::gemv_q8_0_gguf_mt, sizeof(PcGemvMt)}, {Kernel::gemv_q2_k_gguf_mt8, sizeof(PcGemvMt)},
+                                 {Kernel::gemv_q4_0_gguf_mt8, sizeof(PcGemvMt)}, {Kernel::gemv_q4_k_gguf_mt8, sizeof(PcGemvMt)},
+                                 {Kernel::gemv_q6_k_gguf_mt8, sizeof(PcGemvMt)}, {Kernel::gemv_q8_0_gguf_mt8, sizeof(PcGemvMt)},
+                                 {Kernel::gemv_q2_k_gguf_mt16, sizeof(PcGemvMt)}, {Kernel::gemv_q4_0_gguf_mt16, sizeof(PcGemvMt)},
+                                 {Kernel::gemv_q4_k_gguf_mt16, sizeof(PcGemvMt)}, {Kernel::gemv_q6_k_gguf_mt16, sizeof(PcGemvMt)},
+                                 {Kernel::gemv_q8_0_gguf_mt16, sizeof(PcGemvMt)}};
         for (const auto& p : push) {
             const auto& s = shaders[static_cast<uint32_t>(p.k)];
             if (s.push_constant_bytes != p.bytes)
@@ -583,7 +589,7 @@ public:
             b.dispatch(pipeline(prefill_kernel_of(fmt)), {W, x, y}, &pc, g.first, g.second, gz);
             return;
         }
-        if (T >= 2 && (fmt == GgufFmt::Q4_K || fmt == GgufFmt::Q6_K || fmt == GgufFmt::Q4_0)) {
+        if (T >= 2 && has_mt_kernel(fmt)) {
             gemv_gguf_mt_strided(b, fmt, W, x, y, M, K, T, accumulate, M, 0u);
             return;
         }
@@ -596,15 +602,46 @@ public:
         auto g = grid_2d((uint64_t(M) + R - 1) / R, ctx_->info().max_wg_count[0]);
         b.dispatch(pipeline(kernel_of(fmt)), {W, x, y}, &pc, g.first, g.second, T);
     }
+    static bool has_mt_kernel(GgufFmt fmt) {
+        return fmt == GgufFmt::Q2_K || fmt == GgufFmt::Q4_0 || fmt == GgufFmt::Q4_K ||
+               fmt == GgufFmt::Q6_K || fmt == GgufFmt::Q8_0;
+    }
+    static Kernel mt_kernel_of(GgufFmt fmt, uint32_t t_tile) {
+        if (t_tile >= 16u) {
+            switch (fmt) {
+                case GgufFmt::Q2_K: return Kernel::gemv_q2_k_gguf_mt16;
+                case GgufFmt::Q4_K: return Kernel::gemv_q4_k_gguf_mt16;
+                case GgufFmt::Q6_K: return Kernel::gemv_q6_k_gguf_mt16;
+                case GgufFmt::Q8_0: return Kernel::gemv_q8_0_gguf_mt16;
+                default: return Kernel::gemv_q4_0_gguf_mt16;
+            }
+        }
+        if (t_tile >= 8u) {
+            switch (fmt) {
+                case GgufFmt::Q2_K: return Kernel::gemv_q2_k_gguf_mt8;
+                case GgufFmt::Q4_K: return Kernel::gemv_q4_k_gguf_mt8;
+                case GgufFmt::Q6_K: return Kernel::gemv_q6_k_gguf_mt8;
+                case GgufFmt::Q8_0: return Kernel::gemv_q8_0_gguf_mt8;
+                default: return Kernel::gemv_q4_0_gguf_mt8;
+            }
+        }
+        switch (fmt) {
+            case GgufFmt::Q2_K: return Kernel::gemv_q2_k_gguf_mt;
+            case GgufFmt::Q4_K: return Kernel::gemv_q4_k_gguf_mt;
+            case GgufFmt::Q6_K: return Kernel::gemv_q6_k_gguf_mt;
+            case GgufFmt::Q8_0: return Kernel::gemv_q8_0_gguf_mt;
+            default: return Kernel::gemv_q4_0_gguf_mt;
+        }
+    }
     void gemv_gguf_mt_strided(VkBatch& b, GgufFmt fmt, BufView W, BufView x, BufView y, uint32_t M, uint32_t K,
                               uint32_t T, bool accumulate, uint32_t y_stride, uint32_t y_row0) const {
         PcGemvMt pc{M, K, T, accumulate ? 1u : 0u, y_stride, y_row0};
-        const uint32_t R = (fmt == GgufFmt::Q6_K) ? spirv::kQ6KRowsPerGroup : 2u;
-        const Kernel mk = (fmt == GgufFmt::Q4_K) ? Kernel::gemv_q4_k_gguf_mt
-                        : (fmt == GgufFmt::Q6_K) ? Kernel::gemv_q6_k_gguf_mt
-                                                 : Kernel::gemv_q4_0_gguf_mt;
+        const uint32_t max_sh = ctx_ ? ctx_->info().max_shared_bytes : 16384u;
+        const uint32_t t_tile = spirv::select_mt_tile(T, max_sh);
+        const uint32_t R = (fmt == GgufFmt::Q6_K || fmt == GgufFmt::Q2_K) ? 4u : 2u;
+        const Kernel mk = mt_kernel_of(fmt, t_tile);
         auto g = grid_2d((uint64_t(M) + R - 1) / R, ctx_->info().max_wg_count[0]);
-        const uint32_t gz = static_cast<uint32_t>((uint64_t(T) + 3u) / 4u);
+        const uint32_t gz = static_cast<uint32_t>((uint64_t(T) + t_tile - 1u) / t_tile);
         b.dispatch(pipeline(mk), {W, x, y}, &pc, g.first, g.second, gz);
     }
     void gemv_q4_0_gguf(VkBatch& b, BufView W, BufView x, BufView y, uint32_t M, uint32_t K, bool acc = false,
