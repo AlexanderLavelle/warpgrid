@@ -6847,7 +6847,118 @@ kernel void bf16_gemm_tiled_kernel(
     }
 }
 
+kernel void bf16_gemm_tiled_f32_kernel(
+    device const bfloat* X  [[buffer(0)]],
+    device const bfloat* W  [[buffer(1)]],
+    device float* Y         [[buffer(2)]],
+    constant GemvParams& p  [[buffer(3)]],
+    uint2 tgid              [[threadgroup_position_in_grid]],
+    uint sg_id              [[simdgroup_index_in_threadgroup]],
+    uint tid                [[thread_index_in_threadgroup]])
+{
+    uint m0 = tgid.y * 32u;
+    uint n0 = tgid.x * 32u;
+    if (m0 >= p.M || n0 >= p.N) return;
+
+    threadgroup bfloat smX[32 * 32];
+    threadgroup bfloat smW[32 * 32];
+    threadgroup float smOut[32 * 32];
+
+    uint sg_r = (sg_id >> 1) * 16u;
+    uint sg_c = (sg_id & 1u) * 16u;
+
+    simdgroup_matrix<float, 8, 8> acc[2][2];
+    for (uint i = 0; i < 2u; ++i)
+        for (uint j = 0; j < 2u; ++j)
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint k0 = 0; k0 < p.K; k0 += 32u) {
+        for (uint idx = tid; idx < 1024u; idx += 128u) {
+            uint r = idx >> 5;
+            uint c = idx & 31u;
+            uint gm = m0 + r;
+            uint gn = n0 + r;
+            uint gk = k0 + c;
+            smX[idx] = (gm < p.M && gk < p.K) ? X[long(gm) * long(p.K) + long(gk)] : bfloat(0.0f);
+            smW[c * 32u + r] = (gn < p.N && gk < p.K) ? W[long(gn) * long(p.K) + long(gk)] : bfloat(0.0f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint kk = 0; kk < 32u; kk += 8u) {
+            simdgroup_matrix<bfloat, 8, 8> ma0, ma1, mb0, mb1;
+            simdgroup_load(ma0, smX + (sg_r + 0u) * 32u + kk, 32u);
+            simdgroup_load(ma1, smX + (sg_r + 8u) * 32u + kk, 32u);
+            simdgroup_load(mb0, smW + kk * 32u + (sg_c + 0u), 32u);
+            simdgroup_load(mb1, smW + kk * 32u + (sg_c + 8u), 32u);
+            simdgroup_multiply_accumulate(acc[0][0], ma0, mb0, acc[0][0]);
+            simdgroup_multiply_accumulate(acc[0][1], ma0, mb1, acc[0][1]);
+            simdgroup_multiply_accumulate(acc[1][0], ma1, mb0, acc[1][0]);
+            simdgroup_multiply_accumulate(acc[1][1], ma1, mb1, acc[1][1]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint i = 0; i < 2u; ++i) {
+        for (uint j = 0; j < 2u; ++j) {
+            simdgroup_store(acc[i][j], smOut + (sg_r + i * 8u) * 32u + (sg_c + j * 8u), 32u);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint idx = tid; idx < 1024u; idx += 128u) {
+        uint r = idx >> 5;
+        uint c = idx & 31u;
+        uint gm = m0 + r;
+        uint gn = n0 + c;
+        if (gm < p.M && gn < p.N) {
+            Y[long(gm) * long(p.N) + long(gn)] = smOut[idx];
+        }
+    }
+}
+
 #if __METAL_VERSION__ >= 400
+kernel void bf16_gemm_tiled32x64_kernel(
+    device const bfloat* X  [[buffer(0)]],
+    device const bfloat* W  [[buffer(1)]],
+    device bfloat* Y        [[buffer(2)]],
+    constant GemvParams& p  [[buffer(3)]],
+    uint2 tgid              [[threadgroup_position_in_grid]])
+{
+    uint m0 = tgid.y * 32u;
+    uint n0 = tgid.x * 64u;
+    if (m0 >= p.M || n0 >= p.N) return;
+    auto tA = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(const_cast<device bfloat*>(X), dextents<int32_t, 2>(int32_t(p.K), int32_t(p.M)));
+    auto tB = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(const_cast<device bfloat*>(W), dextents<int32_t, 2>(int32_t(p.K), int32_t(p.N)));
+    auto tC = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(Y, dextents<int32_t, 2>(int32_t(p.N), int32_t(p.M)));
+    constexpr auto desc = matmul2d_descriptor(32, 64, static_cast<int>(dynamic_extent), false, true, false);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto mA = tA.slice(0, int32_t(m0));
+    auto mB = tB.slice(0, int32_t(n0));
+    auto mC = tC.slice(int32_t(n0), int32_t(m0));
+    op.run(mA, mB, mC);
+}
+
+kernel void bf16_gemm_tiled32x64_f32_kernel(
+    device const bfloat* X  [[buffer(0)]],
+    device const bfloat* W  [[buffer(1)]],
+    device float* Y         [[buffer(2)]],
+    constant GemvParams& p  [[buffer(3)]],
+    uint2 tgid              [[threadgroup_position_in_grid]])
+{
+    uint m0 = tgid.y * 32u;
+    uint n0 = tgid.x * 64u;
+    if (m0 >= p.M || n0 >= p.N) return;
+    auto tA = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(const_cast<device bfloat*>(X), dextents<int32_t, 2>(int32_t(p.K), int32_t(p.M)));
+    auto tB = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(const_cast<device bfloat*>(W), dextents<int32_t, 2>(int32_t(p.K), int32_t(p.N)));
+    auto tC = tensor<device float, dextents<int32_t, 2>, tensor_inline>(Y, dextents<int32_t, 2>(int32_t(p.N), int32_t(p.M)));
+    constexpr auto desc = matmul2d_descriptor(32, 64, static_cast<int>(dynamic_extent), false, true, false);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto mA = tA.slice(0, int32_t(m0));
+    auto mB = tB.slice(0, int32_t(n0));
+    auto mC = tC.slice(int32_t(n0), int32_t(m0));
+    op.run(mA, mB, mC);
+}
+
 kernel void bf16_gemm_tiled128x64_kernel(
     device const bfloat* X  [[buffer(0)]],
     device const bfloat* W  [[buffer(1)]],
@@ -10999,33 +11110,45 @@ kernel void vision_bidir_attn_kernel(
 
     uint D = p.n_heads * p.head_dim;
     device const bfloat* q_ptr = Q + long(q_idx) * long(D) + long(h * p.head_dim);
-    float q0 = float(q_ptr[lane]);
-    float q1 = float(q_ptr[lane + 32u]);
+    float q_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float a_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    uint n_vec = (p.head_dim + 31u) >> 5;
+    for (uint i = 0u; i < n_vec && i < 4u; ++i) {
+        uint d = lane + i * 32u;
+        if (d < p.head_dim) q_reg[i] = float(q_ptr[d]);
+    }
     float scale = rsqrt(float(p.head_dim));
 
     float m_val = -INFINITY;
     float l_val = 0.0f;
-    float a0 = 0.0f;
-    float a1 = 0.0f;
 
     for (uint k_idx = 0u; k_idx < p.S; ++k_idx) {
         device const bfloat* k_ptr = K + long(k_idx) * long(D) + long(h * p.head_dim);
         device const bfloat* v_ptr = V + long(k_idx) * long(D) + long(h * p.head_dim);
-        float dot = fma(q0, float(k_ptr[lane]), q1 * float(k_ptr[lane + 32u]));
+        float dot = 0.0f;
+        for (uint i = 0u; i < n_vec && i < 4u; ++i) {
+            uint d = lane + i * 32u;
+            if (d < p.head_dim) dot = fma(q_reg[i], float(k_ptr[d]), dot);
+        }
         dot = simd_sum(dot) * scale;
         float m_new = max(m_val, dot);
         float alpha = (l_val > 0.0f) ? exp(m_val - m_new) : 0.0f;
         float pr = exp(dot - m_new);
         l_val = l_val * alpha + pr;
-        a0 = a0 * alpha + pr * float(v_ptr[lane]);
-        a1 = a1 * alpha + pr * float(v_ptr[lane + 32u]);
+        for (uint i = 0u; i < n_vec && i < 4u; ++i) {
+            uint d = lane + i * 32u;
+            float vv = (d < p.head_dim) ? float(v_ptr[d]) : 0.0f;
+            a_reg[i] = a_reg[i] * alpha + pr * vv;
+        }
         m_val = m_new;
     }
 
     float inv_l = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
     device bfloat* o_ptr = out + long(q_idx) * long(D) + long(h * p.head_dim);
-    o_ptr[lane] = bfloat(a0 * inv_l);
-    o_ptr[lane + 32u] = bfloat(a1 * inv_l);
+    for (uint i = 0u; i < n_vec && i < 4u; ++i) {
+        uint d = lane + i * 32u;
+        if (d < p.head_dim) o_ptr[d] = bfloat(a_reg[i] * inv_l);
+    }
 }
 
 kernel void vision_bias_ls_residual_kernel(

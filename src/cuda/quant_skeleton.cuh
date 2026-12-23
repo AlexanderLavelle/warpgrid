@@ -1,0 +1,2425 @@
+#pragma once
+#include <cstdint>
+
+#if defined(__CUDACC__) && !defined(WARPGRID_NO_CUDA)
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <algorithm>
+#include <stdexcept>
+
+namespace ink {
+namespace cuda_quant {
+
+/** 32-lane warp-level Fast Walsh-Hadamard Transform using butterfly shuffles. */
+__device__ __forceinline__ float fwht_warp_32(float v, uint32_t lane) {
+    #pragma unroll
+    for (uint32_t s = 1u; s < 32u; s <<= 1u) {
+        float p = __shfl_xor_sync(0xFFFFFFFFu, v, s);
+        v = ((lane & s) != 0u) ? (p - v) : (v + p);
+    }
+    return v;
+}
+
+/** Register-resident FWHT of size 32*R (R in {1,2,4,8}) across one 32-thread warp. */
+template <uint32_t R>
+__device__ __forceinline__ void fwht_reg_block(float (&v)[R], uint32_t lane) {
+    #pragma unroll
+    for (uint32_t r = 0u; r < R; ++r) {
+        v[r] = fwht_warp_32(v[r], lane);
+    }
+    #pragma unroll
+    for (uint32_t h = 1u; h < R; h <<= 1u) {
+        #pragma unroll
+        for (uint32_t base = 0u; base < R; base += (h << 1u)) {
+            #pragma unroll
+            for (uint32_t k = 0u; k < h; ++k) {
+                float a = v[base + k];
+                float b = v[base + k + h];
+                v[base + k] = a + b;
+                v[base + k + h] = a - b;
+            }
+        }
+    }
+}
+
+/** Shared-memory FWHT for arbitrary power-of-two block size B using warp shuffles for stages 1..16. */
+__device__ __forceinline__ void fwht_block_smem(float* sbuf, uint32_t B) {
+    uint32_t tid = threadIdx.x;
+    uint32_t nthr = blockDim.x;
+    uint32_t start_h = 1u;
+    if (B >= 32u && (nthr & 31u) == 0u) {
+        uint32_t lane = tid & 31u;
+        for (uint32_t i = tid; i < B; i += nthr) {
+            sbuf[i] = fwht_warp_32(sbuf[i], lane);
+        }
+        __syncthreads();
+        start_h = 32u;
+    }
+    uint32_t half_b = B >> 1u;
+    for (uint32_t h = start_h; h < B; h <<= 1u) {
+        uint32_t mask = h - 1u;
+        for (uint32_t pair = tid; pair < half_b; pair += nthr) {
+            uint32_t lo = pair & mask;
+            uint32_t j = ((pair - lo) << 1u) | lo;
+            float a = sbuf[j];
+            float b = sbuf[j + h];
+            sbuf[j] = a + b;
+            sbuf[j + h] = a - b;
+        }
+        __syncthreads();
+    }
+}
+
+template <uint32_t R, bool InBf16, bool OutBf16, bool IsInv>
+__global__ void fwht_rot_reg_kernel(
+    const void* __restrict__ x_ptr,
+    const uint32_t* __restrict__ sign_bits,
+    void* __restrict__ y_ptr,
+    uint32_t M,
+    uint32_t D) {
+    constexpr uint32_t B = R * 32u;
+    uint32_t warp_id = threadIdx.x >> 5u;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t blk_idx = blockIdx.x * (blockDim.x >> 5u) + warp_id;
+    uint32_t m = blockIdx.y;
+    uint32_t base = blk_idx * B;
+    if (m >= M || base >= D) return;
+    size_t row_off = static_cast<size_t>(m) * D + base;
+    float v[R];
+    #pragma unroll
+    for (uint32_t r = 0u; r < R; ++r) {
+        uint32_t off = r * 32u + lane;
+        float val = 0.0f;
+        if constexpr (InBf16) {
+            val = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(x_ptr)[row_off + off]);
+        } else {
+            val = reinterpret_cast<const float*>(x_ptr)[row_off + off];
+        }
+        if constexpr (!IsInv) {
+            if (sign_bits != nullptr) {
+                uint32_t sw = __ldg(sign_bits + ((base >> 5u) + r));
+                if (((sw >> lane) & 1u) != 0u) val = -val;
+            }
+        }
+        v[r] = val;
+    }
+    fwht_reg_block<R>(v, lane);
+    float inv_sqrt = rsqrtf(static_cast<float>(B));
+    #pragma unroll
+    for (uint32_t r = 0u; r < R; ++r) {
+        uint32_t off = r * 32u + lane;
+        float val = v[r] * inv_sqrt;
+        if constexpr (IsInv) {
+            if (sign_bits != nullptr) {
+                uint32_t sw = __ldg(sign_bits + ((base >> 5u) + r));
+                if (((sw >> lane) & 1u) != 0u) val = -val;
+            }
+        }
+        if constexpr (OutBf16) {
+            reinterpret_cast<__nv_bfloat16*>(y_ptr)[row_off + off] = __float2bfloat16(val);
+        } else {
+            reinterpret_cast<float*>(y_ptr)[row_off + off] = val;
+        }
+    }
+}
+
+template <bool InBf16, bool OutBf16, bool IsInv>
+__global__ void fwht_rot_2048_kernel(
+    const void* __restrict__ x_ptr,
+    const uint32_t* __restrict__ sign_bits,
+    void* __restrict__ y_ptr,
+    uint32_t M,
+    uint32_t D) {
+    __shared__ float sbuf[16 * 132];
+    uint32_t blk_idx = blockIdx.x;
+    uint32_t m = blockIdx.y;
+    uint32_t base = blk_idx * 2048u;
+    if (m >= M || base >= D) return;
+    size_t row_off = static_cast<size_t>(m) * D + base;
+    uint32_t w = threadIdx.x >> 5u;
+    uint32_t l = threadIdx.x & 31u;
+    float v[4];
+    #pragma unroll
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        uint32_t idx = w * 128u + r * 32u + l;
+        float val = 0.0f;
+        if constexpr (InBf16) {
+            val = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(x_ptr)[row_off + idx]);
+        } else {
+            val = reinterpret_cast<const float*>(x_ptr)[row_off + idx];
+        }
+        if constexpr (!IsInv) {
+            if (sign_bits != nullptr) {
+                uint32_t sw = __ldg(sign_bits + ((base >> 5u) + w * 4u + r));
+                if (((sw >> l) & 1u) != 0u) val = -val;
+            }
+        }
+        v[r] = val;
+    }
+    fwht_reg_block<4u>(v, l);
+    #pragma unroll
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        sbuf[w * 132u + r * 32u + l] = v[r];
+    }
+    __syncthreads();
+    uint32_t half = l >> 4u;
+    uint32_t sub = l & 15u;
+    uint32_t col0 = w * 2u + half;
+    constexpr float kInvSqrt2048 = 0.02209708691207961f;
+    #pragma unroll
+    for (uint32_t c = 0u; c < 4u; ++c) {
+        uint32_t col = col0 + c * 32u;
+        float val = sbuf[sub * 132u + col];
+        #pragma unroll
+        for (uint32_t s = 1u; s < 16u; s <<= 1u) {
+            float p = __shfl_xor_sync(0xFFFFFFFFu, val, s);
+            val = ((sub & s) != 0u) ? (p - val) : (val + p);
+        }
+        val *= kInvSqrt2048;
+        uint32_t out_idx = sub * 128u + col;
+        if constexpr (IsInv) {
+            if (sign_bits != nullptr) {
+                uint32_t gidx = base + out_idx;
+                if (((__ldg(sign_bits + (gidx >> 5u)) >> (gidx & 31u)) & 1u) != 0u) val = -val;
+            }
+        }
+        if constexpr (OutBf16) {
+            reinterpret_cast<__nv_bfloat16*>(y_ptr)[row_off + out_idx] = __float2bfloat16(val);
+        } else {
+            reinterpret_cast<float*>(y_ptr)[row_off + out_idx] = val;
+        }
+    }
+}
+
+template <bool InBf16, bool OutBf16, bool IsInv>
+__global__ void fwht_rot_8192_kernel(
+    const void* __restrict__ x_ptr,
+    const uint32_t* __restrict__ sign_bits,
+    void* __restrict__ y_ptr,
+    uint32_t M,
+    uint32_t D) {
+    __shared__ float sbuf[32 * 260];
+    uint32_t blk_idx = blockIdx.x;
+    uint32_t m = blockIdx.y;
+    uint32_t base = blk_idx * 8192u;
+    if (m >= M || base >= D) return;
+    size_t row_off = static_cast<size_t>(m) * D + base;
+    uint32_t w = threadIdx.x >> 5u;
+    uint32_t l = threadIdx.x & 31u;
+    float v[8];
+    #pragma unroll
+    for (uint32_t r = 0u; r < 8u; ++r) {
+        uint32_t idx = w * 256u + r * 32u + l;
+        float val = 0.0f;
+        if constexpr (InBf16) {
+            val = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(x_ptr)[row_off + idx]);
+        } else {
+            val = reinterpret_cast<const float*>(x_ptr)[row_off + idx];
+        }
+        if constexpr (!IsInv) {
+            if (sign_bits != nullptr) {
+                uint32_t sw = __ldg(sign_bits + ((base >> 5u) + w * 8u + r));
+                if (((sw >> l) & 1u) != 0u) val = -val;
+            }
+        }
+        v[r] = val;
+    }
+    fwht_reg_block<8u>(v, l);
+    #pragma unroll
+    for (uint32_t r = 0u; r < 8u; ++r) {
+        sbuf[w * 260u + r * 32u + l] = v[r];
+    }
+    __syncthreads();
+    constexpr float kInvSqrt8192 = 0.011048543456039805f;
+    #pragma unroll
+    for (uint32_t c = 0u; c < 8u; ++c) {
+        uint32_t col = w + c * 32u;
+        float val = fwht_warp_32(sbuf[l * 260u + col], l) * kInvSqrt8192;
+        uint32_t out_idx = l * 256u + col;
+        if constexpr (IsInv) {
+            if (sign_bits != nullptr) {
+                uint32_t gidx = base + out_idx;
+                if (((__ldg(sign_bits + (gidx >> 5u)) >> (gidx & 31u)) & 1u) != 0u) val = -val;
+            }
+        }
+        if constexpr (OutBf16) {
+            reinterpret_cast<__nv_bfloat16*>(y_ptr)[row_off + out_idx] = __float2bfloat16(val);
+        } else {
+            reinterpret_cast<float*>(y_ptr)[row_off + out_idx] = val;
+        }
+    }
+}
+
+template <bool InBf16, bool OutBf16, bool IsInv>
+__global__ void fwht_rot_smem_kernel(
+    const void* __restrict__ x_ptr,
+    const uint32_t* __restrict__ sign_bits,
+    void* __restrict__ y_ptr,
+    uint32_t M,
+    uint32_t D,
+    uint32_t B) {
+    extern __shared__ float sbuf[];
+    uint32_t blk_idx = blockIdx.x;
+    uint32_t m = blockIdx.y;
+    uint32_t base = blk_idx * B;
+    if (m >= M || base >= D) return;
+    size_t row_off = static_cast<size_t>(m) * D + base;
+    for (uint32_t i = threadIdx.x; i < B; i += blockDim.x) {
+        float v = 0.0f;
+        if constexpr (InBf16) {
+            v = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(x_ptr)[row_off + i]);
+        } else {
+            v = reinterpret_cast<const float*>(x_ptr)[row_off + i];
+        }
+        if constexpr (!IsInv) {
+            if (sign_bits != nullptr) {
+                uint32_t idx = base + i;
+                if (((__ldg(sign_bits + (idx >> 5u)) >> (idx & 31u)) & 1u) != 0u) v = -v;
+            }
+        }
+        sbuf[i] = v;
+    }
+    __syncthreads();
+    fwht_block_smem(sbuf, B);
+    float inv_sqrt = rsqrtf(static_cast<float>(B));
+    for (uint32_t i = threadIdx.x; i < B; i += blockDim.x) {
+        float v = sbuf[i] * inv_sqrt;
+        if constexpr (IsInv) {
+            if (sign_bits != nullptr) {
+                uint32_t idx = base + i;
+                if (((__ldg(sign_bits + (idx >> 5u)) >> (idx & 31u)) & 1u) != 0u) v = -v;
+            }
+        }
+        if constexpr (OutBf16) {
+            reinterpret_cast<__nv_bfloat16*>(y_ptr)[row_off + i] = __float2bfloat16(v);
+        } else {
+            reinterpret_cast<float*>(y_ptr)[row_off + i] = v;
+        }
+    }
+}
+
+template <bool InBf16, bool OutBf16>
+__global__ void identity_sign_convert_kernel(
+    const void* __restrict__ x_ptr,
+    const uint32_t* __restrict__ sign_bits,
+    void* __restrict__ y_ptr,
+    uint32_t M,
+    uint32_t D) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t m = blockIdx.y;
+    if (m >= M || i >= D) return;
+    size_t off = static_cast<size_t>(m) * D + i;
+    float v = 0.0f;
+    if constexpr (InBf16) {
+        v = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(x_ptr)[off]);
+    } else {
+        v = reinterpret_cast<const float*>(x_ptr)[off];
+    }
+    if (sign_bits != nullptr) {
+        if (((__ldg(sign_bits + (i >> 5u)) >> (i & 31u)) & 1u) != 0u) v = -v;
+    }
+    if constexpr (OutBf16) {
+        reinterpret_cast<__nv_bfloat16*>(y_ptr)[off] = __float2bfloat16(v);
+    } else {
+        reinterpret_cast<float*>(y_ptr)[off] = v;
+    }
+}
+
+/** Dispatches register-only FWHT for B in {32,64,128,256}, coalesced identity for B==1, or smem FWHT. */
+template <bool InBf16, bool OutBf16, bool IsInv>
+inline void launch_fwht_rot(
+    const void* x,
+    const uint32_t* sign_bits,
+    void* y,
+    uint32_t M,
+    uint32_t D,
+    uint32_t B,
+    cudaStream_t stream) {
+    if (M == 0u || D == 0u) return;
+    if (B <= 1u) {
+        dim3 grid((D + 255u) / 256u, M, 1u);
+        identity_sign_convert_kernel<InBf16, OutBf16><<<grid, 256u, 0, stream>>>(x, sign_bits, y, M, D);
+        return;
+    }
+    if (B > 8192u || (B & (B - 1u)) != 0u || (D % B) != 0u) {
+        throw std::invalid_argument("CUDA quant FWHT block must be a power of two <= 8192 dividing D");
+    }
+    const uint32_t n_blk = D / B;
+    if (B == 32u) {
+        uint32_t warps = std::min<uint32_t>(n_blk, 4u);
+        dim3 grid((n_blk + warps - 1u) / warps, M, 1u);
+        fwht_rot_reg_kernel<1u, InBf16, OutBf16, IsInv><<<grid, warps * 32u, 0, stream>>>(x, sign_bits, y, M, D);
+        return;
+    }
+    if (B == 64u) {
+        uint32_t warps = std::min<uint32_t>(n_blk, 4u);
+        dim3 grid((n_blk + warps - 1u) / warps, M, 1u);
+        fwht_rot_reg_kernel<2u, InBf16, OutBf16, IsInv><<<grid, warps * 32u, 0, stream>>>(x, sign_bits, y, M, D);
+        return;
+    }
+    if (B == 128u) {
+        uint32_t warps = std::min<uint32_t>(n_blk, 4u);
+        dim3 grid((n_blk + warps - 1u) / warps, M, 1u);
+        fwht_rot_reg_kernel<4u, InBf16, OutBf16, IsInv><<<grid, warps * 32u, 0, stream>>>(x, sign_bits, y, M, D);
+        return;
+    }
+    if (B == 256u) {
+        uint32_t warps = std::min<uint32_t>(n_blk, 4u);
+        dim3 grid((n_blk + warps - 1u) / warps, M, 1u);
+        fwht_rot_reg_kernel<8u, InBf16, OutBf16, IsInv><<<grid, warps * 32u, 0, stream>>>(x, sign_bits, y, M, D);
+        return;
+    }
+    if (B == 2048u) {
+        dim3 grid(n_blk, M, 1u);
+        fwht_rot_2048_kernel<InBf16, OutBf16, IsInv><<<grid, 512u, 0, stream>>>(x, sign_bits, y, M, D);
+        return;
+    }
+    if (B == 8192u) {
+        dim3 grid(n_blk, M, 1u);
+        fwht_rot_8192_kernel<InBf16, OutBf16, IsInv><<<grid, 1024u, 0, stream>>>(x, sign_bits, y, M, D);
+        return;
+    }
+    dim3 grid(n_blk, M, 1u);
+    uint32_t threads = (B >= 32u) ? std::min<uint32_t>(std::max<uint32_t>(B >> 1u, 32u), 256u)
+                                  : std::max<uint32_t>(B >> 1u, 1u);
+    fwht_rot_smem_kernel<InBf16, OutBf16, IsInv><<<grid, threads, static_cast<size_t>(B) * sizeof(float), stream>>>(
+        x, sign_bits, y, M, D, B);
+}
+
+/** Accumulates one 16-row tile strip across K for M==1 using a Decoder policy. */
+template <typename Decoder, uint32_t WARPS_K, bool DirectOut, bool OutBf16>
+__global__ void quant_linear_tiled_gemv_kernel(
+    const float* __restrict__ x_rot,
+    const uint32_t* __restrict__ streams,
+    const uint16_t* __restrict__ s_row_f16,
+    const uint32_t* __restrict__ sign_out_bits,
+    void* __restrict__ y_out,
+    uint32_t N,
+    uint32_t K,
+    float unit,
+    float centre) {
+    __shared__ float smem[WARPS_K][16];
+    uint32_t ti = blockIdx.x;
+    uint32_t nt_n = N >> 4u;
+    uint32_t nt_k = K >> 4u;
+    if (ti >= nt_n) return;
+    uint32_t warp_id = threadIdx.x >> 5u;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t lr = lane >> 2u;
+    uint32_t lc = (lane & 3u) << 2u;
+    size_t tile_base = static_cast<size_t>(ti) * nt_k;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    float x_sum = 0.0f;
+
+    for (uint32_t tj = warp_id; tj < nt_k; tj += WARPS_K) {
+        const uint32_t* tw = streams + (tile_base + tj) * Decoder::kWordsPerTile;
+        typename Decoder::TileRegs tr;
+        Decoder::load_tile(tr, tw, lane);
+        float4 xv = *reinterpret_cast<const float4*>(x_rot + (tj << 4u) + lc);
+        x_sum += (xv.x + xv.y + xv.z + xv.w);
+        uint32_t r0 = Decoder::decode_step(tr, lane);
+        uint32_t r1 = Decoder::decode_step(tr, lane + 32u);
+        acc0 = fmaf(static_cast<float>(r0 & 0xFFu), xv.x, acc0);
+        acc0 = fmaf(static_cast<float>((r0 >> 8u) & 0xFFu), xv.y, acc0);
+        acc0 = fmaf(static_cast<float>((r0 >> 16u) & 0xFFu), xv.z, acc0);
+        acc0 = fmaf(static_cast<float>((r0 >> 24u) & 0xFFu), xv.w, acc0);
+        acc1 = fmaf(static_cast<float>(r1 & 0xFFu), xv.x, acc1);
+        acc1 = fmaf(static_cast<float>((r1 >> 8u) & 0xFFu), xv.y, acc1);
+        acc1 = fmaf(static_cast<float>((r1 >> 16u) & 0xFFu), xv.z, acc1);
+        acc1 = fmaf(static_cast<float>((r1 >> 24u) & 0xFFu), xv.w, acc1);
+    }
+
+    acc0 = fmaf(-centre, x_sum, acc0);
+    acc1 = fmaf(-centre, x_sum, acc1);
+
+    acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 1u);
+    acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 2u);
+    acc1 += __shfl_xor_sync(0xFFFFFFFFu, acc1, 1u);
+    acc1 += __shfl_xor_sync(0xFFFFFFFFu, acc1, 2u);
+
+    if ((lane & 3u) == 0u) {
+        smem[warp_id][lr] = acc0;
+        smem[warp_id][lr + 8u] = acc1;
+    }
+    __syncthreads();
+
+    if (threadIdx.x < 16u) {
+        uint32_t r = threadIdx.x;
+        float sum = 0.0f;
+        #pragma unroll
+        for (uint32_t w = 0u; w < WARPS_K; ++w) sum += smem[w][r];
+        uint32_t row = (ti << 4u) + r;
+        float val = sum * unit * __half2float(__ushort_as_half(__ldg(s_row_f16 + row)));
+        if constexpr (DirectOut) {
+            if (sign_out_bits != nullptr) {
+                if (((__ldg(sign_out_bits + (row >> 5u)) >> (row & 31u)) & 1u) != 0u) val = -val;
+            }
+            if constexpr (OutBf16) {
+                reinterpret_cast<__nv_bfloat16*>(y_out)[row] = __float2bfloat16(val);
+            } else {
+                reinterpret_cast<float*>(y_out)[row] = val;
+            }
+        } else {
+            reinterpret_cast<float*>(y_out)[row] = val;
+        }
+    }
+}
+
+/** Multi-token tiled GEMM kernel reusing decoded weights across up to TM tokens. */
+template <typename Decoder, uint32_t WARPS_K, uint32_t TM, bool DirectOut, bool OutBf16>
+__global__ void quant_linear_tiled_gemm_kernel(
+    const float* __restrict__ x_rot,
+    const uint32_t* __restrict__ streams,
+    const uint16_t* __restrict__ s_row_f16,
+    const uint32_t* __restrict__ sign_out_bits,
+    void* __restrict__ y_out,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    float unit,
+    float centre) {
+    __shared__ float smem[WARPS_K][TM][16];
+    uint32_t ti = blockIdx.x;
+    uint32_t m0 = blockIdx.y * TM;
+    uint32_t nt_n = N >> 4u;
+    uint32_t nt_k = K >> 4u;
+    if (ti >= nt_n || m0 >= M) return;
+    uint32_t m_cnt = (m0 + TM <= M) ? TM : (M - m0);
+    uint32_t warp_id = threadIdx.x >> 5u;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t lr = lane >> 2u;
+    uint32_t lc = (lane & 3u) << 2u;
+    size_t tile_base = static_cast<size_t>(ti) * nt_k;
+
+    float acc0[TM];
+    float acc1[TM];
+    float x_sum[TM];
+    #pragma unroll
+    for (uint32_t tm = 0u; tm < TM; ++tm) {
+        acc0[tm] = 0.0f;
+        acc1[tm] = 0.0f;
+        x_sum[tm] = 0.0f;
+    }
+
+    for (uint32_t tj = warp_id; tj < nt_k; tj += WARPS_K) {
+        const uint32_t* tw = streams + (tile_base + tj) * Decoder::kWordsPerTile;
+        typename Decoder::TileRegs tr;
+        Decoder::load_tile(tr, tw, lane);
+        uint32_t r0 = Decoder::decode_step(tr, lane);
+        uint32_t r1 = Decoder::decode_step(tr, lane + 32u);
+        float w00 = static_cast<float>(r0 & 0xFFu);
+        float w01 = static_cast<float>((r0 >> 8u) & 0xFFu);
+        float w02 = static_cast<float>((r0 >> 16u) & 0xFFu);
+        float w03 = static_cast<float>((r0 >> 24u) & 0xFFu);
+        float w10 = static_cast<float>(r1 & 0xFFu);
+        float w11 = static_cast<float>((r1 >> 8u) & 0xFFu);
+        float w12 = static_cast<float>((r1 >> 16u) & 0xFFu);
+        float w13 = static_cast<float>((r1 >> 24u) & 0xFFu);
+        uint32_t xoff = (tj << 4u) + lc;
+        #pragma unroll
+        for (uint32_t tm = 0u; tm < TM; ++tm) {
+            if (tm < m_cnt) {
+                float4 xv = *reinterpret_cast<const float4*>(x_rot + static_cast<size_t>(m0 + tm) * K + xoff);
+                x_sum[tm] += (xv.x + xv.y + xv.z + xv.w);
+                acc0[tm] = fmaf(w00, xv.x, acc0[tm]);
+                acc0[tm] = fmaf(w01, xv.y, acc0[tm]);
+                acc0[tm] = fmaf(w02, xv.z, acc0[tm]);
+                acc0[tm] = fmaf(w03, xv.w, acc0[tm]);
+                acc1[tm] = fmaf(w10, xv.x, acc1[tm]);
+                acc1[tm] = fmaf(w11, xv.y, acc1[tm]);
+                acc1[tm] = fmaf(w12, xv.z, acc1[tm]);
+                acc1[tm] = fmaf(w13, xv.w, acc1[tm]);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (uint32_t tm = 0u; tm < TM; ++tm) {
+        if (tm < m_cnt) {
+            acc0[tm] = fmaf(-centre, x_sum[tm], acc0[tm]);
+            acc1[tm] = fmaf(-centre, x_sum[tm], acc1[tm]);
+            acc0[tm] += __shfl_xor_sync(0xFFFFFFFFu, acc0[tm], 1u);
+            acc0[tm] += __shfl_xor_sync(0xFFFFFFFFu, acc0[tm], 2u);
+            acc1[tm] += __shfl_xor_sync(0xFFFFFFFFu, acc1[tm], 1u);
+            acc1[tm] += __shfl_xor_sync(0xFFFFFFFFu, acc1[tm], 2u);
+            if ((lane & 3u) == 0u) {
+                smem[warp_id][tm][lr] = acc0[tm];
+                smem[warp_id][tm][lr + 8u] = acc1[tm];
+            }
+        }
+    }
+    __syncthreads();
+
+    if (threadIdx.x < 16u * m_cnt) {
+        uint32_t tm = threadIdx.x >> 4u;
+        uint32_t r = threadIdx.x & 15u;
+        float sum = 0.0f;
+        #pragma unroll
+        for (uint32_t w = 0u; w < WARPS_K; ++w) sum += smem[w][tm][r];
+        uint32_t row = (ti << 4u) + r;
+        float val = sum * unit * __half2float(__ushort_as_half(__ldg(s_row_f16 + row)));
+        size_t out_off = static_cast<size_t>(m0 + tm) * N + row;
+        if constexpr (DirectOut) {
+            if (sign_out_bits != nullptr) {
+                if (((__ldg(sign_out_bits + (row >> 5u)) >> (row & 31u)) & 1u) != 0u) val = -val;
+            }
+            if constexpr (OutBf16) {
+                reinterpret_cast<__nv_bfloat16*>(y_out)[out_off] = __float2bfloat16(val);
+            } else {
+                reinterpret_cast<float*>(y_out)[out_off] = val;
+            }
+        } else {
+            reinterpret_cast<float*>(y_out)[out_off] = val;
+        }
+    }
+}
+
+/** Policy-based quantized linear projection for 16x16 tiled decoders. */
+template <typename Decoder>
+struct QuantLinear {
+    static void launch_f32(
+        const float* x,
+        const uint32_t* streams,
+        const uint16_t* s_row_f16,
+        const uint32_t* sign_in_bits,
+        const uint32_t* sign_out_bits,
+        float* x_rot_scratch,
+        float* y_tilde_scratch,
+        float* y,
+        uint32_t M,
+        uint32_t N,
+        uint32_t K,
+        float unit,
+        float centre,
+        uint32_t rot_in,
+        uint32_t rot_out,
+        cudaStream_t stream) {
+        if (M == 0u || N == 0u || K == 0u) return;
+        const float* x_eff = x;
+        if (rot_in > 1u || sign_in_bits != nullptr) {
+            launch_fwht_rot<false, false, false>(x, sign_in_bits, x_rot_scratch, M, K, std::max(1u, rot_in), stream);
+            x_eff = x_rot_scratch;
+        }
+        const bool direct_out = (rot_out <= 1u);
+        float* y_eff = direct_out ? y : y_tilde_scratch;
+        const uint32_t nt_n = N >> 4u;
+        const uint32_t nt_k = K >> 4u;
+        if (M == 1u) {
+            if (direct_out) {
+                if (nt_n <= 48u && nt_k >= 64u) {
+                    quant_linear_tiled_gemv_kernel<Decoder, 8u, true, false><<<nt_n, 256u, 0, stream>>>(
+                        x_eff, streams, s_row_f16, sign_out_bits, y_eff, N, K, unit, centre);
+                } else {
+                    quant_linear_tiled_gemv_kernel<Decoder, 4u, true, false><<<nt_n, 128u, 0, stream>>>(
+                        x_eff, streams, s_row_f16, sign_out_bits, y_eff, N, K, unit, centre);
+                }
+            } else {
+                if (nt_n <= 48u && nt_k >= 64u) {
+                    quant_linear_tiled_gemv_kernel<Decoder, 8u, false, false><<<nt_n, 256u, 0, stream>>>(
+                        x_eff, streams, s_row_f16, nullptr, y_eff, N, K, unit, centre);
+                } else {
+                    quant_linear_tiled_gemv_kernel<Decoder, 4u, false, false><<<nt_n, 128u, 0, stream>>>(
+                        x_eff, streams, s_row_f16, nullptr, y_eff, N, K, unit, centre);
+                }
+            }
+        } else {
+            dim3 grid(nt_n, (M + 3u) >> 2u, 1u);
+            if (direct_out) {
+                quant_linear_tiled_gemm_kernel<Decoder, 4u, 4u, true, false><<<grid, 128u, 0, stream>>>(
+                    x_eff, streams, s_row_f16, sign_out_bits, y_eff, M, N, K, unit, centre);
+            } else {
+                quant_linear_tiled_gemm_kernel<Decoder, 4u, 4u, false, false><<<grid, 128u, 0, stream>>>(
+                    x_eff, streams, s_row_f16, nullptr, y_eff, M, N, K, unit, centre);
+            }
+        }
+        if (!direct_out) {
+            launch_fwht_rot<false, false, true>(y_eff, sign_out_bits, y, M, N, rot_out, stream);
+        }
+    }
+
+    static void launch_bf16(
+        const __nv_bfloat16* x,
+        const uint32_t* streams,
+        const uint16_t* s_row_f16,
+        const uint32_t* sign_in_bits,
+        const uint32_t* sign_out_bits,
+        float* x_rot_scratch,
+        float* y_tilde_scratch,
+        __nv_bfloat16* y_bf16,
+        float* y_f32,
+        uint32_t M,
+        uint32_t N,
+        uint32_t K,
+        float unit,
+        float centre,
+        uint32_t rot_in,
+        uint32_t rot_out,
+        cudaStream_t stream) {
+        if (M == 0u || N == 0u || K == 0u) return;
+        launch_fwht_rot<true, false, false>(x, sign_in_bits, x_rot_scratch, M, K, std::max(1u, rot_in), stream);
+        const bool direct_out = (rot_out <= 1u);
+        const bool out_bf16 = (y_f32 == nullptr);
+        void* y_direct = out_bf16 ? static_cast<void*>(y_bf16) : static_cast<void*>(y_f32);
+        const uint32_t nt_n = N >> 4u;
+        const uint32_t nt_k = K >> 4u;
+        if (M == 1u) {
+            if (direct_out) {
+                if (out_bf16) {
+                    if (nt_n <= 48u && nt_k >= 64u) {
+                        quant_linear_tiled_gemv_kernel<Decoder, 8u, true, true><<<nt_n, 256u, 0, stream>>>(
+                            x_rot_scratch, streams, s_row_f16, sign_out_bits, y_direct, N, K, unit, centre);
+                    } else {
+                        quant_linear_tiled_gemv_kernel<Decoder, 4u, true, true><<<nt_n, 128u, 0, stream>>>(
+                            x_rot_scratch, streams, s_row_f16, sign_out_bits, y_direct, N, K, unit, centre);
+                    }
+                } else {
+                    quant_linear_tiled_gemv_kernel<Decoder, 4u, true, false><<<nt_n, 128u, 0, stream>>>(
+                        x_rot_scratch, streams, s_row_f16, sign_out_bits, y_direct, N, K, unit, centre);
+                }
+            } else {
+                if (nt_n <= 48u && nt_k >= 64u) {
+                    quant_linear_tiled_gemv_kernel<Decoder, 8u, false, false><<<nt_n, 256u, 0, stream>>>(
+                        x_rot_scratch, streams, s_row_f16, nullptr, y_tilde_scratch, N, K, unit, centre);
+                } else {
+                    quant_linear_tiled_gemv_kernel<Decoder, 4u, false, false><<<nt_n, 128u, 0, stream>>>(
+                        x_rot_scratch, streams, s_row_f16, nullptr, y_tilde_scratch, N, K, unit, centre);
+                }
+            }
+        } else {
+            dim3 grid(nt_n, (M + 3u) >> 2u, 1u);
+            if (direct_out) {
+                if (out_bf16) {
+                    quant_linear_tiled_gemm_kernel<Decoder, 4u, 4u, true, true><<<grid, 128u, 0, stream>>>(
+                        x_rot_scratch, streams, s_row_f16, sign_out_bits, y_direct, M, N, K, unit, centre);
+                } else {
+                    quant_linear_tiled_gemm_kernel<Decoder, 4u, 4u, true, false><<<grid, 128u, 0, stream>>>(
+                        x_rot_scratch, streams, s_row_f16, sign_out_bits, y_direct, M, N, K, unit, centre);
+                }
+            } else {
+                quant_linear_tiled_gemm_kernel<Decoder, 4u, 4u, false, false><<<grid, 128u, 0, stream>>>(
+                    x_rot_scratch, streams, s_row_f16, nullptr, y_tilde_scratch, M, N, K, unit, centre);
+            }
+        }
+        if (!direct_out) {
+            if (out_bf16) {
+                launch_fwht_rot<false, true, true>(y_tilde_scratch, sign_out_bits, y_bf16, M, N, rot_out, stream);
+            } else {
+                launch_fwht_rot<false, false, true>(y_tilde_scratch, sign_out_bits, y_f32, M, N, rot_out, stream);
+            }
+        }
+    }
+};
+
+/** Warp-per-row vectorized uint2 GEMV kernel for K == 256 byte-quantized weights (100% warp util). */
+template <typename RowDecoder, bool DirectOut, bool OutBf16>
+__global__ void quant_linear_rowwise_k256_gemv_kernel(
+    const float* __restrict__ x_rot,
+    const uint8_t* __restrict__ u8,
+    const uint16_t* __restrict__ s_row_f16,
+    const uint32_t* __restrict__ sign_out_bits,
+    void* __restrict__ y_out,
+    uint32_t N) {
+    uint32_t warp_id = threadIdx.x >> 5u;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t row = blockIdx.x * (blockDim.x >> 5u) + warp_id;
+    if (row >= N) return;
+    const uint8_t* wrow = u8 + static_cast<size_t>(row) * 256u;
+    uint32_t c = lane * 8u;
+    uint2 wv = __ldg(reinterpret_cast<const uint2*>(wrow + c));
+    float4 x0 = *reinterpret_cast<const float4*>(x_rot + c);
+    float4 x1 = *reinterpret_cast<const float4*>(x_rot + c + 4u);
+    float acc = 0.0f;
+    float x_sum = 0.0f;
+    RowDecoder::accumulate_u8(wv, x0, x1, acc, x_sum);
+    float v = RowDecoder::finalize_lane(acc, x_sum);
+    #pragma unroll
+    for (uint32_t s = 16u; s > 0u; s >>= 1u) {
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, s);
+    }
+    if (lane == 0u) {
+        float out_v = v * __half2float(__ushort_as_half(__ldg(s_row_f16 + row)));
+        if constexpr (DirectOut) {
+            if (sign_out_bits != nullptr) {
+                if (((__ldg(sign_out_bits + (row >> 5u)) >> (row & 31u)) & 1u) != 0u) out_v = -out_v;
+            }
+            if constexpr (OutBf16) {
+                reinterpret_cast<__nv_bfloat16*>(y_out)[row] = __float2bfloat16(out_v);
+            } else {
+                reinterpret_cast<float*>(y_out)[row] = out_v;
+            }
+        } else {
+            reinterpret_cast<float*>(y_out)[row] = out_v;
+        }
+    }
+}
+
+/** Multi-warp-per-row Split-K GEMV kernel for small-N, large-K byte-quantized weights (e.g. 256x8192). */
+template <typename RowDecoder, uint32_t WARPS, bool DirectOut, bool OutBf16>
+__global__ void quant_linear_rowwise_splitk_gemv_kernel(
+    const float* __restrict__ x_rot,
+    const uint8_t* __restrict__ u8,
+    const uint16_t* __restrict__ s_row_f16,
+    const uint32_t* __restrict__ sign_out_bits,
+    void* __restrict__ y_out,
+    uint32_t N,
+    uint32_t K) {
+    __shared__ float smem[WARPS];
+    uint32_t row = blockIdx.x;
+    if (row >= N) return;
+    uint32_t warp_id = threadIdx.x >> 5u;
+    uint32_t lane = threadIdx.x & 31u;
+    const uint8_t* wrow = u8 + static_cast<size_t>(row) * K;
+    float acc = 0.0f;
+    float x_sum = 0.0f;
+    uint32_t k_vec = K & ~15u;
+    uint32_t stride = WARPS * 512u;
+    for (uint32_t c = (warp_id * 32u + lane) * 16u; c < k_vec; c += stride) {
+        uint4 wv = __ldg(reinterpret_cast<const uint4*>(wrow + c));
+        const float* xm = x_rot + c;
+        float4 x0 = *reinterpret_cast<const float4*>(xm + 0u);
+        float4 x1 = *reinterpret_cast<const float4*>(xm + 4u);
+        float4 x2 = *reinterpret_cast<const float4*>(xm + 8u);
+        float4 x3 = *reinterpret_cast<const float4*>(xm + 12u);
+        RowDecoder::accumulate_u16(wv, x0, x1, x2, x3, acc, x_sum);
+    }
+    float v = RowDecoder::finalize_lane(acc, x_sum);
+    #pragma unroll
+    for (uint32_t s = 16u; s > 0u; s >>= 1u) {
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, s);
+    }
+    if (lane == 0u) smem[warp_id] = v;
+    __syncthreads();
+    if (threadIdx.x == 0u) {
+        float sum = 0.0f;
+        #pragma unroll
+        for (uint32_t w = 0u; w < WARPS; ++w) sum += smem[w];
+        float out_v = sum * __half2float(__ushort_as_half(__ldg(s_row_f16 + row)));
+        if constexpr (DirectOut) {
+            if (sign_out_bits != nullptr) {
+                if (((__ldg(sign_out_bits + (row >> 5u)) >> (row & 31u)) & 1u) != 0u) out_v = -out_v;
+            }
+            if constexpr (OutBf16) {
+                reinterpret_cast<__nv_bfloat16*>(y_out)[row] = __float2bfloat16(out_v);
+            } else {
+                reinterpret_cast<float*>(y_out)[row] = out_v;
+            }
+        } else {
+            reinterpret_cast<float*>(y_out)[row] = out_v;
+        }
+    }
+}
+
+/** Warp-per-row vectorized uint4 GEMV kernel for row-wise byte-quantized weights (e.g. plain8). */
+template <typename RowDecoder, uint32_t TM, bool DirectOut, bool OutBf16>
+__global__ void quant_linear_rowwise_kernel(
+    const float* __restrict__ x_rot,
+    const uint8_t* __restrict__ u8,
+    const uint16_t* __restrict__ s_row_f16,
+    const uint32_t* __restrict__ sign_out_bits,
+    void* __restrict__ y_out,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K) {
+    uint32_t warp_id = threadIdx.x >> 5u;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t row = blockIdx.x * (blockDim.x >> 5u) + warp_id;
+    uint32_t m0 = blockIdx.y * TM;
+    if (row >= N || m0 >= M) return;
+    uint32_t m_cnt = (m0 + TM <= M) ? TM : (M - m0);
+    const uint8_t* wrow = u8 + static_cast<size_t>(row) * K;
+
+    float acc[TM];
+    float x_sum[TM];
+    #pragma unroll
+    for (uint32_t tm = 0u; tm < TM; ++tm) {
+        acc[tm] = 0.0f;
+        x_sum[tm] = 0.0f;
+    }
+
+    uint32_t k_vec = K & ~15u;
+    for (uint32_t c = lane * 16u; c < k_vec; c += 512u) {
+        uint4 wv = __ldg(reinterpret_cast<const uint4*>(wrow + c));
+        #pragma unroll
+        for (uint32_t tm = 0u; tm < TM; ++tm) {
+            if (tm < m_cnt) {
+                const float* xm = x_rot + static_cast<size_t>(m0 + tm) * K + c;
+                float4 x0 = *reinterpret_cast<const float4*>(xm + 0u);
+                float4 x1 = *reinterpret_cast<const float4*>(xm + 4u);
+                float4 x2 = *reinterpret_cast<const float4*>(xm + 8u);
+                float4 x3 = *reinterpret_cast<const float4*>(xm + 12u);
+                RowDecoder::accumulate_u16(wv, x0, x1, x2, x3, acc[tm], x_sum[tm]);
+            }
+        }
+    }
+    for (uint32_t c = k_vec + lane; c < K; c += 32u) {
+        float w = RowDecoder::decode_u8(__ldg(wrow + c));
+        #pragma unroll
+        for (uint32_t tm = 0u; tm < TM; ++tm) {
+            if (tm < m_cnt) {
+                float xv = x_rot[static_cast<size_t>(m0 + tm) * K + c];
+                acc[tm] = fmaf(w, xv, acc[tm]);
+            }
+        }
+    }
+
+    float sr = __half2float(__ushort_as_half(__ldg(s_row_f16 + row)));
+    bool flip = false;
+    if constexpr (DirectOut) {
+        if (sign_out_bits != nullptr) {
+            flip = (((__ldg(sign_out_bits + (row >> 5u)) >> (row & 31u)) & 1u) != 0u);
+        }
+    }
+
+    #pragma unroll
+    for (uint32_t tm = 0u; tm < TM; ++tm) {
+        if (tm < m_cnt) {
+            float v = RowDecoder::finalize_lane(acc[tm], x_sum[tm]);
+            #pragma unroll
+            for (uint32_t s = 16u; s > 0u; s >>= 1u) {
+                v += __shfl_xor_sync(0xFFFFFFFFu, v, s);
+            }
+            if (lane == 0u) {
+                float out_v = v * sr;
+                size_t out_off = static_cast<size_t>(m0 + tm) * N + row;
+                if constexpr (DirectOut) {
+                    if (flip) out_v = -out_v;
+                    if constexpr (OutBf16) {
+                        reinterpret_cast<__nv_bfloat16*>(y_out)[out_off] = __float2bfloat16(out_v);
+                    } else {
+                        reinterpret_cast<float*>(y_out)[out_off] = out_v;
+                    }
+                } else {
+                    reinterpret_cast<float*>(y_out)[out_off] = out_v;
+                }
+            }
+        }
+    }
+}
+
+/** Policy-based quantized linear projection for row-wise byte-quantized decoders. */
+template <typename RowDecoder>
+struct QuantLinearRowwise {
+    static void launch_f32(
+        const float* x,
+        const uint8_t* u8,
+        const uint16_t* s_row_f16,
+        const uint32_t* sign_in_bits,
+        const uint32_t* sign_out_bits,
+        float* x_rot_scratch,
+        float* y_tilde_scratch,
+        float* y,
+        uint32_t M,
+        uint32_t N,
+        uint32_t K,
+        uint32_t rot_in,
+        uint32_t rot_out,
+        cudaStream_t stream) {
+        if (M == 0u || N == 0u || K == 0u) return;
+        const float* x_eff = x;
+        if (rot_in > 1u || sign_in_bits != nullptr) {
+            launch_fwht_rot<false, false, false>(x, sign_in_bits, x_rot_scratch, M, K, std::max(1u, rot_in), stream);
+            x_eff = x_rot_scratch;
+        }
+        const bool direct_out = (rot_out <= 1u);
+        float* y_eff = direct_out ? y : y_tilde_scratch;
+        if (M == 1u) {
+            dim3 grid((N + 3u) >> 2u, 1u, 1u);
+            if (direct_out) {
+                quant_linear_rowwise_kernel<RowDecoder, 1u, true, false><<<grid, 128u, 0, stream>>>(
+                    x_eff, u8, s_row_f16, sign_out_bits, y_eff, 1u, N, K);
+            } else {
+                quant_linear_rowwise_kernel<RowDecoder, 1u, false, false><<<grid, 128u, 0, stream>>>(
+                    x_eff, u8, s_row_f16, nullptr, y_eff, 1u, N, K);
+            }
+        } else {
+            dim3 grid((N + 3u) >> 2u, (M + 3u) >> 2u, 1u);
+            if (direct_out) {
+                quant_linear_rowwise_kernel<RowDecoder, 4u, true, false><<<grid, 128u, 0, stream>>>(
+                    x_eff, u8, s_row_f16, sign_out_bits, y_eff, M, N, K);
+            } else {
+                quant_linear_rowwise_kernel<RowDecoder, 4u, false, false><<<grid, 128u, 0, stream>>>(
+                    x_eff, u8, s_row_f16, nullptr, y_eff, M, N, K);
+            }
+        }
+        if (!direct_out) {
+            launch_fwht_rot<false, false, true>(y_eff, sign_out_bits, y, M, N, rot_out, stream);
+        }
+    }
+
+    static void launch_bf16(
+        const __nv_bfloat16* x,
+        const uint8_t* u8,
+        const uint16_t* s_row_f16,
+        const uint32_t* sign_in_bits,
+        const uint32_t* sign_out_bits,
+        float* x_rot_scratch,
+        float* y_tilde_scratch,
+        __nv_bfloat16* y_bf16,
+        float* y_f32,
+        uint32_t M,
+        uint32_t N,
+        uint32_t K,
+        uint32_t rot_in,
+        uint32_t rot_out,
+        cudaStream_t stream) {
+        if (M == 0u || N == 0u || K == 0u) return;
+        launch_fwht_rot<true, false, false>(x, sign_in_bits, x_rot_scratch, M, K, std::max(1u, rot_in), stream);
+        const bool direct_out = (rot_out <= 1u);
+        const bool out_bf16 = (y_f32 == nullptr);
+        void* y_direct = out_bf16 ? static_cast<void*>(y_bf16) : static_cast<void*>(y_f32);
+        if (M == 1u) {
+            if (K == 256u) {
+                dim3 grid((N + 3u) >> 2u, 1u, 1u);
+                if (direct_out) {
+                    if (out_bf16) {
+                        quant_linear_rowwise_k256_gemv_kernel<RowDecoder, true, true><<<grid, 128u, 0, stream>>>(
+                            x_rot_scratch, u8, s_row_f16, sign_out_bits, y_direct, N);
+                    } else {
+                        quant_linear_rowwise_k256_gemv_kernel<RowDecoder, true, false><<<grid, 128u, 0, stream>>>(
+                            x_rot_scratch, u8, s_row_f16, sign_out_bits, y_direct, N);
+                    }
+                } else {
+                    quant_linear_rowwise_k256_gemv_kernel<RowDecoder, false, false><<<grid, 128u, 0, stream>>>(
+                        x_rot_scratch, u8, s_row_f16, nullptr, y_tilde_scratch, N);
+                }
+            } else if (N <= 512u && K >= 4096u && (K & 15u) == 0u) {
+                if (direct_out) {
+                    if (out_bf16) {
+                        quant_linear_rowwise_splitk_gemv_kernel<RowDecoder, 4u, true, true><<<N, 128u, 0, stream>>>(
+                            x_rot_scratch, u8, s_row_f16, sign_out_bits, y_direct, N, K);
+                    } else {
+                        quant_linear_rowwise_splitk_gemv_kernel<RowDecoder, 4u, true, false><<<N, 128u, 0, stream>>>(
+                            x_rot_scratch, u8, s_row_f16, sign_out_bits, y_direct, N, K);
+                    }
+                } else {
+                    quant_linear_rowwise_splitk_gemv_kernel<RowDecoder, 4u, false, false><<<N, 128u, 0, stream>>>(
+                        x_rot_scratch, u8, s_row_f16, nullptr, y_tilde_scratch, N, K);
+                }
+            } else {
+                dim3 grid((N + 3u) >> 2u, 1u, 1u);
+                if (direct_out) {
+                    if (out_bf16) {
+                        quant_linear_rowwise_kernel<RowDecoder, 1u, true, true><<<grid, 128u, 0, stream>>>(
+                            x_rot_scratch, u8, s_row_f16, sign_out_bits, y_direct, 1u, N, K);
+                    } else {
+                        quant_linear_rowwise_kernel<RowDecoder, 1u, true, false><<<grid, 128u, 0, stream>>>(
+                            x_rot_scratch, u8, s_row_f16, sign_out_bits, y_direct, 1u, N, K);
+                    }
+                } else {
+                    quant_linear_rowwise_kernel<RowDecoder, 1u, false, false><<<grid, 128u, 0, stream>>>(
+                        x_rot_scratch, u8, s_row_f16, nullptr, y_tilde_scratch, 1u, N, K);
+                }
+            }
+        } else {
+            dim3 grid((N + 3u) >> 2u, (M + 3u) >> 2u, 1u);
+            if (direct_out) {
+                if (out_bf16) {
+                    quant_linear_rowwise_kernel<RowDecoder, 4u, true, true><<<grid, 128u, 0, stream>>>(
+                        x_rot_scratch, u8, s_row_f16, sign_out_bits, y_direct, M, N, K);
+                } else {
+                    quant_linear_rowwise_kernel<RowDecoder, 4u, true, false><<<grid, 128u, 0, stream>>>(
+                        x_rot_scratch, u8, s_row_f16, sign_out_bits, y_direct, M, N, K);
+                }
+            } else {
+                quant_linear_rowwise_kernel<RowDecoder, 4u, false, false><<<grid, 128u, 0, stream>>>(
+                    x_rot_scratch, u8, s_row_f16, nullptr, y_tilde_scratch, M, N, K);
+            }
+        }
+        if (!direct_out) {
+            if (out_bf16) {
+                launch_fwht_rot<false, true, true>(y_tilde_scratch, sign_out_bits, y_bf16, M, N, rot_out, stream);
+            } else {
+                launch_fwht_rot<false, false, true>(y_tilde_scratch, sign_out_bits, y_f32, M, N, rot_out, stream);
+            }
+        }
+    }
+};
+
+/** Warp-tiled MoE projection kernel parameterized on a DecoderDispatcher policy. */
+template <typename DecoderDispatcher, typename ExpertDesc, uint32_t WARPS_K, bool IsGateUp>
+__global__ void quant_moe_proj_tiled_kernel(
+    const float* __restrict__ x_rot,
+    const int32_t* __restrict__ topk_ids,
+    const ExpertDesc* __restrict__ descs,
+    const uint32_t* __restrict__ streams,
+    const uint16_t* __restrict__ srow_f16,
+    float* __restrict__ y_tilde,
+    uint32_t slots,
+    uint32_t K_top,
+    uint32_t N,
+    uint32_t K) {
+    __shared__ float smem[WARPS_K][16];
+    uint32_t ti = blockIdx.x;
+    uint32_t slot = blockIdx.y;
+    uint32_t nt_n = N >> 4u;
+    uint32_t nt_k = K >> 4u;
+    if (ti >= nt_n || slot >= slots) return;
+    int32_t eid = topk_ids[slot];
+    if (eid < 0) {
+        if (threadIdx.x < 16u) {
+            y_tilde[static_cast<size_t>(slot) * N + (ti << 4u) + threadIdx.x] = 0.0f;
+        }
+        return;
+    }
+    ExpertDesc d = descs[static_cast<uint32_t>(eid)];
+    uint32_t x_row = IsGateUp ? (slot / K_top) : slot;
+    const float* xm = x_rot + static_cast<size_t>(x_row) * K;
+    const uint32_t* base_st = streams + (IsGateUp ? d.gu_streams_off : d.dn_streams_off);
+    const uint64_t srow_off = IsGateUp ? d.gu_srow_off : d.dn_srow_off;
+    const uint32_t code_id = IsGateUp ? d.gu_code_id : d.dn_code_id;
+    const float unit = IsGateUp ? d.gu_unit : d.dn_unit;
+    const float centre = IsGateUp ? d.gu_centre : d.dn_centre;
+
+    uint32_t warp_id = threadIdx.x >> 5u;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t lr = lane >> 2u;
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    DecoderDispatcher::template dot_tile_strip<WARPS_K>(
+        code_id, base_st, xm, ti, nt_k, warp_id, lane, centre, acc0, acc1);
+
+    if ((lane & 3u) == 0u) {
+        smem[warp_id][lr] = acc0;
+        smem[warp_id][lr + 8u] = acc1;
+    }
+    __syncthreads();
+
+    if (threadIdx.x < 16u) {
+        uint32_t r = threadIdx.x;
+        float sum = 0.0f;
+        #pragma unroll
+        for (uint32_t w = 0u; w < WARPS_K; ++w) sum += smem[w][r];
+        uint32_t row = (ti << 4u) + r;
+        float sr = __half2float(__ushort_as_half(__ldg(srow_f16 + srow_off + row)));
+        y_tilde[static_cast<size_t>(slot) * N + row] = sum * unit * sr;
+    }
+}
+
+/** Fused MoE gate_up -> post-rot -> SwiGLU -> pre-rot kernel operating on chunk-aligned slices. */
+template <typename DecoderDispatcher, typename ExpertDesc, uint32_t WARPS>
+__global__ void quant_moe_fused_gu_swiglu_prerot_kernel(
+    const float* __restrict__ x_rot,
+    const int32_t* __restrict__ topk_ids,
+    const ExpertDesc* __restrict__ descs,
+    const uint32_t* __restrict__ gu_streams,
+    const uint16_t* __restrict__ gu_srow,
+    const uint32_t* __restrict__ gu_osigns,
+    const uint32_t* __restrict__ dn_isigns,
+    float* __restrict__ act_rot,
+    uint32_t slots,
+    uint32_t K_top,
+    uint32_t D,
+    uint32_t inter,
+    uint32_t chunk,
+    uint32_t gu_rot_out,
+    uint32_t dn_rot_in) {
+    extern __shared__ float smem[];
+    float* s_gate = smem;
+    float* s_up = smem + chunk;
+    uint32_t chunk_idx = blockIdx.x;
+    uint32_t slot = blockIdx.y;
+    if (slot >= slots) return;
+    uint32_t base = chunk_idx * chunk;
+    if (base >= inter) return;
+    int32_t eid = topk_ids[slot];
+    float* dst = act_rot + static_cast<size_t>(slot) * inter + base;
+    if (eid < 0) {
+        for (uint32_t i = threadIdx.x; i < chunk; i += blockDim.x) dst[i] = 0.0f;
+        return;
+    }
+    ExpertDesc d = descs[static_cast<uint32_t>(eid)];
+    uint32_t tok = slot / K_top;
+    const float* xm = x_rot + static_cast<size_t>(tok) * D;
+    const uint32_t* base_st = gu_streams + d.gu_streams_off;
+    uint32_t nt_k = D >> 4u;
+    uint32_t n_tiles = chunk >> 4u;
+    uint32_t warp_id = threadIdx.x >> 5u;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t lr = lane >> 2u;
+    uint32_t ti_gate0 = base >> 4u;
+    uint32_t ti_up0 = (inter + base) >> 4u;
+
+    for (uint32_t t = warp_id; t < n_tiles * 2u; t += WARPS) {
+        bool is_up = (t >= n_tiles);
+        uint32_t local_t = is_up ? (t - n_tiles) : t;
+        uint32_t ti = (is_up ? ti_up0 : ti_gate0) + local_t;
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        DecoderDispatcher::template dot_tile_strip<1u>(
+            d.gu_code_id, base_st, xm, ti, nt_k, 0u, lane, d.gu_centre, acc0, acc1);
+        if ((lane & 3u) == 0u) {
+            uint32_t r0 = (local_t << 4u) + lr;
+            uint32_t r1 = r0 + 8u;
+            uint32_t gr0 = (ti << 4u) + lr;
+            uint32_t gr1 = gr0 + 8u;
+            float s0 = __half2float(__ushort_as_half(__ldg(gu_srow + d.gu_srow_off + gr0)));
+            float s1 = __half2float(__ushort_as_half(__ldg(gu_srow + d.gu_srow_off + gr1)));
+            float* out_s = is_up ? s_up : s_gate;
+            out_s[r0] = acc0 * d.gu_unit * s0;
+            out_s[r1] = acc1 * d.gu_unit * s1;
+        }
+    }
+    __syncthreads();
+
+    if (gu_rot_out > 1u) {
+        uint32_t sub_blks = chunk / gu_rot_out;
+        float inv_sqrt = rsqrtf(static_cast<float>(gu_rot_out));
+        for (uint32_t sb = 0u; sb < sub_blks; ++sb) {
+            fwht_block_smem(s_gate + sb * gu_rot_out, gu_rot_out);
+            fwht_block_smem(s_up + sb * gu_rot_out, gu_rot_out);
+        }
+        const uint32_t* os = (gu_osigns != nullptr) ? (gu_osigns + d.gu_osigns_off) : nullptr;
+        for (uint32_t i = threadIdx.x; i < chunk; i += blockDim.x) {
+            float gv = s_gate[i] * inv_sqrt;
+            float uv = s_up[i] * inv_sqrt;
+            if (os != nullptr) {
+                uint32_t gi = base + i;
+                uint32_t ui = inter + base + i;
+                if (((__ldg(os + (gi >> 5u)) >> (gi & 31u)) & 1u) != 0u) gv = -gv;
+                if (((__ldg(os + (ui >> 5u)) >> (ui & 31u)) & 1u) != 0u) uv = -uv;
+            }
+            s_gate[i] = gv;
+            s_up[i] = uv;
+        }
+        __syncthreads();
+    }
+
+    const uint32_t* is = (dn_isigns != nullptr) ? (dn_isigns + d.dn_isigns_off) : nullptr;
+    for (uint32_t i = threadIdx.x; i < chunk; i += blockDim.x) {
+        float g = s_gate[i];
+        float u = s_up[i];
+        float a = (g / (1.0f + expf(-g))) * u;
+        if (dn_rot_in > 1u && is != nullptr) {
+            uint32_t idx = base + i;
+            if (((__ldg(is + (idx >> 5u)) >> (idx & 31u)) & 1u) != 0u) a = -a;
+        }
+        s_gate[i] = a;
+    }
+    __syncthreads();
+
+    if (dn_rot_in > 1u) {
+        uint32_t sub_blks = chunk / dn_rot_in;
+        float inv_sqrt = rsqrtf(static_cast<float>(dn_rot_in));
+        for (uint32_t sb = 0u; sb < sub_blks; ++sb) {
+            fwht_block_smem(s_gate + sb * dn_rot_in, dn_rot_in);
+        }
+        for (uint32_t i = threadIdx.x; i < chunk; i += blockDim.x) dst[i] = s_gate[i] * inv_sqrt;
+    } else {
+        for (uint32_t i = threadIdx.x; i < chunk; i += blockDim.x) dst[i] = s_gate[i];
+    }
+}
+
+/** Fused MoE mid kernel: inv-FWHT(gu_rot_out) -> SwiGLU -> pre-FWHT(dn_rot_in) using warp-shuffle FWHT. */
+template <typename ExpertDesc>
+__global__ void quant_moe_mid_kernel(
+    const float* __restrict__ gu_tilde,
+    const int32_t* __restrict__ topk_ids,
+    const ExpertDesc* __restrict__ descs,
+    const uint32_t* __restrict__ gu_osigns,
+    const uint32_t* __restrict__ dn_isigns,
+    float* __restrict__ act_rot,
+    uint32_t slots,
+    uint32_t inter,
+    uint32_t gu_rot_out,
+    uint32_t dn_rot_in) {
+    extern __shared__ float sbuf[];
+    uint32_t slot = blockIdx.x;
+    if (slot >= slots) return;
+    uint32_t inter2 = inter * 2u;
+    int32_t eid = topk_ids[slot];
+    float* dst = act_rot + static_cast<size_t>(slot) * inter;
+    if (eid < 0) {
+        for (uint32_t i = threadIdx.x; i < inter; i += blockDim.x) dst[i] = 0.0f;
+        return;
+    }
+    ExpertDesc d = descs[static_cast<uint32_t>(eid)];
+    const float* src = gu_tilde + static_cast<size_t>(slot) * inter2;
+    for (uint32_t i = threadIdx.x; i < inter2; i += blockDim.x) sbuf[i] = src[i];
+    __syncthreads();
+
+    if (gu_rot_out > 1u) {
+        uint32_t n_blk = inter2 / gu_rot_out;
+        float inv_sqrt = rsqrtf(static_cast<float>(gu_rot_out));
+        for (uint32_t b = 0u; b < n_blk; ++b) {
+            fwht_block_smem(sbuf + b * gu_rot_out, gu_rot_out);
+        }
+        const uint32_t* os = (gu_osigns != nullptr) ? (gu_osigns + d.gu_osigns_off) : nullptr;
+        for (uint32_t i = threadIdx.x; i < inter2; i += blockDim.x) {
+            float v = sbuf[i] * inv_sqrt;
+            if (os != nullptr && (((__ldg(os + (i >> 5u)) >> (i & 31u)) & 1u) != 0u)) v = -v;
+            sbuf[i] = v;
+        }
+        __syncthreads();
+    }
+
+    const uint32_t* is = (dn_isigns != nullptr) ? (dn_isigns + d.dn_isigns_off) : nullptr;
+    for (uint32_t i = threadIdx.x; i < inter; i += blockDim.x) {
+        float g = sbuf[i];
+        float u = sbuf[inter + i];
+        float a = (g / (1.0f + expf(-g))) * u;
+        if (dn_rot_in > 1u && is != nullptr && (((__ldg(is + (i >> 5u)) >> (i & 31u)) & 1u) != 0u)) a = -a;
+        sbuf[i] = a;
+    }
+    __syncthreads();
+
+    if (dn_rot_in > 1u) {
+        uint32_t n_blk = inter / dn_rot_in;
+        float inv_sqrt = rsqrtf(static_cast<float>(dn_rot_in));
+        for (uint32_t b = 0u; b < n_blk; ++b) {
+            fwht_block_smem(sbuf + b * dn_rot_in, dn_rot_in);
+        }
+        for (uint32_t i = threadIdx.x; i < inter; i += blockDim.x) dst[i] = sbuf[i] * inv_sqrt;
+    } else {
+        for (uint32_t i = threadIdx.x; i < inter; i += blockDim.x) dst[i] = sbuf[i];
+    }
+}
+
+/** Register-only post-rot + weighted top-K reduction for dn_rot_out in {32,64,128,256}. */
+template <typename ExpertDesc, uint32_t R>
+__global__ void quant_moe_reduce_reg_bf16_kernel(
+    const float* __restrict__ dn_tilde,
+    const int32_t* __restrict__ topk_ids,
+    const float* __restrict__ topk_w,
+    const ExpertDesc* __restrict__ descs,
+    const uint32_t* __restrict__ dn_osigns,
+    __nv_bfloat16* __restrict__ out_bf16,
+    uint32_t T,
+    uint32_t K_top,
+    uint32_t D) {
+    constexpr uint32_t B = R * 32u;
+    uint32_t warp_id = threadIdx.x >> 5u;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t blk_idx = blockIdx.x * (blockDim.x >> 5u) + warp_id;
+    uint32_t tok = blockIdx.y;
+    uint32_t base = blk_idx * B;
+    if (tok >= T || base >= D) return;
+
+    float acc[R];
+    #pragma unroll
+    for (uint32_t r = 0u; r < R; ++r) acc[r] = 0.0f;
+    float inv_sqrt = rsqrtf(static_cast<float>(B));
+
+    for (uint32_t k = 0u; k < K_top; ++k) {
+        uint32_t slot = tok * K_top + k;
+        int32_t eid = topk_ids[slot];
+        if (eid < 0) continue;
+        float wt = topk_w[slot] * inv_sqrt;
+        ExpertDesc d = descs[static_cast<uint32_t>(eid)];
+        const float* src = dn_tilde + static_cast<size_t>(slot) * D + base;
+        float v[R];
+        #pragma unroll
+        for (uint32_t r = 0u; r < R; ++r) v[r] = src[r * 32u + lane];
+        fwht_reg_block<R>(v, lane);
+        const uint32_t* os = (dn_osigns != nullptr) ? (dn_osigns + d.dn_osigns_off) : nullptr;
+        #pragma unroll
+        for (uint32_t r = 0u; r < R; ++r) {
+            float val = v[r];
+            if (os != nullptr) {
+                uint32_t sw = __ldg(os + ((base >> 5u) + r));
+                if (((sw >> lane) & 1u) != 0u) val = -val;
+            }
+            acc[r] = fmaf(wt, val, acc[r]);
+        }
+    }
+
+    __nv_bfloat16* dst = out_bf16 + static_cast<size_t>(tok) * D + base;
+    #pragma unroll
+    for (uint32_t r = 0u; r < R; ++r) dst[r * 32u + lane] = __float2bfloat16(acc[r]);
+}
+
+/** Shared-memory post-rot + weighted top-K reduction for B == 1 or B >= 512. */
+template <typename ExpertDesc>
+__global__ void quant_moe_reduce_smem_bf16_kernel(
+    const float* __restrict__ dn_tilde,
+    const int32_t* __restrict__ topk_ids,
+    const float* __restrict__ topk_w,
+    const ExpertDesc* __restrict__ descs,
+    const uint32_t* __restrict__ dn_osigns,
+    __nv_bfloat16* __restrict__ out_bf16,
+    uint32_t T,
+    uint32_t K_top,
+    uint32_t D,
+    uint32_t B) {
+    extern __shared__ float smem[];
+    uint32_t blk_idx = blockIdx.x;
+    uint32_t tok = blockIdx.y;
+    uint32_t base = blk_idx * B;
+    if (tok >= T || base >= D) return;
+    if (B <= 1u) {
+        uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i >= D) return;
+        float sum = 0.0f;
+        for (uint32_t k = 0u; k < K_top; ++k) {
+            uint32_t slot = tok * K_top + k;
+            int32_t eid = topk_ids[slot];
+            if (eid < 0) continue;
+            sum = fmaf(topk_w[slot], dn_tilde[static_cast<size_t>(slot) * D + i], sum);
+        }
+        out_bf16[static_cast<size_t>(tok) * D + i] = __float2bfloat16(sum);
+        return;
+    }
+    float* sbuf = smem;
+    float* acc = smem + B;
+    for (uint32_t i = threadIdx.x; i < B; i += blockDim.x) acc[i] = 0.0f;
+    __syncthreads();
+    float inv_sqrt = rsqrtf(static_cast<float>(B));
+    for (uint32_t k = 0u; k < K_top; ++k) {
+        uint32_t slot = tok * K_top + k;
+        int32_t eid = topk_ids[slot];
+        if (eid < 0) continue;
+        float wt = topk_w[slot] * inv_sqrt;
+        ExpertDesc d = descs[static_cast<uint32_t>(eid)];
+        const float* src = dn_tilde + static_cast<size_t>(slot) * D + base;
+        for (uint32_t i = threadIdx.x; i < B; i += blockDim.x) sbuf[i] = src[i];
+        __syncthreads();
+        fwht_block_smem(sbuf, B);
+        const uint32_t* os = (dn_osigns != nullptr) ? (dn_osigns + d.dn_osigns_off) : nullptr;
+        for (uint32_t i = threadIdx.x; i < B; i += blockDim.x) {
+            float v = sbuf[i];
+            if (os != nullptr) {
+                uint32_t gidx = base + i;
+                if (((__ldg(os + (gidx >> 5u)) >> (gidx & 31u)) & 1u) != 0u) v = -v;
+            }
+            acc[i] = fmaf(wt, v, acc[i]);
+        }
+        __syncthreads();
+    }
+    __nv_bfloat16* dst = out_bf16 + static_cast<size_t>(tok) * D + base;
+    for (uint32_t i = threadIdx.x; i < B; i += blockDim.x) dst[i] = __float2bfloat16(acc[i]);
+}
+
+/** Fused MoE down -> post-rot -> weighted top-K reduce kernel with zero dn_tilde global traffic. */
+template <typename DecoderDispatcher, typename ExpertDesc, uint32_t WARPS>
+__global__ void quant_moe_fused_down_reduce_bf16_kernel(
+    const float* __restrict__ act_rot,
+    const int32_t* __restrict__ topk_ids,
+    const float* __restrict__ topk_w,
+    const ExpertDesc* __restrict__ descs,
+    const uint32_t* __restrict__ dn_streams,
+    const uint16_t* __restrict__ dn_srow,
+    const uint32_t* __restrict__ dn_osigns,
+    __nv_bfloat16* __restrict__ out_bf16,
+    uint32_t T,
+    uint32_t K_top,
+    uint32_t D,
+    uint32_t inter,
+    uint32_t B) {
+    extern __shared__ float smem[];
+    float* s_tile = smem;
+    float* s_acc = smem + B;
+    uint32_t blk_idx = blockIdx.x;
+    uint32_t tok = blockIdx.y;
+    uint32_t base = blk_idx * B;
+    if (tok >= T || base >= D) return;
+    for (uint32_t i = threadIdx.x; i < B; i += blockDim.x) s_acc[i] = 0.0f;
+    __syncthreads();
+
+    uint32_t warp_id = threadIdx.x >> 5u;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t lr = lane >> 2u;
+    uint32_t nt_k = inter >> 4u;
+    uint32_t n_tiles = B >> 4u;
+    uint32_t ti0 = base >> 4u;
+    float inv_sqrt = (B > 1u) ? rsqrtf(static_cast<float>(B)) : 1.0f;
+
+    for (uint32_t k = 0u; k < K_top; ++k) {
+        uint32_t slot = tok * K_top + k;
+        int32_t eid = topk_ids[slot];
+        if (eid < 0) continue;
+        float wt = topk_w[slot] * inv_sqrt;
+        ExpertDesc d = descs[static_cast<uint32_t>(eid)];
+        const float* xm = act_rot + static_cast<size_t>(slot) * inter;
+        const uint32_t* base_st = dn_streams + d.dn_streams_off;
+        for (uint32_t t = warp_id; t < n_tiles; t += WARPS) {
+            uint32_t ti = ti0 + t;
+            float acc0 = 0.0f;
+            float acc1 = 0.0f;
+            DecoderDispatcher::template dot_tile_strip<1u>(
+                d.dn_code_id, base_st, xm, ti, nt_k, 0u, lane, d.dn_centre, acc0, acc1);
+            if ((lane & 3u) == 0u) {
+                uint32_t r0 = (t << 4u) + lr;
+                uint32_t r1 = r0 + 8u;
+                uint32_t gr0 = (ti << 4u) + lr;
+                uint32_t gr1 = gr0 + 8u;
+                float s0 = __half2float(__ushort_as_half(__ldg(dn_srow + d.dn_srow_off + gr0)));
+                float s1 = __half2float(__ushort_as_half(__ldg(dn_srow + d.dn_srow_off + gr1)));
+                s_tile[r0] = acc0 * d.dn_unit * s0;
+                s_tile[r1] = acc1 * d.dn_unit * s1;
+            }
+        }
+        __syncthreads();
+        if (B > 1u) {
+            fwht_block_smem(s_tile, B);
+        }
+        const uint32_t* os = (dn_osigns != nullptr) ? (dn_osigns + d.dn_osigns_off) : nullptr;
+        for (uint32_t i = threadIdx.x; i < B; i += blockDim.x) {
+            float v = s_tile[i];
+            if (B > 1u && os != nullptr) {
+                uint32_t gidx = base + i;
+                if (((__ldg(os + (gidx >> 5u)) >> (gidx & 31u)) & 1u) != 0u) v = -v;
+            }
+            s_acc[i] = fmaf(wt, v, s_acc[i]);
+        }
+        __syncthreads();
+    }
+
+    __nv_bfloat16* dst = out_bf16 + static_cast<size_t>(tok) * D + base;
+    for (uint32_t i = threadIdx.x; i < B; i += blockDim.x) dst[i] = __float2bfloat16(s_acc[i]);
+}
+
+/** Policy-based fused quantized MoE layer launcher. */
+template <typename DecoderDispatcher, typename ExpertDesc>
+struct QuantMoE {
+    static void launch_bf16(
+        const __nv_bfloat16* x_bf16,
+        const int32_t* topk_ids,
+        const float* topk_w,
+        const ExpertDesc* descs,
+        const uint32_t* gu_streams,
+        const uint16_t* gu_srow_f16,
+        const uint32_t* gu_osigns,
+        const uint32_t* gu_isigns,
+        const uint32_t* dn_streams,
+        const uint16_t* dn_srow_f16,
+        const uint32_t* dn_osigns,
+        const uint32_t* dn_isigns,
+        float* x_rot_scratch,
+        float* gu_tilde_scratch,
+        float* act_rot_scratch,
+        float* dn_tilde_scratch,
+        __nv_bfloat16* out_bf16,
+        uint32_t T,
+        uint32_t K_top,
+        uint32_t D,
+        uint32_t inter,
+        uint32_t gu_rot_in,
+        uint32_t gu_rot_out,
+        uint32_t dn_rot_in,
+        uint32_t dn_rot_out,
+        cudaStream_t stream) {
+        if (T == 0u || K_top == 0u) return;
+        const uint32_t slots = T * K_top;
+        const uint32_t inter2 = inter * 2u;
+
+        launch_fwht_rot<true, false, false>(
+            x_bf16, gu_isigns, x_rot_scratch, T, D, std::max(1u, gu_rot_in), stream);
+
+        const uint32_t chunk = std::max<uint32_t>(16u, std::max(gu_rot_out, dn_rot_in));
+        const bool can_fuse_gu = (chunk <= 256u) && ((inter % chunk) == 0u) &&
+                                 ((chunk & 15u) == 0u) &&
+                                 (slots * (inter / chunk) >= 32u);
+        if (can_fuse_gu) {
+            dim3 grid(inter / chunk, slots, 1u);
+            quant_moe_fused_gu_swiglu_prerot_kernel<DecoderDispatcher, ExpertDesc, 8u>
+                <<<grid, 256u, static_cast<size_t>(chunk * 2u) * sizeof(float), stream>>>(
+                    x_rot_scratch, topk_ids, descs, gu_streams, gu_srow_f16,
+                    gu_osigns, dn_isigns, act_rot_scratch,
+                    slots, K_top, D, inter, chunk, gu_rot_out, dn_rot_in);
+        } else {
+            dim3 gu_grid(inter2 >> 4u, slots, 1u);
+            quant_moe_proj_tiled_kernel<DecoderDispatcher, ExpertDesc, 4u, true><<<gu_grid, 128u, 0, stream>>>(
+                x_rot_scratch, topk_ids, descs, gu_streams, gu_srow_f16,
+                gu_tilde_scratch, slots, K_top, inter2, D);
+            quant_moe_mid_kernel<ExpertDesc><<<slots, 256u, static_cast<size_t>(inter2) * sizeof(float), stream>>>(
+                gu_tilde_scratch, topk_ids, descs, gu_osigns, dn_isigns,
+                act_rot_scratch, slots, inter, gu_rot_out, dn_rot_in);
+        }
+
+        const uint32_t drout = std::max(1u, dn_rot_out);
+        const bool can_fuse_dn = (drout >= 16u && drout <= 256u) && ((D % drout) == 0u) &&
+                                 ((drout & 15u) == 0u) &&
+                                 (T * (D / drout) >= 32u);
+        if (can_fuse_dn) {
+            dim3 grid(D / drout, T, 1u);
+            quant_moe_fused_down_reduce_bf16_kernel<DecoderDispatcher, ExpertDesc, 8u>
+                <<<grid, 256u, static_cast<size_t>(drout * 2u) * sizeof(float), stream>>>(
+                    act_rot_scratch, topk_ids, topk_w, descs, dn_streams, dn_srow_f16,
+                    dn_osigns, out_bf16, T, K_top, D, inter, drout);
+            return;
+        }
+
+        {
+            dim3 dn_grid(D >> 4u, slots, 1u);
+            quant_moe_proj_tiled_kernel<DecoderDispatcher, ExpertDesc, 4u, false><<<dn_grid, 128u, 0, stream>>>(
+                act_rot_scratch, topk_ids, descs, dn_streams, dn_srow_f16,
+                dn_tilde_scratch, slots, K_top, D, inter);
+        }
+        if (drout == 32u) {
+            uint32_t n_blk = D / 32u;
+            uint32_t warps = std::min<uint32_t>(n_blk, 4u);
+            dim3 grid((n_blk + warps - 1u) / warps, T, 1u);
+            quant_moe_reduce_reg_bf16_kernel<ExpertDesc, 1u><<<grid, warps * 32u, 0, stream>>>(
+                dn_tilde_scratch, topk_ids, topk_w, descs, dn_osigns, out_bf16, T, K_top, D);
+        } else if (drout == 64u) {
+            uint32_t n_blk = D / 64u;
+            uint32_t warps = std::min<uint32_t>(n_blk, 4u);
+            dim3 grid((n_blk + warps - 1u) / warps, T, 1u);
+            quant_moe_reduce_reg_bf16_kernel<ExpertDesc, 2u><<<grid, warps * 32u, 0, stream>>>(
+                dn_tilde_scratch, topk_ids, topk_w, descs, dn_osigns, out_bf16, T, K_top, D);
+        } else if (drout == 128u) {
+            uint32_t n_blk = D / 128u;
+            uint32_t warps = std::min<uint32_t>(n_blk, 4u);
+            dim3 grid((n_blk + warps - 1u) / warps, T, 1u);
+            quant_moe_reduce_reg_bf16_kernel<ExpertDesc, 4u><<<grid, warps * 32u, 0, stream>>>(
+                dn_tilde_scratch, topk_ids, topk_w, descs, dn_osigns, out_bf16, T, K_top, D);
+        } else if (drout == 256u) {
+            uint32_t n_blk = D / 256u;
+            uint32_t warps = std::min<uint32_t>(n_blk, 4u);
+            dim3 grid((n_blk + warps - 1u) / warps, T, 1u);
+            quant_moe_reduce_reg_bf16_kernel<ExpertDesc, 8u><<<grid, warps * 32u, 0, stream>>>(
+                dn_tilde_scratch, topk_ids, topk_w, descs, dn_osigns, out_bf16, T, K_top, D);
+        } else if (drout <= 1u) {
+            dim3 grid((D + 255u) / 256u, T, 1u);
+            quant_moe_reduce_smem_bf16_kernel<ExpertDesc><<<grid, 256u, 0, stream>>>(
+                dn_tilde_scratch, topk_ids, topk_w, descs, dn_osigns, out_bf16, T, K_top, D, 1u);
+        } else {
+            dim3 grid(D / drout, T, 1u);
+            uint32_t threads = std::min<uint32_t>(std::max<uint32_t>(drout >> 1u, 32u), 256u);
+            quant_moe_reduce_smem_bf16_kernel<ExpertDesc>
+                <<<grid, threads, static_cast<size_t>(drout * 2u) * sizeof(float), stream>>>(
+                    dn_tilde_scratch, topk_ids, topk_w, descs, dn_osigns, out_bf16, T, K_top, D, drout);
+        }
+    }
+};
+
+/** Coalesced 4-per-lane warp-register FWHT-128 with 1/sqrt(128) normalization. */
+__device__ __forceinline__ void fwht_warp_128_f4(
+    float& v0,
+    float& v1,
+    float& v2,
+    float& v3,
+    uint32_t lane) {
+    constexpr float kInvSqrt128 = 0.08838834764831845f;
+    float a0 = v0 + v1;
+    float a1 = v0 - v1;
+    float a2 = v2 + v3;
+    float a3 = v2 - v3;
+    v0 = a0 + a2;
+    v1 = a1 + a3;
+    v2 = a0 - a2;
+    v3 = a1 - a3;
+    #pragma unroll
+    for (uint32_t s = 1u; s < 32u; s <<= 1u) {
+        float p0 = __shfl_xor_sync(0xFFFFFFFFu, v0, s);
+        float p1 = __shfl_xor_sync(0xFFFFFFFFu, v1, s);
+        float p2 = __shfl_xor_sync(0xFFFFFFFFu, v2, s);
+        float p3 = __shfl_xor_sync(0xFFFFFFFFu, v3, s);
+        bool neg = (lane & s) != 0u;
+        v0 = neg ? (p0 - v0) : (v0 + p0);
+        v1 = neg ? (p1 - v1) : (v1 + p1);
+        v2 = neg ? (p2 - v2) : (v2 + p2);
+        v3 = neg ? (p3 - v3) : (v3 + p3);
+    }
+    v0 *= kInvSqrt128;
+    v1 *= kInvSqrt128;
+    v2 *= kInvSqrt128;
+    v3 *= kInvSqrt128;
+}
+
+__device__ __forceinline__ float f16_bits_to_f32(uint16_t h) {
+    return __half2float(__ushort_as_half(h));
+}
+
+__device__ __forceinline__ float4 load_h4_as_f4(const uint16_t* __restrict__ p) {
+    uint2 raw = *reinterpret_cast<const uint2*>(p);
+    float2 lo = __half22float2(*reinterpret_cast<const half2*>(&raw.x));
+    float2 hi = __half22float2(*reinterpret_cast<const half2*>(&raw.y));
+    return make_float4(lo.x, lo.y, hi.x, hi.y);
+}
+
+__device__ __forceinline__ void store_f4_as_h4(__half* __restrict__ p, float v0, float v1, float v2, float v3) {
+    half2 h01 = __floats2half2_rn(v0, v1);
+    half2 h23 = __floats2half2_rn(v2, v3);
+    uint2 packed;
+    packed.x = *reinterpret_cast<const uint32_t*>(&h01);
+    packed.y = *reinterpret_cast<const uint32_t*>(&h23);
+    *reinterpret_cast<uint2*>(p) = packed;
+}
+
+__device__ __forceinline__ uint16_t f32_to_bf16_rn_bits(float f) {
+    uint32_t u = __float_as_uint(f);
+    if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu)) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+
+__device__ __forceinline__ uint32_t pack_bf16_2(float a, float b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __nv_bfloat162 v = __floats2bfloat162_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&v);
+#else
+    return static_cast<uint32_t>(f32_to_bf16_rn_bits(a)) | (static_cast<uint32_t>(f32_to_bf16_rn_bits(b)) << 16);
+#endif
+}
+
+__device__ __forceinline__ void store_f4_as_bf16_4(uint16_t* __restrict__ p, float v0, float v1, float v2, float v3) {
+    uint2 packed;
+    packed.x = pack_bf16_2(v0, v1);
+    packed.y = pack_bf16_2(v2, v3);
+    *reinterpret_cast<uint2*>(p) = packed;
+}
+
+__device__ __forceinline__ float4 load_bf16_4_as_f4(const uint16_t* __restrict__ p) {
+    uint2 raw = *reinterpret_cast<const uint2*>(p);
+    return make_float4(
+        __uint_as_float((raw.x & 0xFFFFu) << 16),
+        __uint_as_float(raw.x & 0xFFFF0000u),
+        __uint_as_float((raw.y & 0xFFFFu) << 16),
+        __uint_as_float(raw.y & 0xFFFF0000u));
+}
+
+__device__ __forceinline__ int4 ld_stream_int4(const int4* p) {
+    int4 v;
+    asm volatile("ld.global.cs.v4.s32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ void mma_m16n8k16_f32_f16(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+template <bool InBf16, bool OutF16>
+__global__ void hadamard128_scale_pre_kernel(
+    const void* __restrict__ x_ptr,
+    const uint16_t* __restrict__ suh,
+    void* __restrict__ xh_ptr,
+    uint32_t M,
+    uint32_t K) {
+    uint32_t warp = threadIdx.x >> 5u;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t m = blockIdx.x * (blockDim.x >> 5u) + warp;
+    uint32_t blk = blockIdx.y;
+    uint32_t k0 = blk * 128u + lane * 4u;
+    if (m >= M || k0 >= K) return;
+    size_t off = static_cast<size_t>(m) * K + k0;
+    float4 xv;
+    if constexpr (InBf16) {
+        xv = load_bf16_4_as_f4(reinterpret_cast<const uint16_t*>(x_ptr) + off);
+    } else {
+        xv = *reinterpret_cast<const float4*>(reinterpret_cast<const float*>(x_ptr) + off);
+    }
+    float4 sv = load_h4_as_f4(suh + k0);
+    float v0 = xv.x * sv.x;
+    float v1 = xv.y * sv.y;
+    float v2 = xv.z * sv.z;
+    float v3 = xv.w * sv.w;
+    fwht_warp_128_f4(v0, v1, v2, v3, lane);
+    if constexpr (OutF16) {
+        store_f4_as_h4(reinterpret_cast<__half*>(xh_ptr) + off, v0, v1, v2, v3);
+    } else {
+        *reinterpret_cast<float4*>(reinterpret_cast<float*>(xh_ptr) + off) = make_float4(v0, v1, v2, v3);
+    }
+}
+
+/** Dispatches coalesced warp-register Hadamard-128 pre-rotation with per-channel FP16 scale. */
+template <bool InBf16, bool OutF16>
+inline void launch_hadamard128_scale_pre(
+    const void* x,
+    const uint16_t* suh_f16,
+    void* xh,
+    uint32_t M,
+    uint32_t K,
+    cudaStream_t stream) {
+    if (M == 0u || K == 0u) return;
+    uint32_t wpb = (M >= 8u) ? 8u : M;
+    dim3 grid((M + wpb - 1u) / wpb, K >> 7u, 1u);
+    hadamard128_scale_pre_kernel<InBf16, OutF16><<<grid, wpb * 32u, 0, stream>>>(x, suh_f16, xh, M, K);
+}
+
+template <bool OutF16>
+__global__ void hadamard128_scale_pre_grouped_kernel(
+    const float* __restrict__ x,
+    const uint16_t* __restrict__ suh,
+    void* __restrict__ xh_ptr,
+    uint32_t M,
+    uint32_t groups,
+    uint32_t K) {
+    uint32_t warp = threadIdx.x >> 5u;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t m = blockIdx.x * (blockDim.x >> 5u) + warp;
+    uint32_t blk = blockIdx.y;
+    uint32_t g = blockIdx.z;
+    uint32_t k0 = blk * 128u + lane * 4u;
+    if (m >= M || g >= groups || k0 >= K) return;
+    size_t row_off = (static_cast<size_t>(m) * groups + g) * K + k0;
+    float4 xv = *reinterpret_cast<const float4*>(x + row_off);
+    float4 sv = load_h4_as_f4(suh + static_cast<size_t>(g) * K + k0);
+    float v0 = xv.x * sv.x;
+    float v1 = xv.y * sv.y;
+    float v2 = xv.z * sv.z;
+    float v3 = xv.w * sv.w;
+    fwht_warp_128_f4(v0, v1, v2, v3, lane);
+    if constexpr (OutF16) {
+        store_f4_as_h4(reinterpret_cast<__half*>(xh_ptr) + row_off, v0, v1, v2, v3);
+    } else {
+        *reinterpret_cast<float4*>(reinterpret_cast<float*>(xh_ptr) + row_off) = make_float4(v0, v1, v2, v3);
+    }
+}
+
+/** Dispatches grouped warp-register Hadamard-128 pre-rotation with per-group FP16 scales. */
+template <bool OutF16>
+inline void launch_hadamard128_scale_pre_grouped(
+    const float* x,
+    const uint16_t* suh_f16,
+    void* xh,
+    uint32_t M,
+    uint32_t groups,
+    uint32_t K,
+    cudaStream_t stream) {
+    if (M == 0u || groups == 0u || K == 0u) return;
+    uint32_t wpb = (M >= 8u) ? 8u : M;
+    dim3 grid((M + wpb - 1u) / wpb, K >> 7u, groups);
+    hadamard128_scale_pre_grouped_kernel<OutF16><<<grid, wpb * 32u, 0, stream>>>(x, suh_f16, xh, M, groups, K);
+}
+
+/** Policy-based 8-warp 16x16 tiled Hadamard-128 GEMV with Split-K and fused post-FWHT-128. */
+template <typename Decoder, int TM, bool ATOMIC_OUT>
+__global__ void quant_h128_gemv_sk_kernel(
+    const float* __restrict__ xh,
+    const uint32_t* __restrict__ tiles,
+    const uint16_t* __restrict__ svh,
+    float* __restrict__ y,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    uint32_t split_k,
+    bool n_major = false) {
+    uint32_t n_blk = blockIdx.x;
+    uint32_t m_base = blockIdx.y * static_cast<uint32_t>(TM);
+    uint32_t sk_id = blockIdx.z;
+    uint32_t warp = threadIdx.x >> 5u;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t tn = n_blk * 8u + warp;
+    uint32_t tiles_n = N >> 4u;
+    uint32_t tiles_k = K >> 4u;
+    if (tn >= tiles_n || m_base >= M) return;
+
+    uint32_t tk_per = (tiles_k + split_k - 1u) / split_k;
+    uint32_t tk_start = sk_id * tk_per;
+    uint32_t tk_end = min(tiles_k, tk_start + tk_per);
+    if (tk_start >= tk_end) return;
+
+    uint32_t r0 = (lane & 3u) << 1u;
+    uint32_t c0 = lane >> 2u;
+    constexpr size_t tile_words = static_cast<size_t>(Decoder::kWordsPerTile);
+
+    float acc0[TM];
+    float acc1[TM];
+    #pragma unroll
+    for (int m = 0; m < TM; ++m) {
+        acc0[m] = 0.0f;
+        acc1[m] = 0.0f;
+    }
+
+    size_t k_stride = n_major ? (8u * tile_words) : (static_cast<size_t>(tiles_n) * tile_words);
+    const uint32_t* tptr = tiles + (n_major ? (((static_cast<size_t>(n_blk) * tiles_k + tk_start) * 8u + warp) * tile_words)
+                                            : ((static_cast<size_t>(tk_start) * tiles_n + tn) * tile_words));
+    for (uint32_t tk = tk_start; tk < tk_end; ++tk, tptr += k_stride) {
+        typename Decoder::TileRegs tr;
+        Decoder::load_tile(tr, tptr, lane);
+        float w0, w1, w2, w3, w4, w5, w6, w7;
+        Decoder::decode_lane8(tr, lane, w0, w1, w2, w3, w4, w5, w6, w7);
+
+        uint32_t kbase = tk << 4u;
+        #pragma unroll
+        for (int m = 0; m < TM; ++m) {
+            if (m_base + static_cast<uint32_t>(m) < M) {
+                const float* xm = xh + static_cast<size_t>(m_base + static_cast<uint32_t>(m)) * K + kbase;
+                float x0 = xm[r0];
+                float x1 = xm[r0 + 1u];
+                float x2 = xm[r0 + 8u];
+                float x3 = xm[r0 + 9u];
+                acc0[m] = fmaf(x0, w0, acc0[m]);
+                acc0[m] = fmaf(x1, w1, acc0[m]);
+                acc0[m] = fmaf(x2, w2, acc0[m]);
+                acc0[m] = fmaf(x3, w3, acc0[m]);
+                acc1[m] = fmaf(x0, w4, acc1[m]);
+                acc1[m] = fmaf(x1, w5, acc1[m]);
+                acc1[m] = fmaf(x2, w6, acc1[m]);
+                acc1[m] = fmaf(x3, w7, acc1[m]);
+            }
+        }
+    }
+
+    __shared__ float smem[TM][128];
+
+    #pragma unroll
+    for (int m = 0; m < TM; ++m) {
+        acc0[m] += __shfl_xor_sync(0xFFFFFFFFu, acc0[m], 1u);
+        acc0[m] += __shfl_xor_sync(0xFFFFFFFFu, acc0[m], 2u);
+        acc1[m] += __shfl_xor_sync(0xFFFFFFFFu, acc1[m], 1u);
+        acc1[m] += __shfl_xor_sync(0xFFFFFFFFu, acc1[m], 2u);
+        if ((lane & 3u) == 0u) {
+            smem[m][warp * 16u + c0] = acc0[m];
+            smem[m][warp * 16u + c0 + 8u] = acc1[m];
+        }
+    }
+    __syncthreads();
+
+    if (warp < static_cast<uint32_t>(TM)) {
+        uint32_t m = warp;
+        if (m_base + m < M) {
+            uint32_t idx = lane * 4u;
+            float v0 = smem[m][idx + 0u];
+            float v1 = smem[m][idx + 1u];
+            float v2 = smem[m][idx + 2u];
+            float v3 = smem[m][idx + 3u];
+            fwht_warp_128_f4(v0, v1, v2, v3, lane);
+            uint32_t n0 = n_blk * 128u + idx;
+            float* ym = y + static_cast<size_t>(m_base + m) * N + n0;
+            float o0 = v0 * f16_bits_to_f32(svh[n0 + 0u]);
+            float o1 = v1 * f16_bits_to_f32(svh[n0 + 1u]);
+            float o2 = v2 * f16_bits_to_f32(svh[n0 + 2u]);
+            float o3 = v3 * f16_bits_to_f32(svh[n0 + 3u]);
+            if constexpr (ATOMIC_OUT) {
+                atomicAdd(&ym[0], o0);
+                atomicAdd(&ym[1], o1);
+                atomicAdd(&ym[2], o2);
+                atomicAdd(&ym[3], o3);
+            } else {
+                ym[0] = o0;
+                ym[1] = o1;
+                ym[2] = o2;
+                ym[3] = o3;
+            }
+        }
+    }
+}
+
+/** Policy-based grouped 16x16 tiled Hadamard-128 GEMV with Split-K. */
+template <typename Decoder>
+__global__ void quant_h128_grouped_gemv_kernel(
+    const float* __restrict__ xh,
+    const uint8_t* __restrict__ tiles_bytes,
+    const uint16_t* __restrict__ svh,
+    float* __restrict__ y,
+    uint32_t M,
+    uint32_t groups,
+    uint32_t N,
+    uint32_t K,
+    uint32_t group_stride_bytes,
+    uint32_t split_k,
+    bool n_major = false) {
+    uint32_t n_blk = blockIdx.x;
+    uint32_t gm = blockIdx.y;
+    uint32_t sk_id = blockIdx.z;
+    uint32_t g = gm % groups;
+    uint32_t m = gm / groups;
+    uint32_t warp = threadIdx.x >> 5u;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t tn = n_blk * 8u + warp;
+    uint32_t tiles_n = N >> 4u;
+    uint32_t tiles_k = K >> 4u;
+    if (tn >= tiles_n || m >= M) return;
+
+    uint32_t tk_per = (tiles_k + split_k - 1u) / split_k;
+    uint32_t tk_start = sk_id * tk_per;
+    uint32_t tk_end = min(tiles_k, tk_start + tk_per);
+    if (tk_start >= tk_end) return;
+
+    const uint32_t* tiles = reinterpret_cast<const uint32_t*>(tiles_bytes + static_cast<size_t>(g) * group_stride_bytes);
+    const float* xm = xh + (static_cast<size_t>(m) * groups + g) * K;
+    const uint16_t* sg = svh + static_cast<size_t>(g) * N;
+
+    uint32_t r0 = (lane & 3u) << 1u;
+    uint32_t c0 = lane >> 2u;
+    constexpr size_t tile_words = static_cast<size_t>(Decoder::kWordsPerTile);
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    size_t k_stride = n_major ? (8u * tile_words) : (static_cast<size_t>(tiles_n) * tile_words);
+    const uint32_t* tptr = tiles + (n_major ? (((static_cast<size_t>(n_blk) * tiles_k + tk_start) * 8u + warp) * tile_words)
+                                            : ((static_cast<size_t>(tk_start) * tiles_n + tn) * tile_words));
+    for (uint32_t tk = tk_start; tk < tk_end; ++tk, tptr += k_stride) {
+        typename Decoder::TileRegs tr;
+        Decoder::load_tile(tr, tptr, lane);
+        float w0, w1, w2, w3, w4, w5, w6, w7;
+        Decoder::decode_lane8(tr, lane, w0, w1, w2, w3, w4, w5, w6, w7);
+        const float* xk = xm + (tk << 4u);
+        float x0 = xk[r0], x1 = xk[r0 + 1u], x2 = xk[r0 + 8u], x3 = xk[r0 + 9u];
+        acc0 = fmaf(x0, w0, acc0);
+        acc0 = fmaf(x1, w1, acc0);
+        acc0 = fmaf(x2, w2, acc0);
+        acc0 = fmaf(x3, w3, acc0);
+        acc1 = fmaf(x0, w4, acc1);
+        acc1 = fmaf(x1, w5, acc1);
+        acc1 = fmaf(x2, w6, acc1);
+        acc1 = fmaf(x3, w7, acc1);
+    }
+
+    __shared__ float smem[128];
+    acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 1u);
+    acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 2u);
+    acc1 += __shfl_xor_sync(0xFFFFFFFFu, acc1, 1u);
+    acc1 += __shfl_xor_sync(0xFFFFFFFFu, acc1, 2u);
+    if ((lane & 3u) == 0u) {
+        smem[warp * 16u + c0] = acc0;
+        smem[warp * 16u + c0 + 8u] = acc1;
+    }
+    __syncthreads();
+
+    if (warp == 0u) {
+        uint32_t idx = lane * 4u;
+        float v0 = smem[idx + 0u], v1 = smem[idx + 1u], v2 = smem[idx + 2u], v3 = smem[idx + 3u];
+        fwht_warp_128_f4(v0, v1, v2, v3, lane);
+        uint32_t n0 = n_blk * 128u + idx;
+        float* ym = y + (static_cast<size_t>(m) * groups + g) * N + n0;
+        float o0 = v0 * f16_bits_to_f32(sg[n0 + 0u]);
+        float o1 = v1 * f16_bits_to_f32(sg[n0 + 1u]);
+        float o2 = v2 * f16_bits_to_f32(sg[n0 + 2u]);
+        float o3 = v3 * f16_bits_to_f32(sg[n0 + 3u]);
+        if (split_k > 1u) {
+            atomicAdd(&ym[0], o0);
+            atomicAdd(&ym[1], o1);
+            atomicAdd(&ym[2], o2);
+            atomicAdd(&ym[3], o3);
+        } else {
+            ym[0] = o0;
+            ym[1] = o1;
+            ym[2] = o2;
+            ym[3] = o3;
+        }
+    }
+}
+
+/** Policy-based 4-warp K-split Tensor Core m16n8k16 GEMV/GEMM core for Hadamard-128 tiles. */
+template <typename Decoder, bool SPLIT_K>
+__device__ __forceinline__ void quant_h128_dense_4w_ksplit_core(
+    const __half* __restrict__ xh_base,
+    uint32_t x_row_stride,
+    const uint32_t* __restrict__ tiles,
+    const uint16_t* __restrict__ svh,
+    float* __restrict__ out_base,
+    uint32_t y_row_stride,
+    size_t sk_stride_elems,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    uint32_t n_blk,
+    uint32_t sk_id,
+    uint32_t split_k,
+    bool n_major = false) {
+    uint32_t tiles_n = N >> 4u;
+    uint32_t tiles_k = K >> 4u;
+    uint32_t tk_per = SPLIT_K ? ((tiles_k + split_k - 1u) / split_k) : tiles_k;
+    uint32_t cta_tk0 = sk_id * tk_per;
+    uint32_t cta_tk1 = min(tiles_k, cta_tk0 + tk_per);
+    if (cta_tk0 >= cta_tk1) return;
+
+    uint32_t warp = threadIdx.x >> 5u;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t gid = lane >> 2u;
+    uint32_t tid = lane & 3u;
+
+    uint32_t cta_ntk = cta_tk1 - cta_tk0;
+    uint32_t w_per = (cta_ntk + 3u) >> 2u;
+    uint32_t w_tk0 = cta_tk0 + warp * w_per;
+    uint32_t w_tk1 = min(cta_tk1, w_tk0 + w_per);
+
+    constexpr uint32_t tile_words = Decoder::kWordsPerTile;
+    constexpr uint32_t blk_int4 = (8u * tile_words) >> 2u;
+    constexpr uint32_t N_PASS = (blk_int4 + 31u) >> 5u;
+    size_t k_stride_int4 = n_major ? static_cast<size_t>(blk_int4) : ((static_cast<size_t>(tiles_n) * tile_words) >> 2u);
+
+    __shared__ union {
+        alignas(16) uint32_t w_smem[4][8u * tile_words];
+        float red_smem[4][8][128];
+    } sm;
+    uint32_t* my_w = sm.w_smem[warp];
+    int4* my_w4 = reinterpret_cast<int4*>(my_w);
+
+    float c0[8][2];
+    float c1[8][2];
+    #pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+        c0[nt][0] = 0.0f;
+        c0[nt][1] = 0.0f;
+        c1[nt][0] = 0.0f;
+        c1[nt][1] = 0.0f;
+    }
+
+    if (w_tk0 < w_tk1) {
+        const int4* g_ptr = reinterpret_cast<const int4*>(
+            tiles + (n_major ? ((static_cast<size_t>(n_blk) * tiles_k + w_tk0) * 8u * tile_words)
+                             : ((static_cast<size_t>(w_tk0) * tiles_n + n_blk * 8u) * tile_words)));
+        int4 cur[N_PASS];
+        #pragma unroll
+        for (uint32_t p = 0u; p < N_PASS; ++p) {
+            uint32_t idx4 = p * 32u + lane;
+            if (idx4 < blk_int4) cur[p] = ld_stream_int4(g_ptr + idx4);
+        }
+        for (uint32_t tk = w_tk0; tk < w_tk1; ++tk) {
+            #pragma unroll
+            for (uint32_t p = 0u; p < N_PASS; ++p) {
+                uint32_t idx4 = p * 32u + lane;
+                if (idx4 < blk_int4) my_w4[idx4] = cur[p];
+            }
+            __syncwarp();
+            g_ptr += k_stride_int4;
+            if (tk + 1u < w_tk1) {
+                #pragma unroll
+                for (uint32_t p = 0u; p < N_PASS; ++p) {
+                    uint32_t idx4 = p * 32u + lane;
+                    if (idx4 < blk_int4) cur[p] = ld_stream_int4(g_ptr + idx4);
+                }
+            }
+            uint32_t kbase = tk << 4u;
+            uint32_t a0 = 0u, a2 = 0u;
+            if (gid < M) {
+                const __half* xp0 = xh_base + static_cast<size_t>(gid) * x_row_stride + kbase;
+                a0 = __ldg(reinterpret_cast<const uint32_t*>(xp0 + tid * 2u));
+                a2 = __ldg(reinterpret_cast<const uint32_t*>(xp0 + tid * 2u + 8u));
+            }
+            #pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                const uint32_t* tp = my_w + static_cast<uint32_t>(nt) * tile_words;
+                uint32_t b00, b01, b10, b11;
+                Decoder::decode_lane8_h2_smem(tp, lane, b00, b01, b10, b11);
+                float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+                mma_m16n8k16_f32_f16(c0[nt][0], c0[nt][1], d0, d1, a0, 0u, a2, 0u, b00, b01);
+                mma_m16n8k16_f32_f16(c1[nt][0], c1[nt][1], d2, d3, a0, 0u, a2, 0u, b10, b11);
+            }
+            __syncwarp();
+        }
+    }
+
+    __syncthreads();
+    if (gid < M) {
+        #pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            uint32_t n_off = static_cast<uint32_t>(nt) * 16u;
+            sm.red_smem[warp][gid][n_off + tid * 2u + 0u] = c0[nt][0];
+            sm.red_smem[warp][gid][n_off + tid * 2u + 1u] = c0[nt][1];
+            sm.red_smem[warp][gid][n_off + 8u + tid * 2u + 0u] = c1[nt][0];
+            sm.red_smem[warp][gid][n_off + 8u + tid * 2u + 1u] = c1[nt][1];
+        }
+    }
+    __syncthreads();
+
+    uint32_t idx = lane * 4u;
+    float4 sv = load_h4_as_f4(svh + n_blk * 128u + idx);
+    size_t sk_off = SPLIT_K ? (static_cast<size_t>(sk_id) * sk_stride_elems) : 0u;
+    for (uint32_t r = warp; r < M; r += 4u) {
+        float v0 = (sm.red_smem[0][r][idx + 0u] + sm.red_smem[1][r][idx + 0u]) + (sm.red_smem[2][r][idx + 0u] + sm.red_smem[3][r][idx + 0u]);
+        float v1 = (sm.red_smem[0][r][idx + 1u] + sm.red_smem[1][r][idx + 1u]) + (sm.red_smem[2][r][idx + 1u] + sm.red_smem[3][r][idx + 1u]);
+        float v2 = (sm.red_smem[0][r][idx + 2u] + sm.red_smem[1][r][idx + 2u]) + (sm.red_smem[2][r][idx + 2u] + sm.red_smem[3][r][idx + 2u]);
+        float v3 = (sm.red_smem[0][r][idx + 3u] + sm.red_smem[1][r][idx + 3u]) + (sm.red_smem[2][r][idx + 3u] + sm.red_smem[3][r][idx + 3u]);
+        fwht_warp_128_f4(v0, v1, v2, v3, lane);
+        v0 *= sv.x;
+        v1 *= sv.y;
+        v2 *= sv.z;
+        v3 *= sv.w;
+        float* dst = out_base + sk_off + static_cast<size_t>(r) * y_row_stride + n_blk * 128u + idx;
+        *reinterpret_cast<float4*>(dst) = make_float4(v0, v1, v2, v3);
+    }
+}
+
+template <typename Decoder, bool SPLIT_K>
+__global__ __launch_bounds__(128, 4) void quant_h128_dense_4w_ksplit_kernel(
+    const __half* __restrict__ xh,
+    const uint32_t* __restrict__ tiles,
+    const uint16_t* __restrict__ svh,
+    float* __restrict__ out,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    uint32_t split_k,
+    bool n_major = false) {
+    quant_h128_dense_4w_ksplit_core<Decoder, SPLIT_K>(
+        xh, K, tiles, svh, out, N, static_cast<size_t>(M) * static_cast<size_t>(N),
+        M, N, K, blockIdx.x, SPLIT_K ? blockIdx.z : 0u, split_k, n_major);
+}
+
+template <typename Decoder, bool SPLIT_K>
+__global__ __launch_bounds__(128, 4) void quant_h128_dual_gemm_4w_ksplit_kernel(
+    const __half* __restrict__ xh_g,
+    const __half* __restrict__ xh_u,
+    const uint32_t* __restrict__ tg,
+    const uint32_t* __restrict__ tu,
+    const uint16_t* __restrict__ svg,
+    const uint16_t* __restrict__ svu,
+    float* __restrict__ yg,
+    float* __restrict__ yu,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    uint32_t split_k,
+    bool n_major = false) {
+    bool is_u = (blockIdx.y & 1u) != 0u;
+    quant_h128_dense_4w_ksplit_core<Decoder, SPLIT_K>(
+        is_u ? xh_u : xh_g, K, is_u ? tu : tg, is_u ? svu : svg,
+        is_u ? yu : yg, N, static_cast<size_t>(M) * static_cast<size_t>(N),
+        M, N, K, blockIdx.x, SPLIT_K ? blockIdx.z : 0u, split_k, n_major);
+}
+
+template <typename Decoder, bool SPLIT_K>
+__global__ __launch_bounds__(128, 4) void quant_h128_dual_dense_4w_ksplit_kernel(
+    const __half* __restrict__ xh_a,
+    const __half* __restrict__ xh_b,
+    const uint32_t* __restrict__ ta,
+    const uint32_t* __restrict__ tb,
+    const uint16_t* __restrict__ sva,
+    const uint16_t* __restrict__ svb,
+    float* __restrict__ ya,
+    float* __restrict__ yb,
+    uint32_t M,
+    uint32_t N_a,
+    uint32_t N_b,
+    uint32_t K,
+    uint32_t split_k,
+    bool n_major = false) {
+    uint32_t n_blk_a = N_a >> 7u;
+    bool is_b = (blockIdx.x >= n_blk_a);
+    uint32_t n_blk = is_b ? (blockIdx.x - n_blk_a) : blockIdx.x;
+    uint32_t N_use = is_b ? N_b : N_a;
+    quant_h128_dense_4w_ksplit_core<Decoder, SPLIT_K>(
+        is_b ? xh_b : xh_a, K, is_b ? tb : ta, is_b ? svb : sva,
+        is_b ? yb : ya, N_use, static_cast<size_t>(M) * static_cast<size_t>(N_use),
+        M, N_use, K, n_blk, SPLIT_K ? blockIdx.z : 0u, split_k, n_major);
+}
+
+template <typename Decoder, bool SPLIT_K>
+__global__ __launch_bounds__(128, 4) void quant_h128_grouped_4w_ksplit_kernel(
+    const __half* __restrict__ xh,
+    const uint8_t* __restrict__ tiles_bytes,
+    const uint16_t* __restrict__ svh,
+    float* __restrict__ out,
+    uint32_t M,
+    uint32_t groups,
+    uint32_t N,
+    uint32_t K,
+    uint32_t group_stride_bytes,
+    uint32_t split_k,
+    bool n_major = false) {
+    uint32_t g = blockIdx.y;
+    const uint32_t* tiles = reinterpret_cast<const uint32_t*>(tiles_bytes + static_cast<size_t>(g) * group_stride_bytes);
+    quant_h128_dense_4w_ksplit_core<Decoder, SPLIT_K>(
+        xh + static_cast<size_t>(g) * K, groups * K, tiles, svh + static_cast<size_t>(g) * N,
+        out + static_cast<size_t>(g) * N, groups * N, static_cast<size_t>(M) * static_cast<size_t>(groups) * static_cast<size_t>(N),
+        M, N, K, blockIdx.x, SPLIT_K ? blockIdx.z : 0u, split_k, n_major);
+}
+
+__device__ __forceinline__ float quant_h128_swiglu_elem(float g, float u, float clamp) {
+    if (clamp > 0.0f) {
+        g = fminf(g, clamp);
+        u = fmaxf(fminf(u, clamp), -clamp);
+    }
+    return (g / (1.0f + expf(-g))) * u;
+}
+
+/** Policy-based fused MoE gate+up+SwiGLU kernel for Hadamard-128 tiled decoders. */
+template <typename DecoderG, typename DecoderU>
+__global__ void quant_h128_moe_gate_up_swiglu_kernel(
+    const float* __restrict__ xh_g,
+    const float* __restrict__ xh_u,
+    const uint8_t* __restrict__ g_bytes,
+    const uint16_t* __restrict__ g_svh,
+    uint32_t g_stride,
+    const uint8_t* __restrict__ u_bytes,
+    const uint16_t* __restrict__ u_svh,
+    uint32_t u_stride,
+    const int32_t* __restrict__ topk_ids,
+    float* __restrict__ out_act,
+    uint32_t T,
+    uint32_t top_k,
+    uint32_t N,
+    uint32_t K,
+    uint32_t e_start,
+    uint32_t e_count,
+    float clamp) {
+    uint32_t n_blk = blockIdx.x;
+    uint32_t slot = blockIdx.y;
+    uint32_t warp = threadIdx.x >> 5u;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t tn = n_blk * 8u + warp;
+    uint32_t tiles_n = N >> 4u;
+    uint32_t tiles_k = K >> 4u;
+    if (tn >= tiles_n || slot >= T * top_k) return;
+
+    int32_t e = topk_ids[slot];
+    if (e < static_cast<int32_t>(e_start) || e >= static_cast<int32_t>(e_start + e_count)) return;
+    uint32_t le = static_cast<uint32_t>(e) - e_start;
+
+    const uint32_t* g_ptr = reinterpret_cast<const uint32_t*>(g_bytes + static_cast<size_t>(le) * g_stride);
+    const uint32_t* u_ptr = reinterpret_cast<const uint32_t*>(u_bytes + static_cast<size_t>(le) * u_stride);
+    const float* xg = xh_g + static_cast<size_t>(slot) * K;
+    const float* xu = xh_u + static_cast<size_t>(slot) * K;
+
+    uint32_t r0 = (lane & 3u) << 1u;
+    uint32_t c0 = lane >> 2u;
+    constexpr size_t g_words = static_cast<size_t>(DecoderG::kWordsPerTile);
+    constexpr size_t u_words = static_cast<size_t>(DecoderU::kWordsPerTile);
+
+    float ga0 = 0.0f, ga1 = 0.0f, ua0 = 0.0f, ua1 = 0.0f;
+    for (uint32_t tk = 0u; tk < tiles_k; ++tk) {
+        size_t tile_idx = static_cast<size_t>(tk) * tiles_n + tn;
+        typename DecoderG::TileRegs trg;
+        DecoderG::load_tile(trg, g_ptr + tile_idx * g_words, lane);
+        float w0, w1, w2, w3, w4, w5, w6, w7;
+        DecoderG::decode_lane8(trg, lane, w0, w1, w2, w3, w4, w5, w6, w7);
+        const float* xgk = xg + (tk << 4u);
+        float gx0 = xgk[r0], gx1 = xgk[r0 + 1u], gx2 = xgk[r0 + 8u], gx3 = xgk[r0 + 9u];
+        ga0 = fmaf(gx0, w0, ga0);
+        ga0 = fmaf(gx1, w1, ga0);
+        ga0 = fmaf(gx2, w2, ga0);
+        ga0 = fmaf(gx3, w3, ga0);
+        ga1 = fmaf(gx0, w4, ga1);
+        ga1 = fmaf(gx1, w5, ga1);
+        ga1 = fmaf(gx2, w6, ga1);
+        ga1 = fmaf(gx3, w7, ga1);
+
+        typename DecoderU::TileRegs tru;
+        DecoderU::load_tile(tru, u_ptr + tile_idx * u_words, lane);
+        DecoderU::decode_lane8(tru, lane, w0, w1, w2, w3, w4, w5, w6, w7);
+        const float* xuk = xu + (tk << 4u);
+        float ux0 = xuk[r0], ux1 = xuk[r0 + 1u], ux2 = xuk[r0 + 8u], ux3 = xuk[r0 + 9u];
+        ua0 = fmaf(ux0, w0, ua0);
+        ua0 = fmaf(ux1, w1, ua0);
+        ua0 = fmaf(ux2, w2, ua0);
+        ua0 = fmaf(ux3, w3, ua0);
+        ua1 = fmaf(ux0, w4, ua1);
+        ua1 = fmaf(ux1, w5, ua1);
+        ua1 = fmaf(ux2, w6, ua1);
+        ua1 = fmaf(ux3, w7, ua1);
+    }
+
+    __shared__ float smem_g[128];
+    __shared__ float smem_u[128];
+    ga0 += __shfl_xor_sync(0xFFFFFFFFu, ga0, 1u);
+    ga0 += __shfl_xor_sync(0xFFFFFFFFu, ga0, 2u);
+    ga1 += __shfl_xor_sync(0xFFFFFFFFu, ga1, 1u);
+    ga1 += __shfl_xor_sync(0xFFFFFFFFu, ga1, 2u);
+    ua0 += __shfl_xor_sync(0xFFFFFFFFu, ua0, 1u);
+    ua0 += __shfl_xor_sync(0xFFFFFFFFu, ua0, 2u);
+    ua1 += __shfl_xor_sync(0xFFFFFFFFu, ua1, 1u);
+    ua1 += __shfl_xor_sync(0xFFFFFFFFu, ua1, 2u);
+    if ((lane & 3u) == 0u) {
+        smem_g[warp * 16u + c0] = ga0;
+        smem_g[warp * 16u + c0 + 8u] = ga1;
+        smem_u[warp * 16u + c0] = ua0;
+        smem_u[warp * 16u + c0 + 8u] = ua1;
+    }
+    __syncthreads();
+
+    if (warp == 0u) {
+        uint32_t idx = lane * 4u;
+        float g0 = smem_g[idx + 0u], g1 = smem_g[idx + 1u], g2 = smem_g[idx + 2u], g3 = smem_g[idx + 3u];
+        float u0 = smem_u[idx + 0u], u1 = smem_u[idx + 1u], u2 = smem_u[idx + 2u], u3 = smem_u[idx + 3u];
+        fwht_warp_128_f4(g0, g1, g2, g3, lane);
+        fwht_warp_128_f4(u0, u1, u2, u3, lane);
+        uint32_t n0 = n_blk * 128u + idx;
+        const uint16_t* gs = g_svh + static_cast<size_t>(le) * N + n0;
+        const uint16_t* us = u_svh + static_cast<size_t>(le) * N + n0;
+        float* oa = out_act + static_cast<size_t>(slot) * N + n0;
+        oa[0] = quant_h128_swiglu_elem(g0 * f16_bits_to_f32(gs[0]), u0 * f16_bits_to_f32(us[0]), clamp);
+        oa[1] = quant_h128_swiglu_elem(g1 * f16_bits_to_f32(gs[1]), u1 * f16_bits_to_f32(us[1]), clamp);
+        oa[2] = quant_h128_swiglu_elem(g2 * f16_bits_to_f32(gs[2]), u2 * f16_bits_to_f32(us[2]), clamp);
+        oa[3] = quant_h128_swiglu_elem(g3 * f16_bits_to_f32(gs[3]), u3 * f16_bits_to_f32(us[3]), clamp);
+    }
+}
+
+/** Policy-based MoE down projection + weighted accumulation for Hadamard-128 tiled decoders. */
+template <typename Decoder>
+__global__ void quant_h128_moe_down_accum_kernel(
+    const float* __restrict__ xh,
+    const uint8_t* __restrict__ d_bytes,
+    const uint16_t* __restrict__ d_svh,
+    uint32_t d_stride,
+    const int32_t* __restrict__ topk_ids,
+    const float* __restrict__ topk_w,
+    float* __restrict__ out_hidden,
+    uint32_t T,
+    uint32_t top_k,
+    uint32_t N,
+    uint32_t K,
+    uint32_t e_start,
+    uint32_t e_count,
+    uint32_t split_k) {
+    uint32_t n_blk = blockIdx.x;
+    uint32_t slot = blockIdx.y;
+    uint32_t sk_id = blockIdx.z;
+    uint32_t warp = threadIdx.x >> 5u;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t tn = n_blk * 8u + warp;
+    uint32_t tiles_n = N >> 4u;
+    uint32_t tiles_k = K >> 4u;
+    if (tn >= tiles_n || slot >= T * top_k) return;
+
+    int32_t e = topk_ids[slot];
+    if (e < static_cast<int32_t>(e_start) || e >= static_cast<int32_t>(e_start + e_count)) return;
+    uint32_t le = static_cast<uint32_t>(e) - e_start;
+    uint32_t t = slot / top_k;
+    float rw = topk_w[slot];
+
+    uint32_t tk_per = (tiles_k + split_k - 1u) / split_k;
+    uint32_t tk_start = sk_id * tk_per;
+    uint32_t tk_end = min(tiles_k, tk_start + tk_per);
+    if (tk_start >= tk_end) return;
+
+    const uint32_t* d_ptr = reinterpret_cast<const uint32_t*>(d_bytes + static_cast<size_t>(le) * d_stride);
+    const float* xm = xh + static_cast<size_t>(slot) * K;
+
+    uint32_t r0 = (lane & 3u) << 1u;
+    uint32_t c0 = lane >> 2u;
+    constexpr size_t tile_words = static_cast<size_t>(Decoder::kWordsPerTile);
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    for (uint32_t tk = tk_start; tk < tk_end; ++tk) {
+        const uint32_t* tptr = d_ptr + (static_cast<size_t>(tk) * tiles_n + tn) * tile_words;
+        typename Decoder::TileRegs tr;
+        Decoder::load_tile(tr, tptr, lane);
+        float w0, w1, w2, w3, w4, w5, w6, w7;
+        Decoder::decode_lane8(tr, lane, w0, w1, w2, w3, w4, w5, w6, w7);
+        const float* xk = xm + (tk << 4u);
+        float x0 = xk[r0], x1 = xk[r0 + 1u], x2 = xk[r0 + 8u], x3 = xk[r0 + 9u];
+        acc0 = fmaf(x0, w0, acc0);
+        acc0 = fmaf(x1, w1, acc0);
+        acc0 = fmaf(x2, w2, acc0);
+        acc0 = fmaf(x3, w3, acc0);
+        acc1 = fmaf(x0, w4, acc1);
+        acc1 = fmaf(x1, w5, acc1);
+        acc1 = fmaf(x2, w6, acc1);
+        acc1 = fmaf(x3, w7, acc1);
+    }
+
+    __shared__ float smem[128];
+    acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 1u);
+    acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 2u);
+    acc1 += __shfl_xor_sync(0xFFFFFFFFu, acc1, 1u);
+    acc1 += __shfl_xor_sync(0xFFFFFFFFu, acc1, 2u);
+    if ((lane & 3u) == 0u) {
+        smem[warp * 16u + c0] = acc0;
+        smem[warp * 16u + c0 + 8u] = acc1;
+    }
+    __syncthreads();
+
+    if (warp == 0u) {
+        uint32_t idx = lane * 4u;
+        float v0 = smem[idx + 0u], v1 = smem[idx + 1u], v2 = smem[idx + 2u], v3 = smem[idx + 3u];
+        fwht_warp_128_f4(v0, v1, v2, v3, lane);
+        uint32_t n0 = n_blk * 128u + idx;
+        const uint16_t* ds = d_svh + static_cast<size_t>(le) * N + n0;
+        float* oh = out_hidden + static_cast<size_t>(t) * N + n0;
+        atomicAdd(&oh[0], rw * v0 * f16_bits_to_f32(ds[0]));
+        atomicAdd(&oh[1], rw * v1 * f16_bits_to_f32(ds[1]));
+        atomicAdd(&oh[2], rw * v2 * f16_bits_to_f32(ds[2]));
+        atomicAdd(&oh[3], rw * v3 * f16_bits_to_f32(ds[3]));
+    }
+}
+
+}
+}
+#endif

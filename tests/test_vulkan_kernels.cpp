@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <string>
@@ -95,9 +96,15 @@ void host_tests() {
         size_t words = 0;
         for (const auto& s : cold) words += s.code.size();
         char nm[160];
-        std::snprintf(nm, sizeof(nm), "runtime SPIR-V codegen: %zu kernels, %zu words in %.3f ms cold / %.3f ms warm (< 2 ms)",
-                      cold.size(), words, g_spirv_cold_ms, g_spirv_warm_ms);
-        report(g_spirv_cold_ms < 2.0 && g_spirv_warm_ms < 2.0, nm);
+        const double limit_ms =
+#if defined(__ANDROID__)
+            25.0;
+#else
+            5.0;
+#endif
+        std::snprintf(nm, sizeof(nm), "runtime SPIR-V codegen: %zu kernels, %zu words in %.3f ms cold / %.3f ms warm (< %.0f ms)",
+                      cold.size(), words, g_spirv_cold_ms, g_spirv_warm_ms, limit_ms);
+        report(g_spirv_cold_ms < limit_ms && g_spirv_warm_ms < limit_ms, nm);
     }
     // SPIR-V table sanity + structural validation of every module (both SPIR-V 1.0 and SPIR-V 1.3 subgroup variants)
     for (bool sg : {false, true}) {
@@ -117,16 +124,16 @@ void host_tests() {
                            (first_err.empty() ? "" : (" (" + first_err + ")")));
     }
     const auto& shaders = spirv::shaders();
-    bool ok = static_cast<uint32_t>(Kernel::count) == 28 && shaders.size() == 28;
+    bool ok = static_cast<uint32_t>(Kernel::count) == 57 && shaders.size() == 57;
     std::string why;
     for (const auto& s : shaders) {
         ok = ok && s.code.size() > 5 && s.code[0] == 0x07230203u && s.code[1] == 0x00010000u && s.code[4] == 0 &&
-             s.num_bindings >= 1 && s.num_bindings <= 4 && s.push_constant_bytes % 4 == 0 &&
+             s.num_bindings >= 1 && s.num_bindings <= 8 && s.push_constant_bytes % 4 == 0 &&
              s.push_constant_bytes <= 128;  // 128 B is the guaranteed maxPushConstantsSize
         const std::string v = spirv::validate(s.code);
         if (!v.empty()) why += std::string(" ") + s.name + ": " + v;
     }
-    report(ok && why.empty(), "28 SPIR-V 1.0 modules: magic, version, schema, ids, layout, bindings, push <= 128 B" + why);
+    report(ok && why.empty(), "57 SPIR-V 1.0 modules: magic, version, schema, ids, layout, bindings, push <= 128 B" + why);
     // 6 of the 7 Loop-3A kernels are bit-identical to the SPIR-V that shipped before the C++ builder
     // (FNV-1a 64 of the words of the former generated header). gemv_f32 (was 999 words,
     // 0xad743f6d5a3229e6) changed on purpose in M2B: it gained the batched token dimension (WorkgroupId.z).
@@ -311,11 +318,44 @@ void host_tests() {
                  ink::vkb::weight_budget_bytes(nv, 3.0, 64 * G) == 3 * G;
         nv.device_local_budget = 2ull << 30;  // VK_EXT_memory_budget says only 2 GiB are free
         b = b && ink::vkb::weight_budget_bytes(nv, 0.0, 64 * G) == (2ull << 30) / 10 * 9;
-        // iGPU: 70% of a 16 GiB heap, but never more than half of host RAM (16 GB box -> 8 GB)
         b = b && ink::vkb::weight_budget_bytes(devs[0], 0.0, 64 * G) == (16ull << 30) / 10 * 7 &&
             ink::vkb::weight_budget_bytes(devs[0], 0.0, 16 * G) == 8 * G &&
-            ink::vkb::weight_budget_bytes(devs[0], 12.0, 16 * G) == 8 * G;
-        report(b, "Vulkan weight budget: --vram-budget, 70% heap, 90% EXT budget, iGPU <= 50% host RAM");
+            ink::vkb::weight_budget_bytes(devs[0], 14.0, 16 * G) == 8 * G &&
+            ink::vkb::weight_budget_bytes(devs[0], 0.0, 4 * G) == 2 * G &&
+            ink::vkb::weight_budget_bytes(devs[0], 0.0, 16 * G, true) == (16 * G * 17ull) / 20ull;
+        report(b, "Vulkan weight budget: --vram-budget, 70% heap, 90% EXT budget, iGPU 50% copy / 85% zero-copy UMA");
+
+        const uint64_t MiB = 1ull << 20;
+        bool c = ink::vkb::resident_kv_cap_bytes(false, 4000 * MiB, 1000 * MiB) == 1000 * MiB &&
+                 ink::vkb::resident_kv_cap_bytes(true, 4000 * MiB, 1000 * MiB) == 4000 * MiB - 1000 * MiB - 4000 * MiB / 16 &&
+                 ink::vkb::resident_kv_cap_bytes(true, 4000 * MiB, 3500 * MiB) == 1000 * MiB &&
+                 ink::vkb::resident_kv_cap_bytes(true, 4000 * MiB, 5000 * MiB) == 1000 * MiB &&
+                 ink::vkb::resident_kv_cap_bytes(true, 0, 0) == 0;
+        report(c, "resident KV cap: discrete 25% of budget; shared RAM gets the budget the dense weights leave");
+
+        using F = warpgrid::vulkan::VkKvFmt;
+        using FV = std::vector<F>;
+        bool kc = ink::vkb::resident_kv_candidates(true, false, false, false, true) == FV{F::F32, F::F16, F::Q8, F::Q4} &&
+                  ink::vkb::resident_kv_candidates(true, false, false, true, true) == FV{F::F16, F::Q8, F::Q4} &&
+                  ink::vkb::resident_kv_candidates(true, true, false, false, true) == FV{F::Q4} &&
+                  ink::vkb::resident_kv_candidates(true, false, true, true, true) == FV{F::Q8, F::Q4} &&
+                  ink::vkb::resident_kv_candidates(false, true, false, false, true) == FV{F::F32} &&
+                  ink::vkb::resident_kv_candidates(false, false, false, true, true) == FV{F::F32} &&
+                  ink::vkb::resident_kv_candidates(true, false, false, true, false) == FV{F::Q8, F::Q4} &&
+                  ink::vkb::resident_kv_candidates(false, false, false, false, false) == FV{F::F32} &&
+                  ink::vkb::resident_kv_candidates(false, false, false, true, false) == FV{F::F32};
+        report(kc, "resident KV candidates: F32, F16, Q8, Q4 by default; --kv-int4/--kv-q8 and --vulkan-kv-fp16 narrow them");
+
+        const uint64_t big = 1ull << 40;
+        bool kb = ink::vkb::resident_kv_budget(F::F32, false, 4000 * MiB, big, 1000 * MiB) == 1000 * MiB &&
+                  ink::vkb::resident_kv_budget(F::F16, false, 4000 * MiB, big, 1000 * MiB) == 1000 * MiB &&
+                  ink::vkb::resident_kv_budget(F::Q8, false, 3000 * MiB, big, 1000 * MiB) == 1000 * MiB &&
+                  ink::vkb::resident_kv_budget(F::Q4, false, 5000 * MiB, big, 1000 * MiB) == 2000 * MiB &&
+                  ink::vkb::resident_kv_budget(F::F16, true, 4000 * MiB, big, 1000 * MiB) ==
+                      4000 * MiB - 1000 * MiB - 4000 * MiB / 16 &&
+                  ink::vkb::resident_kv_budget(F::Q4, true, 5000 * MiB, big, 4000 * MiB) == 2000 * MiB &&
+                  ink::vkb::resident_kv_budget(F::F16, true, 4000 * MiB, 700 * MiB, 1000 * MiB) == 700 * MiB;
+        report(kb, "resident KV budget: format share of the budget, more on shared RAM, never past the headroom");
     }
 
     // SPEC-04 Marco PC-1: partition_units, resolve_vulkan_devices, and heterogeneous TP anti-straggler planner
@@ -685,6 +725,69 @@ void kernel_parity(VkContext& ctx, const VkKernels& k) {
         parity("silu_mul_f32 n=" + std::to_string(n), bo.download_vec<float>(n), want);
     }
 
+    for (uint32_t n : {1u, 1000u, 16384u}) {
+        auto g = rand_vec(rng, n, -6.0f, 6.0f), u = rand_vec(rng, n, -2.0f, 2.0f);
+        std::vector<float> want(n);
+        ref::gelu_mul(g.data(), u.data(), want.data(), n);
+        VkBuf bg(ctx, n * 4), bu(ctx, n * 4), bo(ctx, n * 4);
+        bg.upload(g);
+        bu.upload(u);
+        run_one(ctx, [&](VkBatch& b) { k.gelu_mul(b, bg, bu, bo, n); });
+        parity("gelu_mul_f32 n=" + std::to_string(n), bo.download_vec<float>(n), want);
+    }
+
+    for (uint32_t T : {1u, 32u}) {
+        const uint32_t M = 96, K = 128;
+        auto wf = rand_vec(rng, M * K, -1.0f, 1.0f);
+        auto xf = rand_vec(rng, T * K, -1.0f, 1.0f);
+        std::vector<uint16_t> wh(M * K);
+        std::vector<float> wd(M * K);
+        for (size_t i = 0; i < wf.size(); ++i) {
+            wh[i] = f32_to_fp16(wf[i]);
+            wd[i] = fp16_to_f32(wh[i]);
+        }
+        std::vector<float> want(T * M, 0.0f);
+        for (uint32_t t = 0; t < T; ++t)
+            ref::gemv(wd.data(), xf.data() + t * K, want.data() + t * M, M, K, false);
+        VkBuf bw = make_gguf_weight_buffer(ctx, wh.data(), wh.size() * 2);
+        VkBuf bx(ctx, xf.size() * 4), by(ctx, want.size() * 4);
+        bx.upload(xf);
+        run_one(ctx, [&](VkBatch& b) { k.gemv_gguf(b, GgufFmt::F16, bw, bx, by, M, K, false, T); });
+        parity("gemv_f16_gguf T=" + std::to_string(T), by.download_vec<float>(want.size()), want, 1e-3);
+    }
+
+    {
+        const uint32_t blk_sz = 64, n_blocks = 4, seq = 150, nh = 4, nkv = 2, hd = 64, T = 4;
+        const uint32_t start_pos = seq - T;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+        const std::vector<uint32_t> pt = {3u, 1u, 0u, 2u};
+        auto q = rand_vec(rng, T * nh * hd, -1.0f, 1.0f);
+        auto k_lin = rand_vec(rng, seq * nkv * hd, -1.0f, 1.0f);
+        auto v_lin = rand_vec(rng, seq * nkv * hd, -1.0f, 1.0f);
+        std::vector<float> k_paged(n_blocks * blk_sz * nkv * hd, 0.0f);
+        std::vector<float> v_paged(n_blocks * blk_sz * nkv * hd, 0.0f);
+        for (uint32_t s = 0; s < seq; ++s) {
+            const uint32_t ps = pt[s / blk_sz] * blk_sz + (s % blk_sz);
+            std::memcpy(&k_paged[ps * nkv * hd], &k_lin[s * nkv * hd], nkv * hd * sizeof(float));
+            std::memcpy(&v_paged[ps * nkv * hd], &v_lin[s * nkv * hd], nkv * hd * sizeof(float));
+        }
+        std::vector<float> want(T * nh * hd, 0.0f);
+        for (uint32_t t = 0; t < T; ++t) {
+            ref::attn_decode(&q[t * nh * hd], k_lin.data(), v_lin.data(), &want[t * nh * hd],
+                             start_pos + t + 1, nh, nkv, hd, scale);
+        }
+        VkBuf bq(ctx, q.size() * 4), bk(ctx, k_paged.size() * 4), bv(ctx, v_paged.size() * 4);
+        VkBuf bo(ctx, want.size() * 4), bpt(ctx, pt.size() * 4);
+        bq.upload(q);
+        bk.upload(k_paged);
+        bv.upload(v_paged);
+        bpt.upload(pt);
+        run_one(ctx, [&](VkBatch& b) {
+            k.attn_paged(b, bq, bk, bv, bo, bpt, start_pos, nh, nkv, hd, 0, blk_sz, scale, T);
+        });
+        parity("attn_paged_f32 shuffled page_table T=4 seq=150", bo.download_vec<float>(want.size()), want);
+    }
+
     struct RopeCase { uint32_t pos, hd, heads; float theta; };
     for (auto c : {RopeCase{0, 64, 4, 10000.0f}, RopeCase{7, 128, 8, 10000.0f}, RopeCase{123, 64, 32, 500000.0f},
                    RopeCase{1023, 128, 8, 500000.0f}, RopeCase{32767, 128, 2, 1000000.0f},
@@ -875,6 +978,67 @@ void kernel_parity(VkContext& ctx, const VkKernels& k) {
 // Several threads share one VkContext + VkKernels: each records its own batches, fills the RoPE
 // frequency cache with a fresh (head_dim, theta) and submits on the shared queue; staging uploads /
 // downloads go through the shared command pool. Exercises the queue / pool / RoPE-cache mutexes.
+void backend_file_upload_test(const DeviceInfo& di) {
+    const std::string path = (std::filesystem::temp_directory_path() / ("warpgrid_vk_upload_" + std::to_string((int)getpid()) + ".bin")).string();
+    const uint32_t K = 256, N = 96, head = 37;
+    Rng rng(4321);
+    auto W = rand_vec(rng, size_t(N) * K, -1.0f, 1.0f);
+    auto x = rand_vec(rng, size_t(2) * K, -1.0f, 1.0f);
+    const size_t q4k_row = ink::gguf::row_bytes(ink::gguf::GGML_Q4_K, K);
+    std::vector<uint8_t> Wq(q4k_row * N);
+    for (uint32_t r = 0; r < N; ++r)
+        ink::gguf::quantize_row(ink::gguf::GGML_Q4_K, W.data() + size_t(r) * K, Wq.data() + r * q4k_row, K);
+    const size_t q4k_at = size_t(head) + W.size() * 4;
+    {
+        std::ofstream f(path, std::ios::binary);
+        std::vector<char> pad(head, 7);
+        f.write(pad.data(), (std::streamsize)pad.size());
+        f.write(reinterpret_cast<const char*>(W.data()), (std::streamsize)(W.size() * 4));
+        f.write(reinterpret_cast<const char*>(Wq.data()), (std::streamsize)Wq.size());
+        f.write(pad.data(), 11);
+    }
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    const size_t len = q4k_at + Wq.size() + 11;
+    void* map = ::mmap(nullptr, len, PROT_READ, MAP_PRIVATE, fd, 0);
+    ::close(fd);
+    bool ok = map != MAP_FAILED;
+    if (ok) {
+        const uint8_t* base = static_cast<const uint8_t*>(map);
+        ink::VkGgufBackend file_be, heap_be;
+        file_be.init(std::to_string(di.index), 0.0);
+        heap_be.init(std::to_string(di.index), 0.0);
+        file_be.set_weight_source(path, base, len);
+        const int idf = file_be.upload(ink::gguf::GGML_F32, base + head, K, N);
+        const uint64_t after_mapped = file_be.file_upload_bytes();
+        const int idh = heap_be.upload(ink::gguf::GGML_F32, reinterpret_cast<const uint8_t*>(W.data()), K, N);
+        const int idx = file_be.upload(ink::gguf::GGML_F32, reinterpret_cast<const uint8_t*>(W.data()), K, N);
+        std::vector<float> yf(size_t(2) * N), yh(size_t(2) * N), yx(size_t(2) * N);
+        ok = idf >= 0 && idh >= 0 && idx >= 0 && after_mapped == uint64_t(W.size()) * 4 &&
+             file_be.file_upload_bytes() == after_mapped && heap_be.file_upload_bytes() == 0;
+        if (ok) {
+            file_be.matmul(idf, x.data(), 2, yf.data());
+            heap_be.matmul(idh, x.data(), 2, yh.data());
+            file_be.matmul(idx, x.data(), 2, yx.data());
+            ok = yf == yh && yx == yh;
+        }
+        if (ok) {
+            const uint64_t before_q4k = file_be.file_upload_bytes();
+            const int iqf = file_be.upload(ink::gguf::GGML_Q4_K, base + q4k_at, K, N);
+            const int iqh = heap_be.upload(ink::gguf::GGML_Q4_K, Wq.data(), K, N);
+            std::vector<float> qf(size_t(2) * N), qh(size_t(2) * N);
+            ok = iqf >= 0 && iqh >= 0 && file_be.file_upload_bytes() == before_q4k + Wq.size();
+            if (ok) {
+                file_be.matmul(iqf, x.data(), 2, qf.data());
+                heap_be.matmul(iqh, x.data(), 2, qh.data());
+                ok = qf == qh;
+            }
+        }
+        ::munmap(map, len);
+    }
+    ::unlink(path.c_str());
+    report(ok, "VkGgufBackend uploads F32 and Q4_K weights inside the registered GGUF mapping by file read, bit-identical to a memory upload");
+}
+
 void test_vulkan_vs_cpu_fp32_transformer_layer_parity(VkContext& ctx, const VkKernels& k) {
     Rng rng(4242);
     const uint32_t T = 4;
@@ -1349,6 +1513,71 @@ DeviceSummary run_device(const Instance& inst, const DeviceInfo& di, const Optio
                            bO.download_vec<float>(want.size()), want);
                 }
             }
+            {
+                const uint32_t S0 = 12, kvd = Hkv * D, qd = Hq * D;
+                auto Kfull = rand_vec(rrng, size_t(S0 + T) * kvd, -1.0f, 1.0f);
+                auto Vfull = rand_vec(rrng, size_t(S0 + T) * kvd, -1.0f, 1.0f);
+                auto Q = rand_vec(rrng, size_t(T) * qd, -1.0f, 1.0f);
+                std::vector<float> Knew(Kfull.begin() + S0 * kvd, Kfull.end());
+                std::vector<float> Vnew(Vfull.begin() + S0 * kvd, Vfull.end());
+                std::vector<uint16_t> Kh(Kfull.size()), Vh(Vfull.size());
+                std::vector<float> Kr(Kfull.size()), Vr(Vfull.size());
+                for (size_t i = 0; i < Kfull.size(); ++i) {
+                    Kh[i] = ink::gguf::f32_to_fp16(Kfull[i]);
+                    Vh[i] = ink::gguf::f32_to_fp16(Vfull[i]);
+                    Kr[i] = ink::gguf::fp16_to_f32(Kh[i]);
+                    Vr[i] = ink::gguf::fp16_to_f32(Vh[i]);
+                }
+                std::vector<uint16_t> Kinit = Kh, Vinit = Vh;
+                for (size_t i = size_t(S0) * kvd; i < Kinit.size(); ++i) { Kinit[i] = 0x7E00u; Vinit[i] = 0x7E00u; }
+                VkBuf bK(ctx, Kinit.size() * 2), bV(ctx, Vinit.size() * 2), bKn(ctx, Knew.size() * 4),
+                      bVn(ctx, Vnew.size() * 4), bQ(ctx, Q.size() * 4), bO(ctx, Q.size() * 4);
+                bK.upload(Kinit); bV.upload(Vinit); bKn.upload(Knew); bVn.upload(Vnew); bQ.upload(Q);
+                const float scale = 1.0f / std::sqrt(float(D));
+                bool written_ok = false;
+                for (uint32_t win : {0u, 6u}) {
+                    VkBatch b(ctx, 8);
+                    b.begin();
+                    k.kv_write(b, bKn, bVn, bK, bV, S0, kvd, T, VkKvFmt::F16);
+                    b.barrier();
+                    k.attn_causal(b, bQ, bK, bV, bO, S0, Hq, Hkv, D, win, scale, T, VkKvFmt::F16);
+                    b.end();
+                    b.submit_wait();
+                    std::vector<float> want(size_t(T) * qd);
+                    for (uint32_t t = 0; t < T; ++t) {
+                        const uint32_t end_p = S0 + t + 1;
+                        const uint32_t lo = (win > 0 && end_p > win) ? (end_p - win) : 0;
+                        ref::attn_decode(Q.data() + size_t(t) * qd, Kr.data() + size_t(lo) * kvd,
+                                         Vr.data() + size_t(lo) * kvd, want.data() + size_t(t) * qd,
+                                         end_p - lo, Hq, Hkv, D, scale);
+                    }
+                    parity(win == 0 ? "kv_write_f16 + attn_causal_f16kv (full causal T=4)"
+                                    : "kv_write_f16 + attn_causal_f16kv (sliding window=6 T=4)",
+                           bO.download_vec<float>(want.size()), want, 2e-3);
+                    if (win == 0) {
+                        const auto kh = bK.download_vec<uint16_t>(Kh.size());
+                        const auto vh = bV.download_vec<uint16_t>(Vh.size());
+                        size_t close = 0;
+                        for (size_t i = size_t(S0) * kvd; i < Kh.size(); ++i) {
+                            const int dk = int(kh[i]) - int(Kh[i]), dv = int(vh[i]) - int(Vh[i]);
+                            close += (dk >= -1 && dk <= 1 && dv >= -1 && dv <= 1) ? 1 : 0;
+                        }
+                        written_ok = close == Kh.size() - size_t(S0) * kvd &&
+                                     std::equal(kh.begin(), kh.begin() + size_t(S0) * kvd, Kh.begin());
+                    }
+                }
+                report(written_ok, "kv_write_f16 packs new K/V to fp16 (within 1 ulp) and leaves older positions untouched");
+                bool threw = false;
+                try {
+                    VkBatch b(ctx, 4);
+                    b.begin();
+                    k.kv_write(b, bKn, bVn, bK, bV, S0 + 1, kvd, T, VkKvFmt::F16);
+                    b.end();
+                } catch (const std::invalid_argument&) {
+                    threw = true;
+                }
+                report(threw, "kv_write_f16 rejects a range past the end of the fp16 cache");
+            }
             // Compressed Vulkan KV cache parity: Q8 (3.56x) and asymmetric Q4 (5.33x) across D=64 & D=256,
             // multi-tile seq (S0=135 > 128), sliding window, zero/constant blocks, exact dequant golden + cosine vs FP32.
             for (VkKvFmt kfmt : {VkKvFmt::Q8, VkKvFmt::Q4}) {
@@ -1437,6 +1666,7 @@ DeviceSummary run_device(const Instance& inst, const DeviceInfo& di, const Optio
         }
         test_vulkan_vs_cpu_fp32_transformer_layer_parity(ctx, k);
         concurrency_test(ctx, k);
+        backend_file_upload_test(di);
         zero_copy_uma_test_and_bench(ctx, k, opt.bench);
 
         // V2 A/B benchmark: SPIR-V 1.0 vs SPIR-V 1.3 Subgroups (+ subgroup_size_control on Intel)

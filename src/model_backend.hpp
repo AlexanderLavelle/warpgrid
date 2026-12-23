@@ -1,6 +1,7 @@
 #pragma once
 #include "runtime_profile.hpp"
 #include "sampling.hpp"
+#include "vision_preprocess.hpp"
 #include <cstdint>
 #include <random>
 #include <string>
@@ -9,6 +10,7 @@
 namespace ink {
 
 struct ColdMoeMetrics;
+struct CacheStorageMetrics;
 
 class ModelBackend {
 public:
@@ -18,24 +20,39 @@ public:
     int max_blocks_per_seq = 0;
     int num_kv_blocks = 0;
     int num_snapshots = 0;
+    bool prefix_cache_enabled = true;
 
     int draft_k = 0;
     std::string draft_vocab_file;
     std::string dflash2_dir;
+    bool dflash2_tree = false;
+    int dflash2_tree_size = 8;
+    bool mtp_tree = false;
+    int mtp_tree_size = 6;
     std::string dspark_path;
     std::string engram_path;
     int moe_group_thresh = 64;
     bool use_bf16_gemv = true;
     bool use_cuda_graph = true;
     bool profile_stages = false;
+    bool reap_profile_enabled = false;
+    std::string reap_profile_out;
 
     virtual ~ModelBackend() = default;
     virtual void fill_cold_moe_metrics(ColdMoeMetrics&) const {}
+    virtual void fill_cache_storage_metrics(CacheStorageMetrics&) const {}
 
     virtual std::string arch_name() const = 0;
 
     virtual void load(const std::string& model_path, int max_seq = 32768, int max_chunk = 512, int n_slots = 8) = 0;
     virtual void reset_cache(int slot_id = 0) = 0;
+    virtual bool has_vision() const { return false; }
+    virtual DeepSeekVisionPreprocessSpec vision_preprocess_spec() const { return {}; }
+    virtual void prepare_slot_vision(int slot_id, const std::vector<PreprocessedImage>& images,
+                                     const std::vector<int32_t>& prompt_ids, int32_t image_token_id) {
+        (void)slot_id; (void)images; (void)prompt_ids; (void)image_token_id;
+    }
+    virtual void clear_slot_vision(int slot_id) { (void)slot_id; }
     virtual void reset_dspark_cache(int slot_id = 0) { (void)slot_id; }
     virtual void save_prefill_snapshot(int slot_id) { (void)slot_id; }
     virtual void restore_prefill_snapshot(int slot_id) { (void)slot_id; }
@@ -54,6 +71,11 @@ public:
     }
 
     virtual int32_t forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id = 0) = 0;
+    virtual int exact_decoder_suffix_min_rows() const { return 0; }
+    virtual void set_prefill_decoder_suffix(bool encoder_only, int suffix_origin) {
+        (void)encoder_only;
+        (void)suffix_origin;
+    }
 
     virtual void forward_batch_decode_greedy(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
@@ -109,6 +131,11 @@ public:
     virtual int max_batch_verify_tokens() const { return 8; }
     virtual bool has_dspark_confidence() const { return false; }
     virtual bool is_router_pruned() const { return false; }
+    virtual bool supports_reap_profile() const { return false; }
+    virtual std::string dump_reap_profile_tsv(bool reset = false) {
+        (void)reset;
+        return {};
+    }
     struct SlotPrefixCacheInfo {
         bool enabled = false;
         int kv_ring_cap = 0;
@@ -184,6 +211,17 @@ public:
         (void)h_verify_out; (void)h_next_drafts; (void)h_next_probs; (void)slot_id;
         return false;
     }
+    virtual bool forward_verify_commit_draft_sampled(
+        const int32_t* h_verify_in, int T, int start_pos, int next_B,
+        float temp, float top_p, int top_k, uint64_t step_seed,
+        const DraftTokenDist* h_init_q,
+        SpecVerifyResult* h_verify_out, int32_t* h_next_drafts,
+        int slot_id = 0) {
+        (void)h_verify_in; (void)T; (void)start_pos; (void)next_B;
+        (void)temp; (void)top_p; (void)top_k; (void)step_seed;
+        (void)h_init_q; (void)h_verify_out; (void)h_next_drafts; (void)slot_id;
+        return false;
+    }
     virtual bool forward_batch_verify_ragged_commit_draft(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
         const int32_t* h_lens, int B, int next_L,
@@ -243,6 +281,41 @@ public:
     virtual void compact_tree_kv_and_commit_dspark(int slot_id, int anchor_pos, int src_off, int acc_len, int dst_off = 1) {
         (void)slot_id; (void)anchor_pos; (void)src_off; (void)acc_len; (void)dst_off;
     }
+    virtual bool supports_dflash2_tree() const { return false; }
+    virtual bool supports_mtp_tree() const { return false; }
+    virtual bool supports_mtp_sampled_draft() const { return false; }
+    virtual int draft_mtp_tree(int32_t anchor_tok, int anchor_pos, int tree_size,
+                               DFlash2TreeResult* h_out_tree, int slot_id = 0,
+                               const DFlash2SelectParams* sel_params = nullptr) {
+        (void)anchor_tok; (void)anchor_pos; (void)tree_size;
+        (void)h_out_tree; (void)slot_id; (void)sel_params;
+        return 0;
+    }
+    virtual void commit_mtp_tree_path(const int32_t* path_nodes, int emitted, int anchor_pos, int slot_id = 0) {
+        commit_dflash2_tree_path(path_nodes, emitted, anchor_pos, slot_id);
+    }
+    virtual int draft_dflash2_tree(int32_t anchor_tok, int anchor_pos, int num_draft, int tree_size,
+                                   DFlash2TreeResult* h_out_tree, int slot_id = 0,
+                                   const DFlash2SelectParams* sel_params = nullptr) {
+        (void)anchor_tok; (void)anchor_pos; (void)num_draft; (void)tree_size;
+        (void)h_out_tree; (void)slot_id; (void)sel_params;
+        return 0;
+    }
+    virtual void forward_verify_tree_greedy(const DFlash2TreeResult& tree, int start_pos,
+                                            int32_t* h_out_argmax, int slot_id = 0) {
+        (void)tree; (void)start_pos; (void)h_out_argmax; (void)slot_id;
+    }
+    virtual SpecTreeVerifyResult forward_verify_tree_sampled(
+        const DFlash2TreeResult& tree, int start_pos, float temperature, float top_p,
+        std::mt19937& rng, const ThinkingBudgetTracker* think_tracker,
+        int top_k = 0, float min_p = 0.0f, const DryRepetitionTracker* dry_tracker = nullptr, int slot_id = 0) {
+        (void)tree; (void)start_pos; (void)temperature; (void)top_p;
+        (void)rng; (void)think_tracker; (void)top_k; (void)min_p; (void)dry_tracker; (void)slot_id;
+        return {};
+    }
+    virtual void commit_dflash2_tree_path(const int32_t* path_nodes, int emitted, int anchor_pos, int slot_id = 0) {
+        (void)path_nodes; (void)emitted; (void)anchor_pos; (void)slot_id;
+    }
     virtual float calibrate_dspark_prob(int pos_idx, float raw_p) const {
         (void)pos_idx;
         return raw_p;
@@ -260,14 +333,25 @@ public:
 
     virtual void forward_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id = 0) = 0;
 
+    virtual bool supports_tail_sampling() const { return false; }
+
+    virtual int32_t forward_and_sample(
+        const int32_t* h_tokens, int T, int start_pos,
+        float temp, float top_p, int top_k, float min_p,
+        std::mt19937& rng, int slot_id = 0) {
+        std::vector<float> logits;
+        forward_logits(h_tokens, T, start_pos, logits, slot_id);
+        return sample_token(logits, temp, top_p, rng, 0.0f, -1, 0.0f, top_k, min_p);
+    }
+
     virtual bool supports_sampled_verify() const { return false; }
 
     virtual void draft_tokens_sampled(
         int32_t anchor_tok, int anchor_pos, int num_draft,
         float temp, float top_p, std::mt19937& rng,
         int32_t* h_out_drafts, DraftTokenDist* h_out_q = nullptr,
-        float* h_out_probs = nullptr, int slot_id = 0) {
-        (void)temp; (void)top_p; (void)rng;
+        float* h_out_probs = nullptr, int slot_id = 0, int top_k = 0) {
+        (void)temp; (void)top_p; (void)rng; (void)top_k;
         draft_tokens(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id);
         if (h_out_q) {
             for (int i = 0; i < num_draft; ++i) {
@@ -287,7 +371,7 @@ public:
         const int32_t* slots, int S, int num_draft,
         const float* temps, const float* top_ps, std::mt19937* const* rngs,
         int32_t* h_out_drafts, DraftTokenDist* h_out_q = nullptr,
-        float* h_out_probs = nullptr) {
+        float* h_out_probs = nullptr, const int* top_ks = nullptr) {
         for (int s = 0; s < S; ++s) {
             draft_tokens_sampled(
                 anchor_toks[s], anchor_pos[s], num_draft,
@@ -295,7 +379,7 @@ public:
                 h_out_drafts + s * num_draft,
                 h_out_q ? (h_out_q + s * num_draft) : nullptr,
                 h_out_probs ? (h_out_probs + s * num_draft) : nullptr,
-                slots[s]);
+                slots[s], top_ks ? top_ks[s] : 0);
         }
     }
 
@@ -303,19 +387,19 @@ public:
         const int32_t* h_tokens, int T, int start_pos,
         float temp, float top_p, std::mt19937& rng,
         const std::vector<std::vector<std::pair<double, int32_t>>>* draft_dists = nullptr,
-        int slot_id = 0) {
+        int slot_id = 0, int top_k = 0) {
         (void)draft_dists;
         SpecVerifyResult res{};
         if (T <= 0) return res;
         std::vector<float> logits;
         if (T == 1) {
             forward_logits(h_tokens, 1, start_pos, logits, slot_id);
-            res.next_token = (temp > 0.0f) ? sample_token(logits, temp, top_p, rng) : argmax_token(logits.data(), (int)logits.size());
+            res.next_token = (temp > 0.0f) ? sample_token(logits, temp, top_p, rng, 0.0f, -1, 0.0f, top_k) : argmax_token(logits.data(), (int)logits.size());
             return res;
         }
         for (int i = 0; i < T - 1; ++i) {
             forward_logits(h_tokens + i, 1, start_pos + i, logits, slot_id);
-            int32_t tok = (temp > 0.0f) ? sample_token(logits, temp, top_p, rng) : argmax_token(logits.data(), (int)logits.size());
+            int32_t tok = (temp > 0.0f) ? sample_token(logits, temp, top_p, rng, 0.0f, -1, 0.0f, top_k) : argmax_token(logits.data(), (int)logits.size());
             if (tok == h_tokens[i + 1]) {
                 ++res.accepted;
             } else {
@@ -324,7 +408,7 @@ public:
             }
         }
         forward_logits(h_tokens + T - 1, 1, start_pos + T - 1, logits, slot_id);
-        res.next_token = (temp > 0.0f) ? sample_token(logits, temp, top_p, rng) : argmax_token(logits.data(), (int)logits.size());
+        res.next_token = (temp > 0.0f) ? sample_token(logits, temp, top_p, rng, 0.0f, -1, 0.0f, top_k) : argmax_token(logits.data(), (int)logits.size());
         return res;
     }
 
@@ -333,25 +417,27 @@ public:
         int B, int L,
         const float* temps, const float* top_ps, std::mt19937* const* rngs,
         const std::vector<std::vector<std::pair<double, int32_t>>>* const* draft_dists,
-        SpecVerifyResult* h_out_results) {
+        SpecVerifyResult* h_out_results, const int* top_ks = nullptr) {
         for (int b = 0; b < B; ++b) {
             h_out_results[b] = forward_verify_sampled(
                 h_tokens + b * L, L, h_positions[b],
                 temps ? temps[b] : 0.0f, top_ps ? top_ps[b] : 1.0f, *rngs[b],
-                draft_dists ? draft_dists[b] : nullptr, h_slots[b]);
+                draft_dists ? draft_dists[b] : nullptr, h_slots[b],
+                top_ks ? top_ks[b] : 0);
         }
     }
 
     virtual void forward_batch_decode_sampled(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
         int B, const float* temps, const float* top_ps, std::mt19937* const* rngs,
-        int32_t* h_out_tokens) {
+        int32_t* h_out_tokens, const int* top_ks = nullptr) {
         std::vector<float> logits;
         for (int b = 0; b < B; ++b) {
             forward_logits(h_tokens + b, 1, h_positions[b], logits, h_slots[b]);
             float t = temps ? temps[b] : 0.0f;
             float p = top_ps ? top_ps[b] : 1.0f;
-            h_out_tokens[b] = (t > 0.0f) ? sample_token(logits, t, p, *rngs[b])
+            int k = top_ks ? top_ks[b] : 0;
+            h_out_tokens[b] = (t > 0.0f) ? sample_token(logits, t, p, *rngs[b], 0.0f, -1, 0.0f, k)
                                          : argmax_token(logits.data(), (int)logits.size());
         }
     }

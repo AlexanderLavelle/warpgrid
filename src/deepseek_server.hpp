@@ -1,8 +1,13 @@
 #pragma once
+#include "csa2_paged_pool.hpp"
+#include "elastic_decode.hpp"
 #include "http_server_common.hpp"
+#include "dsml_stream.hpp"
+#include "json_schema_grammar.hpp"
 #include "model_backend.hpp"
 #include "prefix_cache.hpp"
 #include "ssd_prefix_cache.hpp"
+#include "vision_preprocess.hpp"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -14,6 +19,7 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace ink {
@@ -68,15 +74,27 @@ class DeepSeekOpenAIServer : public HttpServerBase {
     ModelBackend& model_;
     Tokenizer& tok_;
     DeepSeekSsdSlotCache* ssd_cache_ = nullptr;
+    float default_temp_ = 1.0f;
+    int default_top_k_ = kDefaultTopK;
+    int default_thinking_budget_ = 0;
+    int default_reserve_answer_tokens_ = 0;
+    mutable std::once_flag json_vocab_once_;
+    JsonSchemaVocabIndex json_vocab_index_;
 
     struct RequestState : public RequestChannel {
         uint64_t req_id = 0;
         std::vector<int32_t> prompt_ids;
+        std::vector<PreprocessedImage> images;
         int max_tokens = 512;
         float temperature = 0.0f;
         float top_p = 1.0f;
+        int top_k = kDefaultTopK;
         uint32_t seed = 42;
         std::mt19937 rng{42};
+        ThinkingBudgetTracker think_tracker;
+        std::unique_ptr<JsonSchemaMatcher> grammar;
+        bool grammar_active() const { return grammar && grammar->is_active(); }
+        bool grammar_constraining() const { return grammar && grammar->is_constraining(); }
         std::chrono::steady_clock::time_point t_start{};
         uint64_t start_unix_ns = 0;
 
@@ -90,14 +108,17 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         bool prefill_done = false;
         bool can_commit_ds = false;
         bool reuse_dspark_cache = false;
+        bool in_place_hit = false;
         int cp_shared = 0;
         int cp_end = 0;
         int cp_ssd = 0;
         int generated = 0;
         int32_t last_tok = 0;
         bool dspark_ready = false;
+        int decoder_suffix_origin = 0;
         int dyn_k = 3;
         float spec_ema = 2.5f;
+        ElasticDecodeController elastic_ctrl;
         std::atomic<int> spec_steps{0};
         std::atomic<int> spec_drafted{0};
         std::atomic<int> spec_accepted{0};
@@ -111,46 +132,10 @@ class DeepSeekOpenAIServer : public HttpServerBase {
     bool ssd_profile_dirty_ = false;
     std::thread worker_;
 
-    static int32_t sample_token(const std::vector<float>& logits, float temp, float top_p, std::mt19937& rng) {
-        if (temp <= 0.0f) {
-            int32_t best = 0;
-            float bv = logits[0];
-            for (size_t i = 1; i < logits.size(); ++i) {
-                if (logits[i] > bv) { bv = logits[i]; best = (int32_t)i; }
-            }
-            return best;
-        }
-        float inv_t = 1.0f / temp;
-        float max_l = logits[0];
-        for (float v : logits) if (v > max_l) max_l = v;
-        std::vector<std::pair<float, int32_t>> probs;
-        probs.reserve(logits.size());
-        double sum = 0.0;
-        for (size_t i = 0; i < logits.size(); ++i) {
-            float p = std::exp((logits[i] - max_l) * inv_t);
-            sum += p;
-            if (p > 1e-7f) probs.push_back({p, (int32_t)i});
-        }
-        if (top_p < 1.0f) {
-            std::sort(probs.begin(), probs.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-            double cum = 0.0;
-            size_t cut = probs.size();
-            for (size_t i = 0; i < probs.size(); ++i) {
-                cum += probs[i].first / sum;
-                if (cum >= top_p) { cut = i + 1; break; }
-            }
-            probs.resize(cut);
-            sum = 0.0;
-            for (const auto& p : probs) sum += p.first;
-        }
-        std::uniform_real_distribution<double> dist(0.0, sum);
-        double r = dist(rng);
-        double acc = 0.0;
-        for (const auto& p : probs) {
-            acc += p.first;
-            if (acc >= r) return p.second;
-        }
-        return probs.empty() ? 0 : probs.back().second;
+    static int32_t sample_token(const std::vector<float>& logits, float temp, float top_p,
+                                std::mt19937& rng, int top_k = 0,
+                                int32_t bias_tok = -1, float bias_val = 0.0f) {
+        return ink::sample_token(logits, temp, top_p, rng, 0.0f, bias_tok, bias_val, top_k);
     }
 
     void worker_loop() {
@@ -165,8 +150,17 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         int max_slots = model_.max_slots;
         std::vector<bool> slot_used(max_slots, false);
         std::vector<bool> slot_dspark_valid(max_slots, false);
+        std::vector<int> slot_dspark_start(max_slots, -1);
         std::vector<int> slot_dspark_written(max_slots, 0);
         std::vector<std::vector<int32_t>> slot_blocks(max_slots);
+        std::vector<NgramSuffixDrafter> ngram_drafters((size_t)max_slots);
+        const char* env_hybrid_suffix = std::getenv("WARPGRID_DS_HYBRID_SUFFIX");
+        const bool hybrid_suffix_enabled = !(env_hybrid_suffix && env_hybrid_suffix[0] == '0' && env_hybrid_suffix[1] == '\0');
+        for (int s = 0; s < max_slots; ++s) {
+            ngram_drafters[(size_t)s].set_min_order(3);
+            ngram_drafters[(size_t)s].set_thinking_tokens(tok_.thinking_id, tok_.thinking_end_id);
+            if (tok_.vocab_size() > 0) ngram_drafters[(size_t)s].set_vocab_size(tok_.vocab_size());
+        }
         RadixPrefixCache prefix_cache;
         prefix_cache.init(model_.num_kv_blocks, model_.num_snapshots);
         ModelBackend::SlotPrefixCacheInfo slot_pc_info = model_.slot_prefix_cache_info();
@@ -177,11 +171,76 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         }
         std::vector<float> logits;
 
-        auto ensure_blocks = [&](int sid, int end_pos) -> bool {
-            int needed = (end_pos + kKvBlockSize - 1) / kKvBlockSize;
+        auto ensure_blocks = [&](int sid, int end_pos, bool* out_preempted = nullptr) -> bool {
+            int padded_pos = (!slot_pc_info.enabled && model_.max_seq_len > 0)
+                ? std::min(model_.max_seq_len, end_pos + 32)
+                : end_pos;
+            int needed = (padded_pos + kKvBlockSize - 1) / kKvBlockSize;
             if ((int)slot_blocks[sid].size() >= needed) return true;
             while ((int)slot_blocks[sid].size() < needed) {
                 int32_t blk = prefix_cache.alloc_block();
+                if (blk < 0 && !slot_pc_info.enabled) {
+                    size_t req_idx = active.size();
+                    for (size_t k = 0; k < active.size(); ++k) {
+                        if (active[k] && active[k]->slot_id == sid) { req_idx = k; break; }
+                    }
+                    int victim_idx = -1;
+                    for (int pass = 0; pass < 2 && victim_idx < 0; ++pass) {
+                        for (size_t i = active.size(); i-- > 0;) {
+                            if (i <= req_idx) break;
+                            const auto& cand = active[i];
+                            if (!cand || cand->slot_id == sid || cand->slot_id < 0) continue;
+                            if (pass == 0 && (cand->prefill_done || cand->generated > 0)) continue;
+                            if (pass == 1 && cand->generated > 0) continue;
+                            victim_idx = (int)i;
+                            break;
+                        }
+                    }
+                    if (victim_idx >= 0) {
+                        auto victim = active[(size_t)victim_idx];
+                        int vsid = victim->slot_id;
+                        int min_suf = model_.exact_decoder_suffix_min_rows();
+                        bool dec_ok = (victim->decoder_suffix_origin <= 0) ||
+                                      (victim->pos >= victim->decoder_suffix_origin + min_suf);
+                        if (dec_ok && ssd_cache_ != nullptr && ssd_cache_->enabled() && model_.supports_slot_state_spill() &&
+                            victim->pos >= 1024 && victim->pos <= (int)victim->prompt_ids.size()) {
+                            std::vector<int32_t> vtoks(victim->prompt_ids.begin(), victim->prompt_ids.begin() + victim->pos);
+                            if (!ssd_cache_->has_exact_snapshot(vtoks)) {
+                                std::vector<uint8_t> payload;
+                                if (model_.export_slot_state(vsid, victim->pos, payload)) {
+                                    ssd_cache_->save(vtoks, payload);
+                                    fprintf(stderr, "[warpgrid-ssd] pool-pressure spilled slot %d: %d tokens (%.1f MiB)\n",
+                                            vsid, victim->pos, (double)payload.size() / (1024.0 * 1024.0));
+                                }
+                            }
+                        }
+                        if (victim->hit_snap_id >= 0) {
+                            prefix_cache.release_snapshot_pin(victim->hit_snap_id);
+                            victim->hit_snap_id = -1;
+                        }
+                        prefix_cache.release_slot_blocks(slot_blocks[vsid]);
+                        slot_used[vsid] = false;
+                        slot_dspark_valid[vsid] = false;
+                        slot_dspark_start[vsid] = -1;
+                        slot_dspark_written[vsid] = 0;
+                        metrics_.clear_slot(vsid);
+                        victim->slot_id = -1;
+                        victim->pos = 0;
+                        victim->cached_tokens = 0;
+                        victim->prefill_initialized = false;
+                        victim->prefill_done = false;
+                        victim->dspark_ready = false;
+                        victim->decoder_suffix_origin = 0;
+                        active.erase(active.begin() + victim_idx);
+                        if (out_preempted) *out_preempted = true;
+                        {
+                            std::lock_guard<std::mutex> lk(sched_mu_);
+                            pending_.push_front(std::move(victim));
+                        }
+                        metrics_.on_enqueue();
+                        blk = prefix_cache.alloc_block();
+                    }
+                }
                 if (blk < 0) return false;
                 slot_blocks[sid].push_back(blk);
             }
@@ -230,7 +289,21 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             }
         };
         publish_runtime_profile();
+        {
+            CacheStorageMetrics cache_storage;
+            model_.fill_cache_storage_metrics(cache_storage);
+            if (cache_storage.available) metrics_.update_cache_storage_metrics(cache_storage);
+        }
         publish_kv_usage();
+
+        auto ensure_elastic_ctrl = [&](const std::shared_ptr<RequestState>& r) {
+            if (!r->elastic_ctrl.configured()) {
+                r->elastic_ctrl.configure(
+                    model_.draft_k,
+                    elastic_policy_for(ElasticModelFamily::DeepSeekV41, !model_.dflash2_dir.empty()));
+                r->dyn_k = r->elastic_ctrl.current_solo_k();
+            }
+        };
 
         auto publish_slot = [&](const std::shared_ptr<RequestState>& r) {
             SlotTelemetry st;
@@ -241,6 +314,8 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             st.cached_tokens = r->cached_tokens;
             st.generated = r->generated;
             st.dflash2_active = r->dspark_ready && !model_.dflash2_dir.empty();
+            st.elastic_mode = elastic_decode_mode_name(r->elastic_ctrl.last_mode());
+            st.elastic_k = r->elastic_ctrl.last_planned_k();
             st.temperature = r->temperature;
             metrics_.update_slot(st);
             publish_kv_usage();
@@ -267,6 +342,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             if (sid >= 0 && sid < max_slots &&
                 (!err.empty() || slot_dspark_written[sid] != r->pos)) {
                 slot_dspark_valid[sid] = false;
+                slot_dspark_start[sid] = -1;
             }
             r->mark_done(err, status, type, code);
             if (sid >= 0 && sid < max_slots) {
@@ -299,7 +375,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         static constexpr int kSsdMinSpillTokens = 1024;
         static constexpr int kSsdMinGainTokens = 512;
         const bool ssd_spill_enabled = (ssd_cache_ != nullptr && ssd_cache_->enabled() &&
-                                        slot_pc_info.enabled && model_.supports_slot_state_spill());
+                                        model_.supports_slot_state_spill());
 
         size_t last_published_ssd_entries = ssd_spill_enabled ? ssd_cache_->entry_count() : 0;
         auto maybe_refresh_ssd_profile = [&]() {
@@ -311,17 +387,10 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             }
         };
 
-        auto try_spill_slot = [&](int sid, bool sync = false) {
+        auto try_spill_slot_tokens = [&](int sid, const std::vector<int32_t>& toks, bool sync = false) {
             if (!ssd_spill_enabled || sid < 0 || sid >= max_slots) return;
-            const auto& toks = slot_pc.slot_tokens(sid);
             int valid_len = (int)toks.size();
             if (valid_len < kSsdMinSpillTokens) return;
-            int mw = slot_pc.slot_max_written(sid);
-            if (slot_pc_info.sliding_window > 0 && slot_pc_info.kv_ring_cap > 0 &&
-                mw > slot_pc_info.kv_ring_cap &&
-                (mw - valid_len) > (slot_pc_info.kv_ring_cap - slot_pc_info.sliding_window)) {
-                return;
-            }
             if (ssd_cache_->has_exact_snapshot(toks)) return;
             auto t0 = std::chrono::steady_clock::now();
             std::vector<uint8_t> payload;
@@ -359,6 +428,38 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             if (!queued) {
                 fprintf(stderr, "[warpgrid-ssd] skipped async spill for slot %d: %d tokens (%.1f MiB) (queue full or duplicate)\n",
                         sid, valid_len, payload_mib);
+            }
+        };
+
+        auto try_spill_slot = [&](int sid, bool sync = false) {
+            if (!ssd_spill_enabled || sid < 0 || sid >= max_slots) return;
+            if (slot_pc_info.enabled) {
+                const auto& toks = slot_pc.slot_tokens(sid);
+                int valid_len = (int)toks.size();
+                if (valid_len < kSsdMinSpillTokens) return;
+                int mw = slot_pc.slot_max_written(sid);
+                if (slot_pc_info.sliding_window > 0 && slot_pc_info.kv_ring_cap > 0 &&
+                    mw > slot_pc_info.kv_ring_cap &&
+                    (mw - valid_len) > (slot_pc_info.kv_ring_cap - slot_pc_info.sliding_window)) {
+                    return;
+                }
+                if (!slot_pc.slot_swa_complete(sid, valid_len)) {
+                    return;
+                }
+                try_spill_slot_tokens(sid, toks, sync);
+                return;
+            }
+            int min_suf = model_.exact_decoder_suffix_min_rows();
+            for (const auto& ar : active) {
+                if (ar && ar->slot_id == sid && ar->pos >= kSsdMinSpillTokens &&
+                    ar->pos <= (int)ar->prompt_ids.size()) {
+                    if (ar->decoder_suffix_origin > 0 && ar->pos < ar->decoder_suffix_origin + min_suf) {
+                        return;
+                    }
+                    std::vector<int32_t> toks(ar->prompt_ids.begin(), ar->prompt_ids.begin() + ar->pos);
+                    try_spill_slot_tokens(sid, toks, sync);
+                    return;
+                }
             }
         };
 
@@ -401,6 +502,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             release_slot(0);
             if (slot_pc_info.enabled) slot_pc.clear_slot(0);
             slot_dspark_valid[0] = false;
+            slot_dspark_start[0] = -1;
             slot_dspark_written[0] = 0;
             double wu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_wu0).count();
             fprintf(stderr, "[server] warmed up & captured decode/spec CUDA graphs (T=1..%d, draft B=%d) in %.1f ms\n",
@@ -421,7 +523,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             int accepted = 0;
             int sib_wins = 0;
             void reset() { *this = SpecTimingAccum{}; }
-        } c1_timing;
+        } c1_timing, c1_sampled_timing;
         const void* c1_cached_req = nullptr;
         int c1_cached_pos = -1;
         int c1_cached_B = 0;
@@ -429,6 +531,18 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         float c1_cached_probs[kMaxDraftTokens] = {};
         int32_t c1_cached_sib_drafts[3][3] = {};
         float c1_cached_sib_probs[5] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+        const void* c1_sampled_cached_req = nullptr;
+        int c1_sampled_cached_pos = -1;
+        int c1_sampled_cached_B = 0;
+        float c1_sampled_cached_temp = 0.0f;
+        float c1_sampled_cached_top_p = 1.0f;
+        int c1_sampled_cached_top_k = 0;
+        int32_t c1_sampled_cached_drafts[kMaxDraftTokens] = {};
+        auto invalidate_c1_sampled_cache = [&]() {
+            c1_sampled_cached_req = nullptr;
+            c1_sampled_cached_pos = -1;
+            c1_sampled_cached_B = 0;
+        };
         int batch_cached_B = 0;
         int batch_cached_L = 0;
         const void* batch_cached_reqs[kMaxBatchSlots] = {};
@@ -542,7 +656,11 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                             hit = (ssd_hit >= kSsdMinSpillTokens && ssd_hit >= live_hit + kSsdMinGainTokens)
                                 ? ssd_hit : live_hit;
                         } else {
-                            hit = prefix_cache.peek_prefix_hit(pending_[i]->prompt_ids);
+                            int vram_hit = prefix_cache.peek_prefix_hit(pending_[i]->prompt_ids);
+                            int ssd_hit = ssd_spill_enabled
+                                ? ssd_cache_->peek_best_match(pending_[i]->prompt_ids, kSsdMinSpillTokens) : 0;
+                            hit = (ssd_hit >= kSsdMinSpillTokens && ssd_hit >= vram_hit + kSsdMinGainTokens)
+                                ? ssd_hit : vram_hit;
                         }
                         int rem = (int)pending_[i]->prompt_ids.size() - hit;
                         if (rem < best_rem) {
@@ -569,12 +687,16 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     admitting_req = req;
                     pending_.erase(pending_.begin() + (ptrdiff_t)best_idx);
                     if (slot_pc_info.enabled) {
-                        SlotPrefixSelection sel = slot_pc.select_slot(
-                            req->prompt_ids, slot_used, model_.max_dspark_slots(),
-                            model_.draft_k > 0 && (req->temperature <= 0.0f || model_.supports_sampled_verify()),
-                            &slot_dspark_valid, &slot_dspark_written);
-                        int ssd_hit = ssd_spill_enabled
-                            ? ssd_cache_->peek_best_match(req->prompt_ids, kSsdMinSpillTokens) : 0;
+                        SlotPrefixSelection sel{};
+                        int ssd_hit = 0;
+                        if (req->images.empty()) {
+                            sel = slot_pc.select_slot(
+                                req->prompt_ids, slot_used, model_.max_dspark_slots(),
+                                model_.draft_k > 0 && (req->temperature <= 0.0f || model_.supports_sampled_verify()),
+                                &slot_dspark_valid, &slot_dspark_written);
+                            ssd_hit = ssd_spill_enabled
+                                ? ssd_cache_->peek_best_match(req->prompt_ids, kSsdMinSpillTokens) : 0;
+                        }
                         bool restored_ssd = false;
                         int sid = (sel.slot_id >= 0) ? sel.slot_id : first_free;
                         int hit_tokens = sel.hit_tokens;
@@ -598,6 +720,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                                 restored_ssd = true;
                                 reuse_dspark = false;
                                 slot_dspark_valid[sid] = false;
+                                slot_dspark_start[sid] = -1;
                                 slot_dspark_written[sid] = 0;
                                 double imp_ms = std::chrono::duration<double, std::milli>(
                                     std::chrono::steady_clock::now() - t_imp0).count();
@@ -628,19 +751,77 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         req->slot_id = sid;
                         req->cached_tokens = hit_tokens;
                         req->reuse_dspark_cache = reuse_dspark;
+                        req->in_place_hit = (hit_tokens > 0 && !restored_ssd);
                         req->hit_snap_id = -1;
                         req->shared_checkpoint_pos = 0;
                     } else {
-                        PrefixMatch match = prefix_cache.acquire_prefix(req->prompt_ids);
-                        slot_used[first_free] = true;
-                        slot_blocks[first_free] = std::move(match.phys_blocks);
-                        req->slot_id = first_free;
-                        req->cached_tokens = match.hit_tokens;
-                        req->hit_snap_id = match.snap_id;
-                        req->shared_checkpoint_pos = (model_.num_snapshots > 0) ? shared_lcp : 0;
-                        if (!slot_blocks[first_free].empty()) {
-                            model_.set_slot_block_table(first_free, slot_blocks[first_free].data(),
-                                                        (int)slot_blocks[first_free].size());
+                        int vram_hit = req->images.empty() ? prefix_cache.peek_prefix_hit(req->prompt_ids) : 0;
+                        int ssd_hit = (ssd_spill_enabled && req->images.empty())
+                            ? ssd_cache_->peek_best_match(req->prompt_ids, kSsdMinSpillTokens) : 0;
+                        bool restored_ssd = false;
+                        if (ssd_spill_enabled && ssd_hit >= kSsdMinSpillTokens &&
+                            ssd_hit >= vram_hit + kSsdMinGainTokens) {
+                            lk.unlock();
+                            auto t_imp0 = std::chrono::steady_clock::now();
+                            std::vector<int32_t> snap_toks;
+                            std::vector<uint8_t> snap_payload;
+                            if (ssd_cache_->load_best_match(req->prompt_ids, snap_toks, snap_payload, kSsdMinSpillTokens) &&
+                                !snap_toks.empty() && snap_toks.size() < req->prompt_ids.size() &&
+                                ensure_blocks(first_free, (int)snap_toks.size()) &&
+                                model_.import_slot_state(first_free, (int)snap_toks.size(), snap_payload)) {
+                                slot_used[first_free] = true;
+                                req->slot_id = first_free;
+                                req->cached_tokens = (int)snap_toks.size();
+                                req->hit_snap_id = -1;
+                                req->shared_checkpoint_pos = (model_.num_snapshots > 0 && shared_lcp > req->cached_tokens) ? shared_lcp : 0;
+                                slot_dspark_valid[first_free] = false;
+                                slot_dspark_start[first_free] = -1;
+                                slot_dspark_written[first_free] = 0;
+                                if (model_.num_snapshots > 0 &&
+                                    snap_toks.size() >= (size_t)kKvBlockSize &&
+                                    (snap_toks.size() % (size_t)kKvBlockSize) == 0u) {
+                                    int32_t snap_sid = prefix_cache.alloc_snapshot();
+                                    if (snap_sid >= 0) model_.save_boundary_snapshot(first_free, snap_sid);
+                                    prefix_cache.publish_prefix(snap_toks, (int)snap_toks.size() / kKvBlockSize,
+                                                                slot_blocks[first_free], snap_sid);
+                                    model_.set_slot_block_table(first_free, slot_blocks[first_free].data(),
+                                                                (int)slot_blocks[first_free].size());
+                                }
+                                restored_ssd = true;
+                                double imp_ms = std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - t_imp0).count();
+                                fprintf(stderr, "[warpgrid-ssd] restored paged slot %d: %d/%zu tokens (%.1f MiB) in %.1f ms\n",
+                                        first_free, req->cached_tokens, req->prompt_ids.size(),
+                                        (double)snap_payload.size() / (1024.0 * 1024.0), imp_ms);
+                            } else {
+                                prefix_cache.release_slot_blocks(slot_blocks[first_free]);
+                            }
+                            lk.lock();
+                        }
+                        if (req->cancelled.load(std::memory_order_relaxed)) {
+                            if (restored_ssd) {
+                                release_slot(first_free);
+                            }
+                            admitting_req.reset();
+                            metrics_.on_dequeue();
+                            req->mark_done();
+                            continue;
+                        }
+                        if (!restored_ssd) {
+                            PrefixMatch match{};
+                            if (req->images.empty()) {
+                                match = prefix_cache.acquire_prefix(req->prompt_ids);
+                            }
+                            slot_used[first_free] = true;
+                            slot_blocks[first_free] = std::move(match.phys_blocks);
+                            req->slot_id = first_free;
+                            req->cached_tokens = match.hit_tokens;
+                            req->hit_snap_id = match.snap_id;
+                            req->shared_checkpoint_pos = (model_.num_snapshots > 0) ? shared_lcp : 0;
+                            if (!slot_blocks[first_free].empty()) {
+                                model_.set_slot_block_table(first_free, slot_blocks[first_free].data(),
+                                                            (int)slot_blocks[first_free].size());
+                            }
                         }
                     }
                     active.push_back(req);
@@ -663,6 +844,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             int chunk = has_active_decoders ? std::min(model_.max_batch_tokens, kShortPrefillWorkMaxTokens) : model_.max_batch_tokens;
             bool did_heavy_chunk = false;
             bool defer_heavy_for_ttft = false;
+            bool pool_blocked_admission = false;
             for (const auto& r : active) {
                 if (r->prefill_done && r->generated < 4) { defer_heavy_for_ttft = true; break; }
             }
@@ -671,7 +853,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             // 2a. Initialize any newly admitted prefilling requests, then batch-prefill
             //     concurrent short greedy prompts in one shared dense+MoE forward pass.
             for (size_t idx = 0; idx < active.size(); ) {
-                auto& r = active[idx];
+                auto r = active[idx];
                 if (r->prefill_done || r->prefill_initialized) { ++idx; continue; }
                 if (r->cancelled.load(std::memory_order_relaxed)) {
                     finish_active_at(idx);
@@ -689,16 +871,59 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 if (r->cached_tokens == 0 && model_.in_place_prefix_cache()) {
                     prefix_cache.init(model_.num_kv_blocks, model_.num_snapshots);
                 }
-                if (!ensure_blocks(r->slot_id, plen)) {
-                    finish_active_at(idx, "KV cache block pool exhausted",
+                bool preempted_init = false;
+                if (!ensure_blocks(r->slot_id, plen, &preempted_init)) {
+                    size_t cur_idx = idx;
+                    if (preempted_init) {
+                        for (size_t j = 0; j < active.size(); ++j) {
+                            if (active[j] == r) { cur_idx = j; break; }
+                        }
+                    }
+                    if (!slot_pc_info.enabled && active.size() > 1) {
+                        int dsid = r->slot_id;
+                        if (r->hit_snap_id >= 0) {
+                            prefix_cache.release_snapshot_pin(r->hit_snap_id);
+                            r->hit_snap_id = -1;
+                        }
+                        prefix_cache.release_slot_blocks(slot_blocks[dsid]);
+                        slot_used[dsid] = false;
+                        slot_dspark_valid[dsid] = false;
+                        slot_dspark_start[dsid] = -1;
+                        slot_dspark_written[dsid] = 0;
+                        metrics_.clear_slot(dsid);
+                        r->slot_id = -1;
+                        r->pos = 0;
+                        r->cached_tokens = 0;
+                        r->prefill_initialized = false;
+                        r->prefill_done = false;
+                        r->dspark_ready = false;
+                        r->decoder_suffix_origin = 0;
+                        auto deferred = active[cur_idx];
+                        active.erase(active.begin() + (ptrdiff_t)cur_idx);
+                        {
+                            std::lock_guard<std::mutex> lk(sched_mu_);
+                            pending_.push_back(std::move(deferred));
+                        }
+                        metrics_.on_enqueue();
+                        pool_blocked_admission = true;
+                        break;
+                    }
+                    finish_active_at(cur_idx, "KV cache block pool exhausted",
                                      503, "server_error", "kv_cache_exhausted");
+                    if (preempted_init) break;
                     continue;
+                }
+                if (preempted_init) {
+                    for (size_t j = 0; j < active.size(); ++j) {
+                        if (active[j] == r) { idx = j; break; }
+                    }
                 }
                 invalidate_batch_draft_cache();
                 if (r->slot_id == 0) {
                     c1_cached_B = 0;
                     c1_cached_req = nullptr;
                     c1_cached_pos = -1;
+                    invalidate_c1_sampled_cache();
                 }
                 r->can_commit_ds = false;
                 if (slot_pc_info.enabled) {
@@ -707,23 +932,34 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         r->pos = r->cached_tokens;
                         if (r->slot_id < model_.max_dspark_slots() && model_.draft_k > 0 &&
                             (r->temperature <= 0.0f || model_.supports_sampled_verify())) {
-                            if (r->reuse_dspark_cache && slot_dspark_valid[r->slot_id] &&
-                                slot_dspark_written[r->slot_id] == r->cached_tokens) {
+                            int ds_swa = slot_pc_info.dspark_swa;
+                            int ds_cap = ds_swa;
+                            if ((r->reuse_dspark_cache || r->in_place_hit) && slot_dspark_valid[r->slot_id] &&
+                                can_resume_dspark_in_place(slot_dspark_start[r->slot_id], slot_dspark_written[r->slot_id],
+                                                           r->cached_tokens, plen, ds_swa, ds_cap)) {
+                                if (ds_swa > 0 && slot_dspark_written[r->slot_id] > r->cached_tokens &&
+                                    slot_dspark_written[r->slot_id] > ds_cap) {
+                                    slot_dspark_start[r->slot_id] = -1;
+                                }
+                                slot_dspark_written[r->slot_id] = r->cached_tokens;
                                 r->can_commit_ds = true;
                             } else {
                                 model_.reset_dspark_cache(r->slot_id);
                                 slot_dspark_valid[r->slot_id] = false;
+                                slot_dspark_start[r->slot_id] = -1;
                                 slot_dspark_written[r->slot_id] = r->cached_tokens;
                                 r->can_commit_ds = true;
                             }
                         } else {
                             slot_dspark_valid[r->slot_id] = false;
+                            slot_dspark_start[r->slot_id] = -1;
                             slot_dspark_written[r->slot_id] = 0;
                         }
                     } else {
                         model_.reset_cache(r->slot_id);
                         r->pos = 0;
                         slot_dspark_valid[r->slot_id] = false;
+                        slot_dspark_start[r->slot_id] = -1;
                         slot_dspark_written[r->slot_id] = 0;
                         if (r->slot_id < model_.max_dspark_slots() && model_.draft_k > 0) {
                             r->can_commit_ds = true;
@@ -731,29 +967,50 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     }
                 } else {
                     if (r->cached_tokens > 0) {
-                        model_.restore_boundary_snapshot(r->slot_id, r->hit_snap_id);
-                        prefix_cache.release_snapshot_pin(r->hit_snap_id);
-                        r->hit_snap_id = -1;
+                        if (r->hit_snap_id >= 0) {
+                            model_.restore_boundary_snapshot(r->slot_id, r->hit_snap_id);
+                            prefix_cache.release_snapshot_pin(r->hit_snap_id);
+                            r->hit_snap_id = -1;
+                        }
                         slot_dspark_valid[r->slot_id] = false;
+                        slot_dspark_start[r->slot_id] = -1;
                         r->pos = r->cached_tokens;
+                        if (r->slot_id < model_.max_dspark_slots() && model_.draft_k > 0 &&
+                            (r->temperature <= 0.0f || model_.supports_sampled_verify())) {
+                            model_.reset_dspark_cache(r->slot_id);
+                            slot_dspark_written[r->slot_id] = r->cached_tokens;
+                            r->can_commit_ds = true;
+                        }
                     } else {
                         model_.reset_cache(r->slot_id);
                         r->pos = 0;
+                        slot_dspark_start[r->slot_id] = -1;
                     }
                     if (r->slot_id < model_.max_dspark_slots() && model_.draft_k > 0 && r->cached_tokens == 0) {
                         slot_dspark_valid[r->slot_id] = true;
+                        slot_dspark_start[r->slot_id] = -1;
                         slot_dspark_written[r->slot_id] = 0;
                         r->can_commit_ds = true;
                     }
                 }
-                bool need_cp_split = (model_.num_snapshots > 0);
+                if (!r->images.empty() && has_image_tokens_at_or_after(r->prompt_ids, tok_.image_token_id, r->pos)) {
+                    try {
+                        model_.prepare_slot_vision(r->slot_id, r->images, r->prompt_ids, tok_.image_token_id);
+                    } catch (const std::exception& e) {
+                        finish_active_at(idx, e.what(), 400, "invalid_request_error", "vision_error");
+                        continue;
+                    }
+                } else {
+                    model_.clear_slot_vision(r->slot_id);
+                }
+                bool need_cp_split = (model_.num_snapshots > 0) && r->images.empty();
                 r->cp_shared = (need_cp_split && r->shared_checkpoint_pos > r->pos && r->shared_checkpoint_pos < plen)
                     ? r->shared_checkpoint_pos : 0;
                 r->cp_end = (need_cp_split && plen > kKvBlockSize)
                     ? (((plen - 1) / kKvBlockSize) * kKvBlockSize) : 0;
                 if (r->cp_end <= r->pos) r->cp_end = 0;
                 r->cp_ssd = 0;
-                if (ssd_spill_enabled && plen >= kSsdMinSpillTokens && (plen - r->pos) >= kSsdMinGainTokens) {
+                if (ssd_spill_enabled && r->images.empty() && plen >= kSsdMinSpillTokens && (plen - r->pos) >= kSsdMinGainTokens) {
                     int cand = compute_deepseek_ssd_prefill_checkpoint(r->prompt_ids, tok_, slot_pc_info.comp_ratio_align);
                     if (cand >= kSsdMinSpillTokens && cand > r->pos && cand < plen) {
                         r->cp_ssd = cand;
@@ -768,8 +1025,8 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 int bp_total_T = 0;
                 for (size_t idx = 0; idx < active.size() && bp_idx.size() < kMaxBatchPrefillReqs; ++idx) {
                     const auto& r = active[idx];
-                    if (r->prefill_done || r->cancelled || !r->prefill_initialized) continue;
-                    if (r->temperature > 0.0f || r->cp_shared > 0 || r->cp_end > 0 || r->cp_ssd > 0) continue;
+                    if (r->prefill_done || r->cancelled || !r->prefill_initialized || !r->images.empty()) continue;
+                    if (r->temperature > 0.0f || r->grammar_active() || r->think_tracker.end_message_bias() > 0.0f || r->cp_shared > 0 || r->cp_end > 0 || r->cp_ssd > 0) continue;
                     int plen = (int)r->prompt_ids.size();
                     int rem = plen - r->pos;
                     if (rem <= 0 || rem > kShortBatchPrefillMaxTokens) continue;
@@ -803,6 +1060,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                             int32_t first_tok = bp_out[(size_t)j];
                             r->prefill_done = true;
                             r->last_tok = first_tok;
+                            r->think_tracker.on_token(first_tok);
                             r->generated = 1;
                             r->push_token(first_tok);
                             bool finished_on_first = (first_tok == tok_.eos_id || r->generated >= r->max_tokens);
@@ -811,11 +1069,13 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                                 ds_pos.push_back(bp_pos[(size_t)j]);
                                 ds_slots.push_back(bp_slots[(size_t)j]);
                                 ds_offs.push_back(bp_offs[(size_t)j]);
+                                if (slot_dspark_start[r->slot_id] < 0) slot_dspark_start[r->slot_id] = bp_pos[(size_t)j];
                                 slot_dspark_written[r->slot_id] = bp_pos[(size_t)j] + bp_lens[(size_t)j];
                                 slot_dspark_valid[r->slot_id] = true;
                                 r->dspark_ready = true;
                             } else if (r->can_commit_ds && finished_on_first) {
                                 slot_dspark_valid[r->slot_id] = false;
+                                slot_dspark_start[r->slot_id] = -1;
                             }
                             if (slot_pc_info.enabled) {
                                 slot_pc.record_tokens(r->slot_id, bp_pos[(size_t)j],
@@ -858,40 +1118,65 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 }
 
                 int p = r->pos;
-                int n = std::min(chunk, plen - p);
-                if (r->cp_shared > 0 && p < r->cp_shared && p + n > r->cp_shared) {
-                    n = r->cp_shared - p;
-                } else if (r->cp_end > 0 && p < r->cp_end && p + n > r->cp_end) {
-                    n = r->cp_end - p;
-                } else if (r->cp_ssd > 0 && p < r->cp_ssd && p + n > r->cp_ssd) {
-                    n = r->cp_ssd - p;
-                }
+                int next_cp = 0;
+                auto consider_cp = [&](int cp) {
+                    if (cp > p && (next_cp == 0 || cp < next_cp)) next_cp = cp;
+                };
+                consider_cp(r->cp_shared);
+                consider_cp(r->cp_end);
+                consider_cp(r->cp_ssd);
+                ExactDecoderSuffixPlan splan = plan_exact_decoder_suffix_chunk(
+                    p, chunk, plen, next_cp, model_.exact_decoder_suffix_min_rows(),
+                    r->decoder_suffix_origin, true, kKvBlockSize);
+                int n = splan.chunk_len;
+                bool encoder_only = splan.encoder_only;
                 bool last = (p + n == plen);
+                model_.set_prefill_decoder_suffix(encoder_only, encoder_only ? 0 : splan.suffix_origin);
                 int32_t first_tok = 0;
-                if (last && r->temperature > 0.0f) {
+                const float prefill_tb = last ? r->think_tracker.end_message_bias() : 0.0f;
+                if (last && (r->temperature > 0.0f || r->grammar_constraining() || prefill_tb > 0.0f)) {
                     model_.forward_logits(r->prompt_ids.data() + p, n, p, logits, r->slot_id);
-                    first_tok = sample_token(logits, r->temperature, r->top_p, r->rng);
+                    if (r->grammar_constraining()) {
+                        r->grammar->apply_mask(logits.data(), (int)logits.size());
+                    }
+                    const int32_t prefill_btok = (prefill_tb > 0.0f) ? r->think_tracker.end_message_id : -1;
+                    first_tok = sample_token(logits, r->temperature, r->top_p, r->rng, r->top_k, prefill_btok, prefill_tb);
                 } else {
                     first_tok = model_.forward_and_greedy(r->prompt_ids.data() + p, n, p, r->slot_id);
                 }
                 ran_prefill_work = true;
+                if (encoder_only) {
+                    r->decoder_suffix_origin = splan.suffix_origin;
+                }
                 if (last) {
                     r->prefill_done = true;
                     r->last_tok = first_tok;
+                    r->think_tracker.on_token(first_tok);
+                    if (r->grammar) r->grammar->on_token(first_tok);
                     r->generated = 1;
                     r->push_token(first_tok);
+                    if (hybrid_suffix_enabled && r->slot_id >= 0 && r->slot_id < max_slots) {
+                        ngram_drafters[(size_t)r->slot_id].sync_history(r->prompt_ids, r->cached_tokens);
+                    }
                 }
                 bool finished_on_first = (last && (first_tok == tok_.eos_id || r->generated >= r->max_tokens));
-                if (r->can_commit_ds && !finished_on_first) {
+                if (r->can_commit_ds && !encoder_only && !finished_on_first) {
                     model_.commit_dspark_context(n, p, r->slot_id);
+                    if (slot_dspark_start[r->slot_id] < 0) slot_dspark_start[r->slot_id] = p;
                     slot_dspark_written[r->slot_id] = p + n;
                     slot_dspark_valid[r->slot_id] = true;
                     r->dspark_ready = true;
                 } else if (r->can_commit_ds && finished_on_first) {
                     slot_dspark_valid[r->slot_id] = false;
+                    slot_dspark_start[r->slot_id] = -1;
                 }
-                if (slot_pc_info.enabled) {
+                if (slot_pc_info.enabled && r->images.empty()) {
                     slot_pc.record_tokens(r->slot_id, p, r->prompt_ids.data() + p, n);
+                    if (encoder_only) {
+                        int exact_swa = exact_decoder_suffix_min_valid_swa(
+                            splan.suffix_origin, model_.exact_decoder_suffix_min_rows(), slot_pc_info.sliding_window);
+                        slot_pc.set_min_valid_swa(r->slot_id, exact_swa);
+                    }
                 }
                 p += n;
                 r->pos = p;
@@ -947,13 +1232,16 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 has_pending = !pending_.empty();
             }
             if (dec_indices.empty()) continue;
-            if (has_pending && (int)active.size() < max_slots && !has_active_leader() && !defer_heavy_for_ttft && !defer_prefill_for_decode) {
+            if (has_pending && !pool_blocked_admission && (int)active.size() < max_slots && !has_active_leader() && !defer_heavy_for_ttft && !defer_prefill_for_decode) {
                 continue;
             }
 
             // 3. Single active request on slot 0 with DSpark enabled -> speculative decode!
-            if (!any_prefilling && active.size() == 1 && (!has_pending || defer_prefill_for_decode || (int)active.size() >= max_slots) &&
+            bool skip_ds_batched_spec = false;
+            if (!any_prefilling && active.size() == 1 && (!has_pending || pool_blocked_admission || defer_prefill_for_decode || (int)active.size() >= max_slots) &&
                 active[0]->slot_id == 0 && active[0]->dspark_ready && model_.draft_k > 0 &&
+                !active[0]->grammar_active() &&
+                !active[0]->think_tracker.may_trigger_within(std::max(model_.draft_k, 7) + 1) &&
                 (active[0]->temperature <= 0.0f || model_.supports_sampled_verify()))
             {
                 invalidate_batch_draft_cache();
@@ -964,16 +1252,28 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     active.clear();
                     continue;
                 }
+                ensure_elastic_ctrl(r);
+                int ctx_rem_solo = std::max(0, model_.max_seq_len - r->pos - 1);
                 if (r->temperature > 0.0f) {
-                    int cur_k = std::min(7, std::min(std::min(r->dyn_k, model_.draft_k), r->max_tokens - r->generated));
-                    if (cur_k <= 0) {
+                    int rem_gen = r->max_tokens - r->generated;
+                    if (rem_gen <= 0) {
+                        invalidate_c1_sampled_cache();
                         r->mark_done();
                         release_slot(r->slot_id);
                         active.clear();
                         continue;
                     }
+                    auto eplan_s = r->elastic_ctrl.plan_width(
+                        1, std::min(7, model_.draft_k), rem_gen, ctx_rem_solo, true, model_.max_batch_tokens);
+                    int cur_k = eplan_s.width;
+                    if (cur_k <= 0) {
+                        invalidate_c1_sampled_cache();
+                        skip_ds_batched_spec = true;
+                    }
+                    if (!skip_ds_batched_spec) {
                     int need_pos = std::min(model_.max_seq_len, r->pos + cur_k + 1);
                     if (!ensure_blocks(r->slot_id, need_pos)) {
+                        invalidate_c1_sampled_cache();
                         finish_active_at(0, "KV cache block pool exhausted",
                                          503, "server_error", "kv_cache_exhausted");
                         continue;
@@ -981,45 +1281,107 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     c1_cached_B = 0;
                     c1_cached_req = nullptr;
                     c1_cached_pos = -1;
+                    auto t_s0 = std::chrono::steady_clock::now();
                     int32_t drafts[kMaxDraftTokens] = {}, verify_in[kMaxDraftTokens] = {};
                     DraftTokenDist q_dists[kMaxDraftTokens] = {};
-                    model_.draft_tokens_sampled(r->last_tok, r->pos, cur_k, r->temperature, r->top_p, r->rng,
-                                                drafts, q_dists, nullptr, 0);
+                    bool can_try_chain = (r->top_k >= 1 && r->top_k <= 64);
+                    bool used_cached_sampled = (
+                        can_try_chain &&
+                        c1_sampled_cached_req == r.get() &&
+                        c1_sampled_cached_pos == r->pos &&
+                        c1_sampled_cached_B > 0 &&
+                        c1_sampled_cached_temp == r->temperature &&
+                        c1_sampled_cached_top_p == r->top_p &&
+                        c1_sampled_cached_top_k == r->top_k);
+                    if (used_cached_sampled) {
+                        cur_k = std::min(cur_k, c1_sampled_cached_B);
+                        for (int j = 0; j < cur_k; ++j) drafts[j] = c1_sampled_cached_drafts[j];
+                    } else {
+                        model_.draft_tokens_sampled(r->last_tok, r->pos, cur_k, r->temperature, r->top_p, r->rng,
+                                                    drafts, q_dists, nullptr, 0, r->top_k);
+                    }
+                    auto t_s_after_draft = std::chrono::steady_clock::now();
                     verify_in[0] = r->last_tok;
                     for (int j = 0; j < cur_k; ++j) verify_in[j + 1] = drafts[j];
-                    auto q_vec = draft_token_dists_to_vec(q_dists, cur_k);
-                    SpecVerifyResult vres = model_.forward_verify_sampled(
-                        verify_in, cur_k + 1, r->pos, r->temperature, r->top_p, r->rng, &q_vec, 0);
+                    int next_B = (rem_gen > 1) ? std::min(7, model_.draft_k) : 0;
+                    SpecVerifyResult vres{};
+                    bool chained_sampled = false;
+                    if (can_try_chain) {
+                        uint64_t step_seed = ((uint64_t)(uint32_t)r->rng() << 32) | (uint64_t)(uint32_t)r->rng();
+                        chained_sampled = model_.forward_verify_commit_draft_sampled(
+                            verify_in, cur_k + 1, r->pos, next_B,
+                            r->temperature, r->top_p, r->top_k, step_seed,
+                            used_cached_sampled ? nullptr : q_dists,
+                            &vres, c1_sampled_cached_drafts, 0);
+                    }
+                    if (!chained_sampled) {
+                        invalidate_c1_sampled_cache();
+                        if (used_cached_sampled) {
+                            model_.draft_tokens_sampled(r->last_tok, r->pos, cur_k, r->temperature, r->top_p, r->rng,
+                                                        drafts, q_dists, nullptr, 0, r->top_k);
+                            for (int j = 0; j < cur_k; ++j) verify_in[j + 1] = drafts[j];
+                        }
+                        auto q_vec = draft_token_dists_to_vec(q_dists, cur_k);
+                        vres = model_.forward_verify_sampled(
+                            verify_in, cur_k + 1, r->pos, r->temperature, r->top_p, r->rng, &q_vec, 0, r->top_k);
+                    }
+                    auto t_s_after_verify = std::chrono::steady_clock::now();
                     int acc = std::clamp(vres.accepted, 0, cur_k);
                     int32_t bonus_tok = vres.next_token;
                     int emitted = acc + 1;
                     r->spec_steps.fetch_add(1, std::memory_order_relaxed);
                     r->spec_drafted.fetch_add(cur_k, std::memory_order_relaxed);
                     r->spec_accepted.fetch_add(acc, std::memory_order_relaxed);
-                    if (emitted < cur_k + 1) model_.rollback_conv_states(emitted, 0);
-                    model_.commit_dspark_context(emitted, r->pos, 0);
-                    slot_dspark_written[r->slot_id] = r->pos + emitted;
-                    r->spec_ema = 0.7f * r->spec_ema + 0.3f * (float)acc;
-                    if (acc >= cur_k || r->spec_ema >= 2.6f) {
-                        r->dyn_k = std::min(model_.draft_k, r->dyn_k + 1);
-                    } else if (r->spec_ema < 1.25f) {
-                        r->dyn_k = std::max(2, r->dyn_k - 1);
-                    } else if (r->spec_ema < 2.1f && r->dyn_k > 3) {
-                        r->dyn_k = 3;
+                    if (chained_sampled) {
+                        if (next_B > 0) {
+                            c1_sampled_cached_req = r.get();
+                            c1_sampled_cached_pos = r->pos + emitted;
+                            c1_sampled_cached_B = next_B;
+                            c1_sampled_cached_temp = r->temperature;
+                            c1_sampled_cached_top_p = r->top_p;
+                            c1_sampled_cached_top_k = r->top_k;
+                        } else {
+                            invalidate_c1_sampled_cache();
+                        }
+                    } else {
+                        if (emitted < cur_k + 1) model_.rollback_conv_states(emitted, 0);
+                        model_.commit_dspark_context(emitted, r->pos, 0);
                     }
+                    slot_dspark_written[r->slot_id] = r->pos + emitted;
+                    auto t_s_after_commit = std::chrono::steady_clock::now();
+                    if (log_spec_timing) {
+                        double d_ms = std::chrono::duration<double, std::milli>(t_s_after_draft - t_s0).count();
+                        double v_ms = std::chrono::duration<double, std::milli>(t_s_after_verify - t_s_after_draft).count();
+                        double c_ms = std::chrono::duration<double, std::milli>(t_s_after_commit - t_s_after_verify).count();
+                        c1_sampled_timing.draft_ms += d_ms;
+                        c1_sampled_timing.verify_ms += v_ms;
+                        c1_sampled_timing.commit_ms += c_ms;
+                        int vt = std::min(cur_k + 1, 8);
+                        c1_sampled_timing.verify_ms_by_t[vt] += v_ms;
+                        c1_sampled_timing.verify_cnt_by_t[vt] += 1;
+                        c1_sampled_timing.steps += 1;
+                        c1_sampled_timing.drafted += cur_k;
+                        c1_sampled_timing.accepted += acc;
+                    }
+                    double sampled_round_ms = std::chrono::duration<double, std::milli>(t_s_after_commit - t_s0).count();
+                    r->elastic_ctrl.observe_spec_round(1, cur_k, acc, emitted, sampled_round_ms);
+                    r->dyn_k = r->elastic_ctrl.current_solo_k();
+                    r->spec_ema = (float)(r->elastic_ctrl.ema_accept_rate() * (double)std::max(1, cur_k));
                     bool done = false;
                     for (int j = 0; j < acc && !done && r->generated < r->max_tokens; ++j) {
+                        r->think_tracker.on_token(drafts[j]);
                         r->push_token(drafts[j]);
                         r->generated++;
                         if (drafts[j] == tok_.eos_id) done = true;
                     }
                     if (!done && r->generated < r->max_tokens) {
                         r->last_tok = bonus_tok;
+                        r->think_tracker.on_token(r->last_tok);
                         r->push_token(r->last_tok);
                         r->generated++;
                         if (r->last_tok == tok_.eos_id) done = true;
                     }
-                    if (slot_pc_info.enabled) {
+                    if (slot_pc_info.enabled && r->images.empty()) {
                         int32_t committed_toks[8];
                         committed_toks[0] = verify_in[0];
                         for (int j = 0; j < acc; ++j) committed_toks[j + 1] = drafts[j];
@@ -1028,22 +1390,51 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     r->pos += emitted;
                     publish_slot(r);
                     if (done || r->generated >= r->max_tokens) {
+                        invalidate_c1_sampled_cache();
+                        if (log_spec_timing && c1_sampled_timing.steps > 0) {
+                            double st = (double)c1_sampled_timing.steps;
+                            fprintf(stderr,
+                                    "[spec_timing c=1 sampled] steps=%d mean_k=%.2f mean_a=%.2f draft=%.2fms verify=%.2fms commit=%.2fms tot=%.2fms | by_T:",
+                                    c1_sampled_timing.steps, (double)c1_sampled_timing.drafted / st, (double)c1_sampled_timing.accepted / st,
+                                    c1_sampled_timing.draft_ms / st, c1_sampled_timing.verify_ms / st, c1_sampled_timing.commit_ms / st,
+                                    (c1_sampled_timing.draft_ms + c1_sampled_timing.verify_ms + c1_sampled_timing.commit_ms) / st);
+                            for (int vt = 1; vt <= 8; ++vt) {
+                                if (c1_sampled_timing.verify_cnt_by_t[vt] > 0) {
+                                    fprintf(stderr, " T=%d:%.2fms(%d)", vt,
+                                            c1_sampled_timing.verify_ms_by_t[vt] / (double)c1_sampled_timing.verify_cnt_by_t[vt],
+                                            c1_sampled_timing.verify_cnt_by_t[vt]);
+                                }
+                            }
+                            fprintf(stderr, "\n");
+                            c1_sampled_timing.reset();
+                        }
                         r->mark_done();
                         release_slot(r->slot_id);
                         active.clear();
                     }
                     continue;
+                    }
                 }
+                if (!skip_ds_batched_spec) {
+                invalidate_c1_sampled_cache();
                 bool is_df2 = !model_.dflash2_dir.empty();
                 bool use_conf_c1 = (!is_df2 && model_.has_dspark_confidence());
-                int conf_b = model_.draft_k;
-                int cur_k = std::min(is_df2 ? model_.draft_k : (use_conf_c1 ? conf_b : std::min(r->dyn_k, model_.draft_k)), r->max_tokens - r->generated);
-                if (cur_k <= 0) {
+                int rem_gen_g = r->max_tokens - r->generated;
+                if (rem_gen_g <= 0) {
                     r->mark_done();
                     release_slot(r->slot_id);
                     active.clear();
                     continue;
                 }
+                auto eplan_g = r->elastic_ctrl.plan_width(
+                    1, model_.draft_k, rem_gen_g, ctx_rem_solo, false, model_.max_batch_tokens);
+                int conf_b = model_.draft_k;
+                int cur_k = (eplan_g.width <= 0)
+                    ? 0
+                    : std::min(is_df2 ? eplan_g.width : (use_conf_c1 ? conf_b : eplan_g.width), rem_gen_g);
+                if (cur_k <= 0) {
+                    skip_ds_batched_spec = true;
+                } else {
                 int32_t drafts[kMaxDraftTokens], verify_in[kMaxDraftTokens], verify_out[kMaxDraftTokens];
                 int need_pos = std::min(model_.max_seq_len, r->pos + (model_.supports_dspark_tree() ? std::max(cur_k + 1, kMaxDraftTokens) : (cur_k + 1)));
                 if (!ensure_blocks(r->slot_id, need_pos)) {
@@ -1054,8 +1445,31 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 auto t_round0 = std::chrono::steady_clock::now();
                 bool use_tree_c1 = (!is_df2 && use_conf_c1 && model_.supports_dspark_tree());
                 bool used_cached_draft = (c1_cached_req == r.get() && c1_cached_pos == r->pos && c1_cached_B > 0);
+                bool used_suffix_draft = false;
                 ModelBackend::DraftTreePlan tree{};
-                if (use_tree_c1) {
+                if (hybrid_suffix_enabled && !is_df2 && r->pos >= 3) {
+                    int suffix_max_k = std::min({7, model_.max_batch_tokens - 1, r->max_tokens - r->generated});
+                    int n_suf = select_hybrid_suffix_draft(ngram_drafters[0], r->last_tok, r->pos, suffix_max_k, drafts, 2);
+                    if (n_suf >= 3) {
+                        used_suffix_draft = true;
+                        use_tree_c1 = false;
+                        cur_k = n_suf;
+                        c1_cached_B = 0;
+                        c1_cached_req = nullptr;
+                        c1_cached_pos = -1;
+                        tree.k_main = cur_k;
+                        tree.total_rows = cur_k + 1;
+                        tree.tokens[0] = r->last_tok; tree.pos[0] = r->pos; tree.mask[0] = 1u; tree.parent_row[0] = -1;
+                        for (int j = 0; j < cur_k; ++j) {
+                            tree.tokens[j + 1] = drafts[j];
+                            tree.pos[j + 1] = r->pos + j + 1;
+                            tree.mask[j + 1] = (uint8_t)((1u << (j + 2)) - 1u);
+                            tree.parent_row[j + 1] = j;
+                        }
+                    }
+                }
+                if (used_suffix_draft) {
+                } else if (use_tree_c1) {
                     int32_t main_cand[8] = {};
                     float main_p[8] = {};
                     int32_t sib_cand[3][3] = {};
@@ -1225,30 +1639,34 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     c1_timing.accepted += acc;
                 }
                 if (is_df2) r->used_dflash2.store(true, std::memory_order_relaxed);
-                if (!is_df2) {
-                    r->spec_ema = 0.7f * r->spec_ema + 0.3f * (float)acc;
-                    if (acc >= cur_k || r->spec_ema >= 2.6f) {
-                        r->dyn_k = std::min(model_.draft_k, r->dyn_k + 1);
-                    } else if (r->spec_ema < 1.25f) {
-                        r->dyn_k = std::max(2, r->dyn_k - 1);
-                    } else if (r->spec_ema < 2.1f && r->dyn_k > 3) {
-                        r->dyn_k = 3;
-                    }
-                }
+                r->elastic_ctrl.observe_spec_round(1, std::max(1, verify_T - 1), acc, emitted, round_ms);
+                r->dyn_k = r->elastic_ctrl.current_solo_k();
+                r->spec_ema = (float)(r->elastic_ctrl.ema_accept_rate() * (double)std::max(1, verify_T - 1));
 
                 bool done = false;
                 for (int j = 0; j < acc && !done && r->generated < r->max_tokens; ++j) {
+                    r->think_tracker.on_token(accepted_toks[j]);
                     r->push_token(accepted_toks[j]);
                     r->generated++;
                     if (accepted_toks[j] == tok_.eos_id) done = true;
                 }
                 if (!done && r->generated < r->max_tokens) {
                     r->last_tok = bonus_tok;
+                    r->think_tracker.on_token(r->last_tok);
                     r->push_token(r->last_tok);
                     r->generated++;
                     if (r->last_tok == tok_.eos_id) done = true;
                 }
-                if (slot_pc_info.enabled) {
+                if (hybrid_suffix_enabled) {
+                    int32_t committed_toks[9];
+                    committed_toks[0] = verify_in[0];
+                    for (int j = 0; j < acc; ++j) committed_toks[j + 1] = accepted_toks[j];
+                    ngram_drafters[0].observe(r->pos, committed_toks, emitted);
+                    if (used_suffix_draft) {
+                        ngram_drafters[0].on_commit(r->pos, emitted);
+                    }
+                }
+                if (slot_pc_info.enabled && r->images.empty()) {
                     int32_t committed_toks[8];
                     committed_toks[0] = verify_in[0];
                     for (int j = 0; j < acc; ++j) committed_toks[j + 1] = accepted_toks[j];
@@ -1285,11 +1703,12 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     active.clear();
                 }
                 continue;
+                }
+                }
             }
 
-            // 3b. Batched DSpark speculative decode for B = 1..kMaxBatchSlots active sequences on DSpark slots!
-            if (!any_prefilling && active.size() >= 1 && (int)active.size() <= kMaxBatchSlots &&
-                (!has_pending || defer_prefill_for_decode || (int)active.size() >= max_slots) && model_.draft_k > 0) {
+            if (!skip_ds_batched_spec && !any_prefilling && active.size() >= 1 && (int)active.size() <= kMaxBatchSlots &&
+                (!has_pending || pool_blocked_admission || defer_prefill_for_decode || (int)active.size() >= max_slots) && model_.draft_k > 0) {
                 int B = (int)active.size();
                 bool all_ds = true;
                 bool any_sampled = false;
@@ -1297,6 +1716,8 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 for (int b = 0; b < B; ++b) {
                     auto& r = active[b];
                     if (r->cancelled || r->slot_id >= model_.max_dspark_slots() ||
+                        r->grammar_active() ||
+                        r->think_tracker.may_trigger_within(model_.draft_k + 1) ||
                         !r->dspark_ready || (r->temperature > 0.0f && !model_.supports_sampled_verify())) {
                         all_ds = false;
                         break;
@@ -1304,10 +1725,29 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     if (r->temperature > 0.0f) any_sampled = true;
                     min_rem = std::min(min_rem, r->max_tokens - r->generated);
                 }
-                int conc_cap = (B == 1) ? model_.draft_k : ((B == 2) ? 3 : ((B == 3) ? 4 : ((B == 4) ? 3 : 2)));
+                int conc_cap = elastic_batch_draft_k(
+                    ElasticModelFamily::DeepSeekV41, !model_.dflash2_dir.empty(),
+                    B, model_.draft_k, any_sampled, model_.max_batch_verify_tokens());
                 int max_k_for_b = (B == 1) ? model_.draft_k : std::min(conc_cap, std::max(1, model_.max_batch_verify_tokens() / B - 1));
                 int batch_k = std::min(kMaxDraftTokens, std::min(max_k_for_b, std::min(model_.draft_k, min_rem)));
-                bool use_conf_ragged = (!any_sampled && B >= 2 && model_.has_dspark_confidence() && min_rem >= 1);
+                int slot_elastic_k[kMaxBatchSlots] = {};
+                bool any_slot_elastic = false;
+                if (all_ds && batch_k >= 1) {
+                    int elastic_bk = batch_k;
+                    for (int b = 0; b < B; ++b) {
+                        auto& r = active[b];
+                        ensure_elastic_ctrl(r);
+                        int rem_b = std::max(1, r->max_tokens - r->generated);
+                        int ctx_b = std::max(0, model_.max_seq_len - r->pos - 1);
+                        auto ep = r->elastic_ctrl.plan_width(
+                            B, model_.draft_k, rem_b, ctx_b, any_sampled, model_.max_batch_verify_tokens());
+                        slot_elastic_k[b] = ep.width;
+                        if (ep.width > 0) any_slot_elastic = true;
+                        elastic_bk = std::min(elastic_bk, ep.width);
+                    }
+                    batch_k = elastic_bk;
+                }
+                bool use_conf_ragged = (!any_sampled && B >= 2 && model_.has_dspark_confidence() && min_rem >= 1 && any_slot_elastic);
                 if (all_ds && (use_conf_ragged || (batch_k >= 1 && B * (batch_k + 1) <= kMaxBatchUniformVerifyTokens))) {
                     int32_t drafts[kMaxBatchSlots][kMaxDraftTokens];
                     float flat_probs[kMaxBatchVerifyTokens] = {};
@@ -1319,8 +1759,12 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         ? std::min(model_.draft_k, (B == 2) ? 4 : ((B <= 4) ? 5 : 3))
                         : batch_k;
                     bool blocks_ok = (draft_L >= 1);
-                    for (int b = 0; b < B && blocks_ok; ++b) {
-                        if (!ensure_blocks(active[b]->slot_id, active[b]->pos + draft_L + 1)) blocks_ok = false;
+                    bool batch_preempted = false;
+                    for (int b = 0; b < B && blocks_ok && !batch_preempted; ++b) {
+                        if (!ensure_blocks(active[b]->slot_id, active[b]->pos + draft_L + 1, &batch_preempted)) blocks_ok = false;
+                    }
+                    if (batch_preempted) {
+                        continue;
                     }
                     if (blocks_ok) {
                     int max_batch_pos = 0;
@@ -1340,16 +1784,18 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         int L = batch_k + 1;
                         total_v_used = B * L;
                         float temps[kMaxBatchSlots], top_ps[kMaxBatchSlots];
+                        int top_ks[kMaxBatchSlots];
                         std::mt19937* rngs[kMaxBatchSlots];
                         for (int b = 0; b < B; ++b) {
                             temps[b] = active[b]->temperature;
                             top_ps[b] = active[b]->top_p;
+                            top_ks[b] = active[b]->top_k;
                             rngs[b] = &active[b]->rng;
                         }
                         int32_t flat_drafts[kMaxBatchDraftTokens] = {};
                         DraftTokenDist flat_q[kMaxBatchDraftTokens] = {};
                         model_.draft_tokens_batch_sampled(
-                            h_anchors, h_pos, h_slots, B, batch_k, temps, top_ps, rngs, flat_drafts, flat_q);
+                            h_anchors, h_pos, h_slots, B, batch_k, temps, top_ps, rngs, flat_drafts, flat_q, nullptr, top_ks);
                         std::vector<std::vector<std::pair<double, int32_t>>> q_vecs[kMaxBatchSlots];
                         const std::vector<std::vector<std::pair<double, int32_t>>>* q_ptrs[kMaxBatchSlots];
                         for (int b = 0; b < B; ++b) {
@@ -1364,7 +1810,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                             q_ptrs[b] = &q_vecs[b];
                         }
                         model_.forward_batch_verify_sampled(
-                            verify_in, h_slots, h_pos, B, L, temps, top_ps, rngs, q_ptrs, sampled_res);
+                            verify_in, h_slots, h_pos, B, L, temps, top_ps, rngs, q_ptrs, sampled_res, top_ks);
                     } else if (use_conf_ragged) {
                         static const bool kBatchSpecTiming = []() {
                             const char* e = std::getenv("WARPGRID_SPEC_TIMING");
@@ -1398,7 +1844,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         int k_max[kMaxBatchSlots] = {};
                         for (int b = 0; b < B; ++b) {
                             int rem = active[b]->max_tokens - active[b]->generated;
-                            k_max[b] = std::min(draft_L, std::max(0, rem - 1));
+                            k_max[b] = std::min({draft_L, slot_elastic_k[b], std::max(0, rem - 1)});
                             float prod = 1.0f;
                             for (int j = 0; j < draft_L; ++j) {
                                 drafts[b][j] = flat_drafts[b * draft_L + j];
@@ -1532,7 +1978,15 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                             fb_slots[n_fb] = r->slot_id;
                             ++n_fb;
                         }
-                        r->spec_ema = 0.7f * r->spec_ema + 0.3f * (float)acc;
+                        double ds_batch_ms = std::chrono::duration<double, std::milli>(
+                            BClk::now() - t_batch_round0).count();
+                        if (k_b > 0) {
+                            r->elastic_ctrl.observe_spec_round(B, k_b, acc, emitted, ds_batch_ms);
+                        } else {
+                            r->elastic_ctrl.observe_plain_step(B, ds_batch_ms);
+                        }
+                        r->dyn_k = r->elastic_ctrl.current_solo_k();
+                        r->spec_ema = (float)(r->elastic_ctrl.ema_accept_rate() * (double)std::max(1, k_b));
                         if (!model_.dflash2_dir.empty()) r->used_dflash2.store(true, std::memory_order_relaxed);
                         if (emitted < L_b) model_.rollback_conv_states(emitted, r->slot_id);
                         commit_counts[n_commit] = emitted;
@@ -1543,21 +1997,26 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         slot_dspark_written[r->slot_id] = r->pos + emitted;
                         bool done = false;
                         for (int j = 0; j < acc && !done && r->generated < r->max_tokens; ++j) {
+                            r->think_tracker.on_token(drafts[b][j]);
                             r->push_token(drafts[b][j]);
                             r->generated++;
                             if (drafts[b][j] == tok_.eos_id) done = true;
                         }
                         if (!done && r->generated < r->max_tokens) {
                             r->last_tok = bonus_tok;
+                            r->think_tracker.on_token(r->last_tok);
                             r->push_token(r->last_tok);
                             r->generated++;
                             if (r->last_tok == tok_.eos_id) done = true;
                         }
-                        if (slot_pc_info.enabled) {
-                            int32_t committed_toks[kMaxVerifyTokensPerSlot];
-                            committed_toks[0] = h_anchors[b];
-                            for (int j = 0; j < acc; ++j) committed_toks[j + 1] = drafts[b][j];
+                        int32_t committed_toks[kMaxVerifyTokensPerSlot];
+                        committed_toks[0] = h_anchors[b];
+                        for (int j = 0; j < acc; ++j) committed_toks[j + 1] = drafts[b][j];
+                        if (slot_pc_info.enabled && r->images.empty()) {
                             slot_pc.record_tokens(r->slot_id, r->pos, committed_toks, emitted, r->pos + L_b);
+                        }
+                        if (r->slot_id >= 0 && r->slot_id < (int)ngram_drafters.size()) {
+                            ngram_drafters[(size_t)r->slot_id].observe(r->pos, committed_toks, emitted);
                         }
                         r->pos += emitted;
                         publish_slot(r);
@@ -1574,7 +2033,8 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     if (batch_chained && !any_finished && (int)active.size() == B) {
                         bool cache_ok = true;
                         for (int b = 0; b < B; ++b) {
-                            if (active[b]->cancelled || active[b]->pos + draft_L >= model_.max_seq_len) {
+                            if (active[b]->cancelled || active[b]->pos + draft_L >= model_.max_seq_len ||
+                                active[b]->think_tracker.may_trigger_within(draft_L + 1)) {
                                 cache_ok = false;
                                 break;
                             }
@@ -1627,15 +2087,27 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         for (size_t m = (size_t)k; m < batch_idx.size(); ++m) batch_idx[m]--;
                         continue;
                     }
-                    if (!ensure_blocks(r->slot_id, r->pos + 1)) {
-                        finish_active_at(batch_idx[k], "KV cache block pool exhausted",
+                    bool dec_preempted = false;
+                    if (!ensure_blocks(r->slot_id, r->pos + 1, &dec_preempted)) {
+                        size_t cur_i = batch_idx[k];
+                        if (dec_preempted) {
+                            for (size_t j = 0; j < active.size(); ++j) {
+                                if (active[j] == r) { cur_i = j; break; }
+                            }
+                        }
+                        finish_active_at(cur_i, "KV cache block pool exhausted",
                                          503, "server_error", "kv_cache_exhausted");
+                        if (dec_preempted) { batch_idx.clear(); break; }
                         batch_idx.erase(batch_idx.begin() + k);
                         for (size_t m = (size_t)k; m < batch_idx.size(); ++m) batch_idx[m]--;
+                    } else if (dec_preempted) {
+                        batch_idx.clear();
+                        break;
                     }
                 }
                 if (batch_idx.empty()) break;
                 const int total_B = (int)batch_idx.size();
+                auto t_ds_plain0 = std::chrono::steady_clock::now();
                 std::vector<int32_t> all_toks(total_B), all_pos(total_B), all_out(total_B);
                 std::vector<int> batched_pos_in_batch;
                 batched_pos_in_batch.reserve(total_B);
@@ -1644,11 +2116,27 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     auto& r = active[batch_idx[b]];
                     all_toks[b] = r->last_tok;
                     all_pos[b] = r->pos;
-                    if (r->temperature > 0.0f && !can_batch_sampled) {
-                        r->dspark_ready = false;
-                        slot_dspark_valid[r->slot_id] = false;
+                    const float tb = r->think_tracker.end_message_bias();
+                    if ((r->temperature > 0.0f && !can_batch_sampled) || r->grammar_constraining() || tb > 0.0f) {
+                        const bool keep_ds_logit = (tb > 0.0f && !r->grammar_constraining() &&
+                                                    (r->temperature <= 0.0f || can_batch_sampled) &&
+                                                    r->dspark_ready && model_.draft_k > 0 &&
+                                                    r->slot_id >= 0 && r->slot_id < model_.max_dspark_slots());
+                        if (!keep_ds_logit) {
+                            r->dspark_ready = false;
+                            slot_dspark_valid[r->slot_id] = false;
+                            slot_dspark_start[r->slot_id] = -1;
+                        }
                         model_.forward_logits(&all_toks[b], 1, r->pos, logits, r->slot_id);
-                        all_out[b] = sample_token(logits, r->temperature, r->top_p, r->rng);
+                        if (keep_ds_logit) {
+                            model_.commit_dspark_context(1, r->pos, r->slot_id, 0);
+                            slot_dspark_written[r->slot_id] = r->pos + 1;
+                        }
+                        if (r->grammar_constraining()) {
+                            r->grammar->apply_mask(logits.data(), (int)logits.size());
+                        }
+                        const int32_t btok = (tb > 0.0f) ? r->think_tracker.end_message_id : -1;
+                        all_out[b] = sample_token(logits, r->temperature, r->top_p, r->rng, r->top_k, btok, tb);
                     } else {
                         batched_pos_in_batch.push_back(b);
                     }
@@ -1658,6 +2146,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     int B = std::min(kMaxBatchSlots, batched_B - off);
                     int32_t h_toks[kMaxBatchSlots], h_slots[kMaxBatchSlots], h_pos[kMaxBatchSlots], h_out[kMaxBatchSlots];
                     float h_temps[kMaxBatchSlots], h_top_ps[kMaxBatchSlots];
+                    int h_top_ks[kMaxBatchSlots];
                     std::mt19937* h_rngs[kMaxBatchSlots];
                     bool any_chunk_sampled = false;
                     bool keep_ds_all = (batched_B <= kMaxBatchSlots && B >= 1 && model_.draft_k > 0);
@@ -1674,16 +2163,18 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         if (!keep_ds_all) {
                             r->dspark_ready = false;
                             slot_dspark_valid[r->slot_id] = false;
+                            slot_dspark_start[r->slot_id] = -1;
                         }
                         h_toks[i] = all_toks[b];
                         h_slots[i] = r->slot_id;
                         h_pos[i] = all_pos[b];
                         h_temps[i] = r->temperature;
                         h_top_ps[i] = r->top_p;
+                        h_top_ks[i] = r->top_k;
                         h_rngs[i] = &r->rng;
                     }
                     if (any_chunk_sampled) {
-                        model_.forward_batch_decode_sampled(h_toks, h_slots, h_pos, B, h_temps, h_top_ps, h_rngs, h_out);
+                        model_.forward_batch_decode_sampled(h_toks, h_slots, h_pos, B, h_temps, h_top_ps, h_rngs, h_out, h_top_ks);
                         if (keep_ds_all) {
                             for (int i = 0; i < B; ++i) {
                                 model_.commit_dspark_context(1, h_pos[i], h_slots[i], i);
@@ -1708,11 +2199,24 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     }
                 }
 
+                double ds_plain_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t_ds_plain0).count();
+                if (model_.draft_k > 0) {
+                    for (int b = 0; b < total_B; ++b) {
+                        auto& r = active[batch_idx[b]];
+                        ensure_elastic_ctrl(r);
+                        r->elastic_ctrl.observe_plain_step(total_B, ds_plain_ms);
+                        r->dyn_k = r->elastic_ctrl.current_solo_k();
+                    }
+                }
                 for (int b = total_B - 1; b >= 0; --b) {
                     size_t ai = batch_idx[b];
                     auto& r = active[ai];
-                    if (slot_pc_info.enabled) {
+                    if (slot_pc_info.enabled && r->images.empty()) {
                         slot_pc.record_tokens(r->slot_id, all_pos[b], &all_toks[b], 1, all_pos[b] + 1);
+                    }
+                    if (r->slot_id >= 0 && r->slot_id < (int)ngram_drafters.size()) {
+                        ngram_drafters[(size_t)r->slot_id].observe(all_pos[b], &all_toks[b], 1);
                     }
                     if (r->cancelled) {
                         r->mark_done();
@@ -1721,6 +2225,8 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         continue;
                     }
                     r->last_tok = all_out[b];
+                    r->think_tracker.on_token(r->last_tok);
+                    if (r->grammar) r->grammar->on_token(r->last_tok);
                     r->pos += 1;
                     r->generated += 1;
                     r->push_token(r->last_tok);
@@ -1766,6 +2272,13 @@ class DeepSeekOpenAIServer : public HttpServerBase {
 
     void handle_chat(socket_t fd, const json::Value& req) override {
         bool stream = req.contains("stream") && req["stream"].as_bool(false);
+        std::string req_err, req_param;
+        if (!validate_chat_request_params(req, req_err, req_param)) {
+            metrics_.on_request_error();
+            send_json(fd, 400, std::string("{\"error\":{\"message\":") + json::escape_str(req_err) +
+                               ",\"type\":\"invalid_request_error\",\"param\":" + json::escape_str(req_param) + "}}");
+            return;
+        }
         std::vector<std::string> stop_seqs;
         std::string stop_err;
         if (!parse_stop_sequences(req, stop_seqs, stop_err)) {
@@ -1774,18 +2287,77 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                                ",\"type\":\"invalid_request_error\",\"param\":\"stop\"}}");
             return;
         }
+        ResponseFormatConfig rf_cfg;
+        std::string rf_err;
+        if (!parse_response_format(req, rf_cfg, rf_err)) {
+            metrics_.on_request_error();
+            send_json(fd, 400, std::string("{\"error\":{\"message\":") + json::escape_str(rf_err) +
+                               ",\"type\":\"invalid_request_error\",\"param\":\"response_format\"}}");
+            return;
+        }
         auto st = std::make_shared<RequestState>();
-        st->max_tokens = req.contains("max_tokens") ? req["max_tokens"].as_int(512)
-                       : (req.contains("max_completion_tokens") ? req["max_completion_tokens"].as_int(512) : 512);
-        st->temperature = req.contains("temperature") ? (float)req["temperature"].as_double(0.0) : 0.0f;
-        st->top_p = req.contains("top_p") ? (float)req["top_p"].as_double(1.0) : 1.0f;
-        st->seed = req.contains("seed") ? (uint32_t)req["seed"].as_i64(42) : 42;
+        st->max_tokens = resolve_requested_max_tokens(req, model_.max_seq_len);
+        auto sp = parse_sampling_params(req, default_temp_, 1.0f, default_thinking_budget_, default_top_k_);
+        st->temperature = sp.temperature;
+        st->top_p = sp.top_p;
+        st->top_k = sp.top_k;
+        st->seed = sp.seed;
         st->rng.seed(st->seed);
         st->t_start = std::chrono::steady_clock::now();
         st->start_unix_ns = now_unix_ns();
 
-        std::string prompt = tok_.render_chat_for_format(req);
+        if (!extract_and_preprocess_deepseek_images(req, st->images, model_.vision_preprocess_spec())) {
+            metrics_.on_request_error();
+            send_json(fd, 400, "{\"error\":\"invalid or unsupported image_url (base64 data:image/... URLs only)\"}");
+            return;
+        }
+        if (!st->images.empty() && !model_.has_vision()) {
+            metrics_.on_request_error();
+            send_json(fd, 400, "{\"error\":\"loaded model checkpoint has no vision encoder\"}");
+            return;
+        }
+        std::vector<int> img_counts;
+        img_counts.reserve(st->images.size());
+        for (const auto& img : st->images) img_counts.push_back(img.num_tokens());
+        std::string prompt = tok_.render_chat_for_format(req, img_counts.empty() ? nullptr : &img_counts);
         st->prompt_ids = tok_.encode(prompt);
+        const int32_t think_start = (tok_.think_start_id >= 0) ? tok_.think_start_id : tok_.thinking_id;
+        const int32_t think_end = (tok_.think_end_id >= 0) ? tok_.think_end_id : tok_.thinking_end_id;
+        const bool starts_in_thinking =
+            (tok_.chat_format == ChatFormat::DeepSeek &&
+             ((prompt.size() >= 7 && prompt.rfind("<think>") == prompt.size() - 7) ||
+              (prompt.size() >= 8 && prompt.rfind("<think>\n") == prompt.size() - 8))) ||
+            (think_start >= 0 && !st->prompt_ids.empty() && st->prompt_ids.back() == think_start);
+        st->think_tracker.configure(think_start, think_end, tok_.end_message_id, starts_in_thinking);
+        if (rf_cfg.type != ResponseFormatType::Text) {
+            const ToolGrammarMode tg_mode = resolve_tool_grammar_mode(req);
+            if (tg_mode != ToolGrammarMode::SkipJsonForToolCall) {
+                std::call_once(json_vocab_once_, [&]() { json_vocab_index_.build(tok_); });
+                std::string g_err;
+                st->grammar = build_request_grammar_matcher(
+                    rf_cfg, &json_vocab_index_, tok_, st->prompt_ids, g_err,
+                    tg_mode == ToolGrammarMode::JsonOrToolCall);
+                if (!st->grammar) {
+                    metrics_.on_request_error();
+                    send_json(fd, 400, std::string("{\"error\":{\"message\":") + json::escape_str(g_err) +
+                                       ",\"type\":\"invalid_request_error\",\"param\":\"response_format\"}}");
+                    return;
+                }
+            }
+        }
+        if (!st->images.empty()) {
+            int expected_img_toks = 0;
+            for (int c : img_counts) expected_img_toks += c;
+            int actual_img_toks = 0;
+            for (int32_t id : st->prompt_ids) {
+                if (id == tok_.image_token_id) ++actual_img_toks;
+            }
+            if (actual_img_toks != expected_img_toks) {
+                metrics_.on_request_error();
+                send_json(fd, 400, "{\"error\":\"image placeholder token count mismatch\"}");
+                return;
+            }
+        }
         int prompt_len = (int)st->prompt_ids.size();
 
         int clamped_max_tokens = clamp_max_tokens(prompt_len, st->max_tokens, model_.max_seq_len);
@@ -1798,6 +2370,9 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         }
         st->req_id = next_req_id_.fetch_add(1, std::memory_order_relaxed);
         st->max_tokens = clamped_max_tokens;
+        const int reserve_ans = parse_reserve_answer_tokens(req, default_reserve_answer_tokens_);
+        st->think_tracker.budget = compute_effective_thinking_budget(
+            sp.thinking_budget, clamped_max_tokens, reserve_ans);
 
         if (stream) {
             if (!send_sse_headers(fd)) return;
@@ -1878,13 +2453,50 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             tool_calls.push_back(std::move(tc));
         };
 
-        auto finish_dsml_buf = [&]() {
-            if (tool_buf.empty()) return;
-            auto parsed = Tokenizer::parse_deepseek_dsml_calls(tool_buf);
-            for (const auto& kv : parsed) {
-                emit_tool_call(kv.first, kv.second);
+        std::unordered_set<std::string> offered_tools;
+        if (req.contains("tools") && req["tools"].is_array()) {
+            for (const auto& t : req["tools"].arr) {
+                if (!t.is_object()) continue;
+                const auto& fn = (t.contains("function") && t["function"].is_object()) ? t["function"] : t;
+                if (fn.contains("name") && fn["name"].is_string()) {
+                    const std::string tname = fn["name"].as_str();
+                    if (!tname.empty()) offered_tools.insert(tname);
+                }
             }
-            tool_buf.clear();
+        }
+        bool tool_choice_none = req.contains("tool_choice") && req["tool_choice"].is_string() &&
+                                req["tool_choice"].as_str() == "none";
+        const bool allow_dsml_tools = !offered_tools.empty() && !tool_choice_none;
+
+        DsmlStreamParser dsml_parser(
+            [&](const std::string& tname) {
+                return allow_dsml_tools && offered_tools.count(tname) > 0;
+            },
+            [&](size_t cidx, const std::string& fname) {
+                if (client_ok) {
+                    client_ok = sse.send_tool_call_delta(cidx, "call_" + std::to_string(cidx), fname, "");
+                }
+            },
+            [&](size_t cidx, const std::string& frag) {
+                if (client_ok) {
+                    client_ok = sse.send_tool_call_delta(cidx, "", "", frag);
+                }
+            },
+            [&](const std::string& fname, const std::string& fargs) {
+                json::Value tc;
+                tc["id"] = json::Value{json::Value::String, false, 0, "call_" + std::to_string(tool_calls.size())};
+                tc["type"] = json::Value{json::Value::String, false, 0, "function"};
+                tc["function"]["name"] = json::Value{json::Value::String, false, 0, fname};
+                tc["function"]["arguments"] = json::Value{json::Value::String, false, 0, fargs};
+                tool_calls.push_back(std::move(tc));
+            });
+
+        auto finish_dsml_buf = [&]() {
+            if (!tool_buf.empty()) {
+                dsml_parser.feed(tool_buf);
+                tool_buf.clear();
+            }
+            dsml_parser.finish();
         };
 
         auto flush_dsml_pending = [&]() {
@@ -1966,6 +2578,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                             "</｜DSML｜ calls>", "</｜DSML｜calls>",
                             "</｜DSML｜ function_calls>", "</｜DSML｜function_calls>"
                         };
+                        bool closed_dsml = false;
                         for (const char* ct : kCloseTags) {
                             size_t cp = tool_buf.find(ct);
                             if (cp != std::string::npos) {
@@ -1974,8 +2587,32 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                                 finish_dsml_buf();
                                 mode = ParseMode::Content;
                                 if (!after.empty()) dsml_pending += after;
+                                closed_dsml = true;
                                 break;
                             }
+                        }
+                        if (!closed_dsml && !tool_buf.empty()) {
+                            size_t hold = 0;
+                            size_t lt = tool_buf.rfind('<');
+                            if (lt != std::string::npos) {
+                                std::string tail = tool_buf.substr(lt);
+                                for (const char* ct : kCloseTags) {
+                                    size_t ct_len = std::strlen(ct);
+                                    if (tail.size() < ct_len && std::memcmp(ct, tail.data(), tail.size()) == 0) {
+                                        hold = std::max(hold, tail.size());
+                                    }
+                                }
+                            }
+                            size_t feed_len = tool_buf.size() - hold;
+                            if (feed_len > 0) {
+                                std::string seg = tool_buf.substr(0, feed_len);
+                                tool_buf.erase(0, feed_len);
+                                dsml_parser.feed(seg);
+                            }
+                        }
+                    } else if (!allow_dsml_tools) {
+                        if (!stop_triggered) {
+                            client_ok = emit_content_with_stop(piece);
                         }
                     } else {
                         dsml_pending += piece;
@@ -2000,6 +2637,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                                 flush_utf8_buf("content", utf8_content_pending, full_content);
                                 tool_buf = dsml_pending.substr(op + std::strlen(ot));
                                 dsml_pending.clear();
+                                dsml_parser.reset(tool_calls.size());
                                 mode = ParseMode::DsmlTool;
                                 opened = true;
                                 break;
@@ -2117,6 +2755,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
     }
 
     void on_before_start() override {
+        metrics_.set_vision_enabled(model_.has_vision());
         worker_ = std::thread(&DeepSeekOpenAIServer::worker_loop, this);
     }
 
@@ -2126,28 +2765,39 @@ class DeepSeekOpenAIServer : public HttpServerBase {
     }
 
     void log_listening() const override {
-        fprintf(stderr, "[warpgrid] Listening on 0.0.0.0:%d (version: %s, model: %s, max_slots=%d, continuous batching ON, auth=%s, dashboard=%s)\n",
-                port_, warpgrid_version(), served_name_.c_str(), model_.max_slots, api_key_.empty() ? "OFF" : "ON",
-                dashboard_enabled_ ? "ON (/dashboard)" : "OFF");
+        fprintf(stderr, "[warpgrid] Listening on %s:%d (version: %s, model: %s, max_slots=%d, continuous batching ON, auth=%s, dashboard=%s, default_temp=%.2f, default_top_k=%d, thinking_budget=%d, reserve_answer=%d)\n",
+                bind_host_.c_str(), port_, warpgrid_version(), served_name_.c_str(), model_.max_slots, api_key_.empty() ? "OFF" : "ON",
+                dashboard_enabled_ ? "ON (/dashboard)" : "OFF", default_temp_, default_top_k_,
+                default_thinking_budget_, default_reserve_answer_tokens_);
     }
 
 public:
     DeepSeekOpenAIServer(ModelBackend& m, Tokenizer& t, std::string name, int port,
                  std::string otlp_endpoint = "", std::string api_key = "",
                  bool dashboard_enabled = false, std::string dashboard_cors_origin = "",
-                 DeepSeekSsdSlotCache* ssd_cache = nullptr)
+                 DeepSeekSsdSlotCache* ssd_cache = nullptr,
+                 float default_temp = 1.0f,
+                 int default_top_k = kDefaultTopK,
+                 int default_thinking_budget = 0,
+                 int default_reserve_answer_tokens = 0)
         : HttpServerBase(
               std::move(name), port, std::move(otlp_endpoint), std::move(api_key),
               dashboard_enabled, std::move(dashboard_cors_origin),
 #ifdef WARPGRID_METAL
               "metal",
+#elif defined(WARPGRID_ROCM)
+              "rocm",
 #else
               "cuda",
 #endif
               m.max_slots, m.max_seq_len, !m.dflash2_dir.empty()),
           model_(m),
           tok_(t),
-          ssd_cache_(ssd_cache) {
+          ssd_cache_(ssd_cache),
+          default_temp_(clamp_finite_float(default_temp, 0.0f, 100.0f, 1.0f)),
+          default_top_k_(std::max(0, default_top_k)),
+          default_thinking_budget_(std::max(0, default_thinking_budget)),
+          default_reserve_answer_tokens_(std::max(0, default_reserve_answer_tokens)) {
         set_keepalive_interval_ms(kDefaultDeepSeekKeepaliveMs);
     }
 

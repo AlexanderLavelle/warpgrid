@@ -4,9 +4,11 @@
 #elif defined(WARPGRID_ROCM)
 #include "models/inkling/rocm/model.hpp"
 #else
+#include "elastic_decode.hpp"
 #include "models/inkling/config.hpp"
 #include "models/inkling/cuda/dspark.hpp"
 #include "prefix_cache.hpp"
+#include "hicache_policy.hpp"
 #include "safetensors.hpp"
 #include "sampling.hpp"
 #include "sealkv.cuh"
@@ -369,11 +371,13 @@ public:
     bool low_mem = false;
     bool disable_vision = false;
     bool hybrid_moe = false;
+    bool integrated_gpu = false;
     bool no_hybrid_moe = false;
     bool max_slots_explicit = false;
     bool max_chunk_explicit = false;
     double vram_budget_gb = 0.0;
     double ram_budget_gb = 0.0;
+    double hicache_ram_gb = -1.0;
     int cpu_threads = 0;
     int cpu_moe_max_m = -1;
     std::string ssd_cache_dir;
@@ -505,6 +509,8 @@ public:
     void commit_dspark_context_batch(const int32_t* counts, const int32_t* start_pos,
                                      const int32_t* slot_ids, const int32_t* aux_tok_offsets, int B);
 
+    void sync_streams();
+    void destroy_cuda_graphs();
     void run_tp_worker_loop();
     void shutdown_tp_workers();
     bool has_vision() const { return vision.loaded; }
@@ -513,6 +519,14 @@ public:
     void clear_slot_vision(int slot_id);
 
     int max_dspark_slots() const { return dspark.max_dspark_slots; }
+    ElasticDecodePolicy elastic_decode_policy() const {
+        return elastic_policy_for(ElasticModelFamily::Inkling2Mini, !dflash2_dir.empty());
+    }
+    int effective_batch_draft_k(int batch_size, int requested_k, bool any_stochastic = false) const {
+        if (!dspark.loaded || draft_k <= 0) return 0;
+        return elastic_batch_draft_k(
+            elastic_decode_policy(), batch_size, requested_k, any_stochastic, max_batch_tokens);
+    }
 
     void draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0,
                       const DFlash2SelectParams* sel_params = nullptr, DraftTokenDist* h_out_q = nullptr) {

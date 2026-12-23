@@ -16,6 +16,9 @@
 #include <unistd.h>
 #endif
 #include <algorithm>
+#include <atomic>
+#include <system_error>
+#include <thread>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -180,7 +183,8 @@ inline TypeTraits type_traits(uint32_t t) {
 // Types the CPU engine can dequantize / dot.
 inline bool type_supported_compute(uint32_t t) {
     return t == GGML_F32 || t == GGML_F16 || t == GGML_BF16 || t == GGML_Q8_0 || t == GGML_Q4_0 ||
-           t == GGML_Q4_1 || t == GGML_Q5_0 || t == GGML_Q5_1 || t == GGML_Q4_K || t == GGML_Q5_K || t == GGML_Q6_K;
+           t == GGML_Q4_1 || t == GGML_Q5_0 || t == GGML_Q5_1 || t == GGML_Q2_K || t == GGML_Q4_K ||
+           t == GGML_Q5_K || t == GGML_Q6_K;
 }
 
 // Bytes for a row of `n` elements (n must be a multiple of the block size).
@@ -334,6 +338,29 @@ inline void dequant_block_q5_1(const uint8_t* b, float* y) {
     }
 }
 
+inline void dequant_block_q2_k(const uint8_t* b, float* y) {
+    const uint8_t* scales = b;
+    const uint8_t* q = b + 16;
+    const float d = rd_f16(b + 80);
+    const float dmin = rd_f16(b + 82);
+    int is = 0;
+    for (int n = 0; n < QK_K; n += 128) {
+        int shift = 0;
+        for (int j = 0; j < 4; ++j) {
+            uint8_t sc = scales[is++];
+            float dl = d * (float)(sc & 0xF);
+            float ml = dmin * (float)(sc >> 4);
+            for (int l = 0; l < 16; ++l) *y++ = dl * (float)((q[l] >> shift) & 3) - ml;
+            sc = scales[is++];
+            dl = d * (float)(sc & 0xF);
+            ml = dmin * (float)(sc >> 4);
+            for (int l = 0; l < 16; ++l) *y++ = dl * (float)((q[l + 16] >> shift) & 3) - ml;
+            shift += 2;
+        }
+        q += 32;
+    }
+}
+
 inline void dequant_block_q4_k(const uint8_t* b, float* y) {
     float d = rd_f16(b), dmin = rd_f16(b + 2);
     const uint8_t* scales = b + 4;
@@ -410,6 +437,7 @@ inline void dequant_row(uint32_t t, const void* src, float* y, int64_t n) {
         case GGML_Q4_1: for (int64_t i = 0; i < n / 32; ++i) dequant_block_q4_1(p + i * kQ4_1Bytes, y + i * 32); return;
         case GGML_Q5_0: for (int64_t i = 0; i < n / 32; ++i) dequant_block_q5_0(p + i * kQ5_0Bytes, y + i * 32); return;
         case GGML_Q5_1: for (int64_t i = 0; i < n / 32; ++i) dequant_block_q5_1(p + i * kQ5_1Bytes, y + i * 32); return;
+        case GGML_Q2_K: for (int64_t i = 0; i < n / QK_K; ++i) dequant_block_q2_k(p + i * 84, y + i * QK_K); return;
         case GGML_Q4_K: for (int64_t i = 0; i < n / QK_K; ++i) dequant_block_q4_k(p + i * kQ4_KBytes, y + i * QK_K); return;
         case GGML_Q5_K: for (int64_t i = 0; i < n / QK_K; ++i) dequant_block_q5_k(p + i * kQ5_KBytes, y + i * QK_K); return;
         case GGML_Q6_K: for (int64_t i = 0; i < n / QK_K; ++i) dequant_block_q6_k(p + i * kQ6_KBytes, y + i * QK_K); return;
@@ -776,6 +804,83 @@ inline float vec_dot(uint32_t t, const void* row, const float* x, int64_t n) {
         case GGML_Q4_1: return vec_dot_legacy_qm<0>(p, x, n);
         case GGML_Q5_0: return vec_dot_legacy_qm<1>(p, x, n);
         case GGML_Q5_1: return vec_dot_legacy_qm<2>(p, x, n);
+        case GGML_Q2_K: {
+            float sum = 0.0f;
+            const int64_t nb = n / QK_K;
+            for (int64_t i = 0; i < nb; ++i) {
+                const uint8_t* b = p + i * 84;
+                const uint8_t* scales = b;
+                const uint8_t* q = b + 16;
+                const float d = rd_f16(b + 80);
+                const float dmin = rd_f16(b + 82);
+                const float* xb = x + i * QK_K;
+                int is = 0;
+                for (int hn = 0; hn < QK_K; hn += 128) {
+#if defined(__aarch64__)
+                    const uint8x16_t q0 = vld1q_u8(q);
+                    const uint8x16_t q1 = vld1q_u8(q + 16);
+                    const uint8x16_t m3 = vdupq_n_u8(3);
+                    auto dot16 = [&](uint8x16_t qv, const float* xp, uint8_t sc) {
+                        const float dl = d * (float)(sc & 0xF);
+                        const float ml = dmin * (float)(sc >> 4);
+                        const uint16x8_t lo16 = vmovl_u8(vget_low_u8(qv));
+                        const uint16x8_t hi16 = vmovl_u8(vget_high_u8(qv));
+                        const float32x4_t f0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo16)));
+                        const float32x4_t f1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(lo16)));
+                        const float32x4_t f2 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi16)));
+                        const float32x4_t f3 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(hi16)));
+                        const float32x4_t x0 = vld1q_f32(xp);
+                        const float32x4_t x1 = vld1q_f32(xp + 4);
+                        const float32x4_t x2 = vld1q_f32(xp + 8);
+                        const float32x4_t x3 = vld1q_f32(xp + 12);
+                        float32x4_t acc = vmulq_f32(f0, x0);
+                        acc = vfmaq_f32(acc, f1, x1);
+                        acc = vfmaq_f32(acc, f2, x2);
+                        acc = vfmaq_f32(acc, f3, x3);
+                        const float32x4_t sx = vaddq_f32(vaddq_f32(x0, x1), vaddq_f32(x2, x3));
+                        return dl * vaddvq_f32(acc) - ml * vaddvq_f32(sx);
+                    };
+                    sum += dot16(vandq_u8(q0, m3), xb + 0, scales[is + 0]);
+                    sum += dot16(vandq_u8(q1, m3), xb + 16, scales[is + 1]);
+                    sum += dot16(vandq_u8(vshrq_n_u8(q0, 2), m3), xb + 32, scales[is + 2]);
+                    sum += dot16(vandq_u8(vshrq_n_u8(q1, 2), m3), xb + 48, scales[is + 3]);
+                    sum += dot16(vandq_u8(vshrq_n_u8(q0, 4), m3), xb + 64, scales[is + 4]);
+                    sum += dot16(vandq_u8(vshrq_n_u8(q1, 4), m3), xb + 80, scales[is + 5]);
+                    sum += dot16(vshrq_n_u8(q0, 6), xb + 96, scales[is + 6]);
+                    sum += dot16(vshrq_n_u8(q1, 6), xb + 112, scales[is + 7]);
+                    is += 8;
+                    xb += 128;
+#else
+                    int shift = 0;
+                    for (int j = 0; j < 4; ++j) {
+                        uint8_t sc0 = scales[is++];
+                        float dl0 = d * (float)(sc0 & 0xF), ml0 = dmin * (float)(sc0 >> 4);
+                        float s0 = 0.0f, sx0 = 0.0f;
+                        for (int l = 0; l < 16; ++l) {
+                            const float xv = xb[l];
+                            s0 += xv * (float)((q[l] >> shift) & 3);
+                            sx0 += xv;
+                        }
+                        sum += dl0 * s0 - ml0 * sx0;
+                        xb += 16;
+                        uint8_t sc1 = scales[is++];
+                        float dl1 = d * (float)(sc1 & 0xF), ml1 = dmin * (float)(sc1 >> 4);
+                        float s1 = 0.0f, sx1 = 0.0f;
+                        for (int l = 0; l < 16; ++l) {
+                            const float xv = xb[l];
+                            s1 += xv * (float)((q[l + 16] >> shift) & 3);
+                            sx1 += xv;
+                        }
+                        sum += dl1 * s1 - ml1 * sx1;
+                        xb += 16;
+                        shift += 2;
+                    }
+#endif
+                    q += 32;
+                }
+            }
+            return sum;
+        }
         case GGML_Q4_K: return vec_dot_qk_45<false>(p, x, n);
         case GGML_Q5_K: return vec_dot_qk_45<true>(p, x, n);
         case GGML_Q6_K: return vec_dot_q6_k(p, x, n);
@@ -1069,10 +1174,15 @@ inline float q8_fmac(float a, float b, float acc) {
 
 // Portable reference for one (row, token): same integer sums, scalar fp32 accumulation. Never inlined so
 // every caller (any tile width) runs the exact same instruction sequence.
+#if defined(__GNUC__) && !defined(__clang__)
+#define WG_GGUF_NO_TREE_VECT __attribute__((optimize("no-tree-vectorize")))
+#else
+#define WG_GGUF_NO_TREE_VECT
+#endif
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((noinline))
 #endif
-inline float q8_dot_scalar(uint32_t type, const uint8_t* row, const Q8ActRow& x, int64_t K) {
+WG_GGUF_NO_TREE_VECT inline float q8_dot_scalar(uint32_t type, const uint8_t* row, const Q8ActRow& x, int64_t K) {
     float acc = 0.0f, mins = 0.0f;
     int w[32];
     if (type == GGML_Q4_K || type == GGML_Q5_K) {
@@ -1411,7 +1521,7 @@ __attribute__((target(WG_AVX512_TARGET), flatten)) void q8_avx512_entry(const ui
 // ---------------------------------------------------------------------------
 struct Q8IntScalar {
     template <int kType>
-    static inline int legacy(const uint8_t* p, const int8_t* y) {
+    WG_GGUF_NO_TREE_VECT static inline int legacy(const uint8_t* p, const int8_t* y) {
         int isum = 0;
         if constexpr (kType == GGML_Q8_0) {
             for (int j = 0; j < 32; ++j) isum += (int)(int8_t)p[2 + j] * y[j];
@@ -1422,7 +1532,7 @@ struct Q8IntScalar {
         }
         return isum;
     }
-    static inline void q4k_pair(const uint8_t* q, const int8_t* y, int& i0, int& i1) {
+    WG_GGUF_NO_TREE_VECT static inline void q4k_pair(const uint8_t* q, const int8_t* y, int& i0, int& i1) {
         i0 = 0;
         i1 = 0;
         for (int l = 0; l < 32; ++l) {
@@ -1430,7 +1540,7 @@ struct Q8IntScalar {
             i1 += (q[l] >> 4) * y[32 + l];
         }
     }
-    static inline void q6k_group(const uint8_t* ql, const uint8_t* qh, int g, const int8_t* y, int& sa, int& sbb) {
+    WG_GGUF_NO_TREE_VECT static inline void q6k_group(const uint8_t* ql, const uint8_t* qh, int g, const int8_t* y, int& sa, int& sbb) {
         sa = 0;
         sbb = 0;
         for (int l = 0; l < 32; ++l) {
@@ -3598,6 +3708,57 @@ public:
     GgufFile& operator=(const GgufFile&) = delete;
     ~GgufFile() { close(); }
 
+    /**
+     * Reads the whole file sequentially in large blocks on up to `threads` threads (the caller is one
+     * of them) so the mapping is served from the page cache instead of random page faults. Returns
+     * the bytes read; 0 when no file is open. A helper thread that cannot start leaves its range to
+     * the threads that did.
+     */
+    size_t prewarm_page_cache(int threads) const {
+        if (!base_ || size_ == 0) return 0;
+#ifdef _WIN32
+        (void)threads;
+        prewarm();
+        return size_;
+#else
+        if (fd_ < 0) return 0;
+#if defined(POSIX_FADV_SEQUENTIAL)
+        ::posix_fadvise(fd_, 0, 0, POSIX_FADV_SEQUENTIAL);
+#endif
+        constexpr size_t kBlock = 8ULL << 20;
+        const size_t nblocks = (size_ + kBlock - 1) / kBlock;
+        const int n = std::max(1, std::min<int>(threads, (int)std::min<size_t>(nblocks, 64)));
+        std::atomic<size_t> next{0}, total{0};
+        const int fd = fd_;
+        auto drain = [&]() {
+            std::vector<uint8_t> buf(kBlock);
+            for (size_t b = next.fetch_add(1); b < nblocks; b = next.fetch_add(1)) {
+                const size_t off = b * kBlock;
+                const size_t want = std::min(kBlock, size_ - off);
+                size_t got = 0;
+                while (got < want) {
+                    const ssize_t r = ::pread(fd, buf.data(), want - got, (off_t)(off + got));
+                    if (r < 0 && errno == EINTR) continue;
+                    if (r <= 0) break;
+                    got += (size_t)r;
+                }
+                total.fetch_add(got);
+            }
+        };
+        std::vector<std::thread> pool;
+        for (int t = 1; t < n; ++t) {
+            try {
+                pool.emplace_back(drain);
+            } catch (const std::system_error&) {
+                break;
+            }
+        }
+        drain();
+        for (auto& th : pool) th.join();
+        return total.load();
+#endif
+    }
+
     static bool has_gguf_magic(const std::string& path) {
 #ifdef _WIN32
         std::wstring wpath = ink::win32::utf8_to_wide(path);
@@ -3661,8 +3822,11 @@ public:
             throw std::runtime_error("gguf: file too small (truncated header): " + path);
         }
         void* m = ::mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
-        ::close(fd);
-        if (m == MAP_FAILED) throw std::runtime_error("gguf: mmap failed: " + path);
+        if (m == MAP_FAILED) {
+            ::close(fd);
+            throw std::runtime_error("gguf: mmap failed: " + path);
+        }
+        fd_ = fd;
         base_ = static_cast<const uint8_t*>(m);
 #endif
         try {
@@ -3692,6 +3856,10 @@ public:
         win_file_ = nullptr;
 #else
         if (base_) ::munmap(const_cast<uint8_t*>(base_), size_);
+        if (fd_ >= 0) {
+            ::close(fd_);
+            fd_ = -1;
+        }
 #endif
         base_ = nullptr;
         size_ = 0;
@@ -3708,6 +3876,47 @@ public:
     size_t file_size() const { return size_; }
     const uint8_t* raw_data() const { return base_; }
     size_t data_offset() const { return data_off_; }
+    size_t tensor_file_offset(const GgufTensor& t) const { return data_off_ + (size_t)t.offset; }
+
+    bool read_range(size_t file_offset, void* dst, size_t bytes) const {
+        if (!dst || file_offset > size_ || bytes > size_ - file_offset) return false;
+        if (bytes == 0) return true;
+#if !defined(_WIN32)
+        if (fd_ >= 0) {
+            uint8_t* out = static_cast<uint8_t*>(dst);
+            size_t done = 0;
+            while (done < bytes) {
+                const ssize_t r = ::pread(fd_, out + done, bytes - done, static_cast<off_t>(file_offset + done));
+                if (r <= 0) {
+                    if (r < 0 && errno == EINTR) continue;
+                    return false;
+                }
+                done += static_cast<size_t>(r);
+            }
+            return true;
+        }
+#endif
+        if (!base_) return false;
+        std::memcpy(dst, base_ + file_offset, bytes);
+        return true;
+    }
+
+    void advise_dontneed(size_t file_offset, size_t bytes) const {
+#if !defined(_WIN32)
+        if (!base_ || bytes == 0 || file_offset >= size_) return;
+        const long pg = ::sysconf(_SC_PAGESIZE);
+        const size_t page = (pg > 0) ? static_cast<size_t>(pg) : 4096u;
+        const size_t end = std::min(size_, file_offset + bytes);
+        const size_t lo = (file_offset + page - 1u) & ~(page - 1u);
+        const size_t hi = end & ~(page - 1u);
+        if (hi > lo) {
+            (void)::madvise(const_cast<uint8_t*>(base_ + lo), hi - lo, MADV_DONTNEED);
+        }
+#else
+        (void)file_offset;
+        (void)bytes;
+#endif
+    }
 
     // Promote the private file mapping to PROT_READ|PROT_WRITE (copy-on-write, never modifying the
     // read-only file on disk) so Linux UMA GPU drivers (e.g. Intel i915/Mesa ANV userptr) can pin
@@ -3776,6 +3985,8 @@ private:
 #ifdef _WIN32
     void* win_file_ = nullptr;
     void* win_map_ = nullptr;
+#else
+    int fd_ = -1;
 #endif
     const uint8_t* base_ = nullptr;
     size_t size_ = 0;

@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <random>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -261,16 +263,65 @@ struct ThinkingBudgetTracker {
     int32_t end_message_id = -1;
     bool in_thinking = false;
     int thinking_tokens = 0;
+    bool muse_mode = false;
+    int32_t muse_start_id = -1;
+    int32_t muse_message_id = -1;
+    bool muse_in_header = false;
+    std::string muse_hdr_buf;
+    std::function<std::string(int32_t)> muse_decode;
 
     void configure(int32_t think_start, int32_t think_end, int32_t end_msg, bool starts_in_thinking) {
+        muse_mode = false;
+        muse_in_header = false;
+        muse_hdr_buf.clear();
+        muse_decode = nullptr;
         thinking_id = think_start;
         end_message_id = (think_end >= 0) ? think_end : end_msg;
         in_thinking = starts_in_thinking && (thinking_id >= 0) && (end_message_id >= 0);
         thinking_tokens = 0;
     }
 
+    void configure_muse(int32_t start_id, int32_t msg_id, int32_t eom_id,
+                        std::function<std::string(int32_t)> decode_fn,
+                        bool starts_in_content = false) {
+        muse_mode = (msg_id >= 0 && eom_id >= 0);
+        muse_start_id = start_id;
+        muse_message_id = msg_id;
+        end_message_id = eom_id;
+        thinking_id = msg_id;
+        muse_in_header = muse_mode && !starts_in_content;
+        muse_hdr_buf.clear();
+        muse_decode = std::move(decode_fn);
+        in_thinking = false;
+        thinking_tokens = 0;
+    }
+
     void on_token(int32_t tid) {
-        if (budget <= 0 || thinking_id < 0 || end_message_id < 0) return;
+        if (budget <= 0) return;
+        if (muse_mode) {
+            if ((muse_start_id >= 0 && tid == muse_start_id) || tid == end_message_id) {
+                in_thinking = false;
+                muse_in_header = true;
+                muse_hdr_buf.clear();
+                return;
+            }
+            if (tid == muse_message_id) {
+                in_thinking = (muse_hdr_buf.find("to=self") != std::string::npos);
+                if (in_thinking) thinking_tokens = 0;
+                muse_in_header = false;
+                muse_hdr_buf.clear();
+                return;
+            }
+            if (muse_in_header) {
+                if (muse_decode) muse_hdr_buf += muse_decode(tid);
+                return;
+            }
+            if (in_thinking) {
+                ++thinking_tokens;
+            }
+            return;
+        }
+        if (thinking_id < 0 || end_message_id < 0) return;
         if (tid == thinking_id) {
             in_thinking = true;
             thinking_tokens = 0;
@@ -306,16 +357,213 @@ struct DraftTokenDist {
     float pre_conf;
 };
 
+static constexpr int kMaxDf2TreeNodes = 16;
+static constexpr int kMaxMtpTreeNodes = 8;
+
+struct DFlash2TreeResult {
+    int32_t num_nodes = 0;
+    int32_t token_id[kMaxDf2TreeNodes] = {};
+    int32_t parent[kMaxDf2TreeNodes] = {};
+    int32_t depth[kMaxDf2TreeNodes] = {};
+    uint32_t ancestor_mask[kMaxDf2TreeNodes] = {};
+    float node_score[kMaxDf2TreeNodes] = {};
+    DraftTokenDist q_dist[kMaxDf2TreeNodes] = {};
+};
+
+struct SpecTreeVerifyResult {
+    int accepted = 0;
+    int32_t next_token = 0;
+    int32_t accepted_tokens[kMaxDf2TreeNodes] = {};
+    int32_t path_nodes[kMaxDf2TreeNodes] = {};
+};
+
+inline float compute_topk_pre_conf(const float* scores, int count, float best_score) {
+    if (!scores || count <= 0) return 1.0f;
+    float sum = 0.0f;
+    for (int k = 0; k < count; ++k) {
+        float diff = scores[k] - best_score;
+        if (diff > 0.0f) diff = 0.0f;
+        if (diff > -80.0f) sum += std::exp(diff);
+    }
+    if (!(sum > 0.0f)) return 1.0f;
+    float p = 1.0f / sum;
+    return (p < 0.0f) ? 0.0f : ((p > 1.0f) ? 1.0f : p);
+}
+
 struct DFlash2SelectParams {
     float inv_temp;
     float top_p;
     int32_t top_k;
     float softcap;
-    float u[8];
+    float u[16];
     uint64_t keyed_seed;
     uint32_t keyed_base_pos;
     int32_t use_keyed_coupling;
+    float min_p = 0.0f;
 };
+
+inline uint64_t mtp_splitmix64(uint64_t& x) {
+    uint64_t z = (x += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+inline void mtp_select_wor_from_topk(
+    const float* top_vals,
+    const int32_t* top_ids,
+    int top_k_in,
+    int want_n,
+    float inv_temp,
+    float top_p,
+    int top_k_filter,
+    float min_p,
+    uint64_t seed,
+    int32_t* out_toks,
+    DraftTokenDist* out_q) {
+    const int k_cap = std::min(16, std::max(0, top_k_in));
+    if (k_cap == 0 || want_n <= 0) {
+        if (out_q) {
+            out_q->count = 0;
+            out_q->pre_conf = 0.0f;
+        }
+        return;
+    }
+    int order[16];
+    for (int i = 0; i < k_cap; ++i) order[i] = i;
+    for (int i = 0; i < k_cap; ++i) {
+        int best = i;
+        for (int j = i + 1; j < k_cap; ++j) {
+            const float vj = top_vals[order[j]];
+            const float vb = top_vals[order[best]];
+            if (vj > vb || (vj == vb && top_ids[order[j]] < top_ids[order[best]])) {
+                best = j;
+            }
+        }
+        int tmp = order[i];
+        order[i] = order[best];
+        order[best] = tmp;
+    }
+
+    if (!(inv_temp > 0.0f)) {
+        for (int r = 0; r < want_n; ++r) {
+            out_toks[r] = top_ids[order[std::min(r, k_cap - 1)]];
+        }
+        if (out_q) {
+            out_q->count = 1;
+            out_q->ids[0] = top_ids[order[0]];
+            out_q->probs[0] = 1.0f;
+            out_q->pre_conf = 1.0f;
+        }
+        return;
+    }
+
+    int eff_k = k_cap;
+    if (top_k_filter > 0 && top_k_filter < eff_k) eff_k = top_k_filter;
+
+    float probs[16] = {};
+    int32_t ids[16] = {};
+    const float max_v = top_vals[order[0]] * inv_temp;
+    float sum = 0.0f;
+    for (int i = 0; i < eff_k; ++i) {
+        const float d = top_vals[order[i]] * inv_temp - max_v;
+        const float p = (d > -80.0f) ? std::exp(d) : 0.0f;
+        probs[i] = p;
+        ids[i] = top_ids[order[i]];
+        sum += p;
+    }
+    if (sum > 0.0f) {
+        const float inv_s = 1.0f / sum;
+        for (int i = 0; i < eff_k; ++i) probs[i] *= inv_s;
+    } else {
+        probs[0] = 1.0f;
+        eff_k = 1;
+    }
+
+    int kept = eff_k;
+    if (min_p > 0.0f) {
+        const float thresh = probs[0] * min_p;
+        int n_keep = 1;
+        for (int i = 1; i < kept; ++i) {
+            if (probs[i] >= thresh) n_keep = i + 1;
+            else break;
+        }
+        kept = n_keep;
+    }
+    if (top_p > 0.0f && top_p < 1.0f) {
+        float cum = 0.0f;
+        int n_keep = kept;
+        for (int i = 0; i < kept; ++i) {
+            cum += probs[i];
+            if (cum >= top_p) {
+                n_keep = i + 1;
+                break;
+            }
+        }
+        kept = std::max(1, n_keep);
+    }
+
+    float norm_s = 0.0f;
+    for (int i = 0; i < kept; ++i) norm_s += probs[i];
+    if (norm_s > 0.0f) {
+        const float inv_n = 1.0f / norm_s;
+        for (int i = 0; i < kept; ++i) probs[i] *= inv_n;
+    } else {
+        probs[0] = 1.0f;
+        kept = 1;
+    }
+
+    if (out_q) {
+        out_q->count = kept;
+        for (int i = 0; i < kept; ++i) {
+            out_q->ids[i] = ids[i];
+            out_q->probs[i] = probs[i];
+        }
+        out_q->pre_conf = probs[0];
+    }
+
+    bool used[16] = {};
+    uint64_t rng_st = seed;
+    for (int r = 0; r < want_n; ++r) {
+        float rem_sum = 0.0f;
+        for (int i = 0; i < kept; ++i) {
+            if (!used[i]) rem_sum += probs[i];
+        }
+        int pick = -1;
+        if (rem_sum > 0.0f) {
+            const double u = static_cast<double>(mtp_splitmix64(rng_st) >> 11) * (1.0 / 9007199254740992.0);
+            float target = static_cast<float>(u) * rem_sum;
+            float acc = 0.0f;
+            for (int i = 0; i < kept; ++i) {
+                if (used[i]) continue;
+                acc += probs[i];
+                pick = i;
+                if (acc >= target) break;
+            }
+        }
+        if (pick >= 0) {
+            used[pick] = true;
+            out_toks[r] = ids[pick];
+        } else {
+            int32_t fallback = top_ids[order[0]];
+            for (int i = 0; i < k_cap; ++i) {
+                const int32_t cand = top_ids[order[i]];
+                bool dup = false;
+                for (int prev = 0; prev < r; ++prev) {
+                    if (out_toks[prev] == cand) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    fallback = cand;
+                    break;
+                }
+            }
+            out_toks[r] = fallback;
+        }
+    }
+}
 
 inline std::vector<std::vector<std::pair<double, int32_t>>> draft_token_dists_to_vec(
     const DraftTokenDist* src, int num_draft) {
@@ -639,6 +887,7 @@ inline int32_t argmax_token(const float* logits, int vocab_size) {
 }
 
 inline float apply_softcap_scalar(float v, float softcap, float inv_cap) {
+    if (v == -std::numeric_limits<float>::infinity()) return v;
     return (softcap > 0.0f) ? (std::tanh(v * inv_cap) * softcap) : v;
 }
 
@@ -735,6 +984,10 @@ inline std::vector<std::pair<double, int32_t>> build_filtered_distribution(
     }
 
     const double prune_eps = (vocab_size > 1024 && top_k <= 0 && min_p <= 0.0f) ? 1e-9 : 0.0;
+    const bool use_min_p_floor = (min_p > 0.0f) && !(has_bias && bias_val < 0.0f);
+    const float min_p_logit_floor = use_min_p_floor
+        ? (max_l + temp * (static_cast<float>(std::log(std::min(1.0, static_cast<double>(min_p)))) - 1e-4f))
+        : -std::numeric_limits<float>::infinity();
     probs.reserve(vocab_size > 1024 ? 1024 : (size_t)vocab_size);
     double sum = 0.0;
     size_t dp_idx = 0;
@@ -746,6 +999,7 @@ inline std::vector<std::pair<double, int32_t>> build_filtered_distribution(
             v -= dp[dp_idx].second;
             ++dp_idx;
         }
+        if (use_min_p_floor && v < min_p_logit_floor) continue;
         double w = std::exp((double)(v - max_l) * (double)inv_t);
         sum += w;
         if (w > prune_eps) {
@@ -1184,6 +1438,180 @@ inline SpecVerifyResult speculative_verify_sequence(
     return res;
 }
 
+inline SpecTreeVerifyResult speculative_verify_tree_greedy(
+    const DFlash2TreeResult& tree,
+    const int32_t* verify_argmax) {
+    SpecTreeVerifyResult res{};
+    if (tree.num_nodes <= 0 || !verify_argmax) return res;
+    const int n = std::min(tree.num_nodes, kMaxDf2TreeNodes);
+    int cur = 0;
+    res.path_nodes[0] = 0;
+    while (true) {
+        const int32_t target_tok = verify_argmax[cur];
+        int matched = -1;
+        for (int c = cur + 1; c < n; ++c) {
+            if (tree.parent[c] == cur && tree.token_id[c] == target_tok) {
+                matched = c;
+                break;
+            }
+        }
+        if (matched < 0) {
+            res.next_token = target_tok;
+            return res;
+        }
+        res.accepted_tokens[res.accepted] = target_tok;
+        ++res.accepted;
+        res.path_nodes[res.accepted] = matched;
+        cur = matched;
+    }
+}
+
+inline SpecTreeVerifyResult speculative_verify_tree_sampled(
+    const DFlash2TreeResult& tree,
+    const float* target_logits,
+    int vocab_size,
+    float temp,
+    float top_p,
+    std::mt19937& rng,
+    float softcap = 0.0f,
+    const ThinkingBudgetTracker* think_tracker = nullptr,
+    int top_k = 0,
+    float min_p = 0.0f,
+    const DryRepetitionTracker* dry_tracker = nullptr) {
+    SpecTreeVerifyResult res{};
+    if (tree.num_nodes <= 0 || !target_logits || vocab_size <= 0) return res;
+    const int n = std::min(tree.num_nodes, kMaxDf2TreeNodes);
+    ThinkingBudgetTracker local_think = think_tracker ? *think_tracker : ThinkingBudgetTracker{};
+    const bool use_think_bias = (local_think.budget > 0 && local_think.end_message_id >= 0);
+    const bool use_dry = (dry_tracker != nullptr && dry_tracker->enabled());
+    std::vector<std::pair<int32_t, float>> dry_pens;
+    std::uniform_real_distribution<double> udist(0.0, 1.0);
+
+    int cur = 0;
+    res.path_nodes[0] = 0;
+    while (true) {
+        const float bval = use_think_bias ? local_think.end_message_bias() : 0.0f;
+        const int32_t btok = (bval > 0.0f) ? local_think.end_message_id : -1;
+        const std::vector<std::pair<int32_t, float>>* dp = nullptr;
+        if (use_dry) {
+            dry_tracker->compute_penalties(res.accepted_tokens, res.accepted, dry_pens, false);
+            if (!dry_pens.empty()) dp = &dry_pens;
+        }
+        auto p = build_filtered_distribution(
+            target_logits + (size_t)cur * (size_t)vocab_size, vocab_size, temp, top_p, softcap,
+            btok, bval, top_k, min_p, dp);
+
+        int children[kMaxDf2TreeNodes];
+        int m = 0;
+        for (int c = cur + 1; c < n; ++c) {
+            if (tree.parent[c] == cur) {
+                children[m++] = c;
+            }
+        }
+        if (m == 0) {
+            res.next_token = sample_from_distribution(p, rng);
+            return res;
+        }
+
+        if (temp <= 0.0f) {
+            const int32_t best_tok = p.empty() ? 0 : p[0].second;
+            int matched = -1;
+            for (int j = 0; j < m; ++j) {
+                if (tree.token_id[children[j]] == best_tok) {
+                    matched = children[j];
+                    break;
+                }
+            }
+            if (matched < 0) {
+                res.next_token = best_tok;
+                return res;
+            }
+            res.accepted_tokens[res.accepted] = best_tok;
+            ++res.accepted;
+            res.path_nodes[res.accepted] = matched;
+            if (use_think_bias) local_think.on_token(best_tok);
+            cur = matched;
+            continue;
+        }
+
+        std::vector<std::pair<double, int32_t>> p_res = p;
+        std::vector<std::pair<double, int32_t>> q_res;
+        const DraftTokenDist& q_src = tree.q_dist[children[0]];
+        const int q_cnt = std::min(16, std::max(0, q_src.count));
+        q_res.reserve((size_t)q_cnt);
+        double q_sum0 = 0.0;
+        for (int k = 0; k < q_cnt; ++k) {
+            const double qp = static_cast<double>(q_src.probs[k]);
+            if (qp > 0.0) {
+                q_res.push_back({qp, q_src.ids[k]});
+                q_sum0 += qp;
+            }
+        }
+        if (q_sum0 > 0.0) {
+            const double inv_q0 = 1.0 / q_sum0;
+            for (auto& kv : q_res) kv.first *= inv_q0;
+        }
+
+        bool accepted_child = false;
+        for (int j = 0; j < m; ++j) {
+            const int c = children[j];
+            const int32_t x = tree.token_id[c];
+            const double px = lookup_prob(p_res, x);
+            const double qx = lookup_prob(q_res, x);
+            const double u = udist(rng);
+            if (qx > 0.0 && u * qx < px) {
+                res.accepted_tokens[res.accepted] = x;
+                ++res.accepted;
+                res.path_nodes[res.accepted] = c;
+                if (use_think_bias) local_think.on_token(x);
+                cur = c;
+                accepted_child = true;
+                break;
+            }
+
+            std::vector<std::pair<double, int32_t>> p_next;
+            p_next.reserve(p_res.size());
+            double p_sum = 0.0;
+            for (const auto& kv : p_res) {
+                const double w = kv.first - lookup_prob(q_res, kv.second);
+                if (w > 0.0) {
+                    p_next.push_back({w, kv.second});
+                    p_sum += w;
+                }
+            }
+            if (p_sum > 0.0) {
+                const double inv_p = 1.0 / p_sum;
+                for (auto& kv : p_next) kv.first *= inv_p;
+                p_res = std::move(p_next);
+            } else {
+                p_res.clear();
+                break;
+            }
+
+            std::vector<std::pair<double, int32_t>> q_next;
+            q_next.reserve(q_res.size());
+            double q_sum = 0.0;
+            for (const auto& kv : q_res) {
+                if (kv.second != x && kv.first > 0.0) {
+                    q_next.push_back(kv);
+                    q_sum += kv.first;
+                }
+            }
+            if (q_sum > 0.0) {
+                const double inv_q = 1.0 / q_sum;
+                for (auto& kv : q_next) kv.first *= inv_q;
+                q_res = std::move(q_next);
+            } else {
+                q_res.clear();
+            }
+        }
+        if (accepted_child) continue;
+
+        res.next_token = p_res.empty() ? sample_from_distribution(p, rng) : sample_from_distribution(p_res, rng);
+        return res;
+    }
+}
+
 inline bool build_filtered_distribution_from_shards(
     const SampledRowSummary* summaries,
     const SampledCand* const* shard_cands,
@@ -1256,10 +1684,11 @@ inline bool build_filtered_distribution_from_shards(
     if (top_k > 0) {
         std::sort(out_dist.begin(), out_dist.end(), cmp_desc);
         size_t need = std::min((size_t)top_k, (size_t)vocab_size);
-        bool all_topk_exact = (out_dist.size() >= need) &&
-            (need == (size_t)vocab_size || out_dist[need - 1].first > u_global);
+        bool all_topk_exact =
+            (out_dist.size() >= need && (need == (size_t)vocab_size || out_dist[need - 1].first > u_global)) ||
+            (u_global <= 0.0 && !out_dist.empty());
         if (all_topk_exact) {
-            out_dist.resize(need);
+            if (out_dist.size() > need) out_dist.resize(need);
             double topk_sum = 0.0;
             for (const auto& kv : out_dist) topk_sum += kv.first;
             if (topk_sum <= 0.0) return false;

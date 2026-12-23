@@ -32,14 +32,23 @@
 // natively (F32/Q4_0/Q4_1/Q8_0/Q4_K/Q6_K) are uploaded verbatim while they fit the device budget
 // (src/vulkan/vk_gguf_backend.hpp); Q/K/V and gate/up run as one fused batched-GEMM submit each. Every
 // other matrix, attention, norms, RoPE and the KV cache stay on this CPU engine.
+#include "elastic_decode.hpp"
+#include "fitq_loader.hpp"
 #include "gguf_loader.hpp"
+#include "metal/gguf_metal.hpp"
+#include <deque>
 #include "hw_affinity.hpp"
+#include "memory_budget.hpp"
 #include "model_family.hpp"
+#include "ngram_drafter.hpp"
 #include "plugin_loader.hpp"
+#include "pp_comm.hpp"
+#include "pp_wan_scheduler.hpp"
 #include "prefix_cache.hpp"
 #include "runtime_profile.hpp"
 #include "sampling.hpp"
 #include "ssd_prefix_cache.hpp"
+#include "telemetry.hpp"
 #include "tokenizer.hpp"
 #ifdef WARPGRID_VULKAN
 #include "vulkan/vk_device_pool.hpp"
@@ -385,32 +394,214 @@ struct GenericConfig {
     // Fields read by OpenAIServer (inert for this engine)
     int rel_extent = 0;
     float final_logit_softcapping = 0.0f;
+    bool is_gemma4 = false;
+    int head_dim_swa = 0;
+    int rope_dim_swa = 0;
+    float rope_theta_swa = 10000.0f;
+    float embed_scale = 1.0f;
+    int shared_kv_layers = 0;
+    std::vector<int> layer_kv_heads;
+    std::vector<uint8_t> layer_is_swa;
+};
+
+struct FitqMatrixView {
+    const FitqTensorMeta* meta = nullptr;
+    const uint8_t* primary = nullptr;
+    const uint16_t* scales = nullptr;
+    const uint32_t* sign_in = nullptr;
+    const uint32_t* sign_out = nullptr;
+    std::vector<uint8_t> owned_primary;
+    std::vector<uint8_t> owned_scales;
+    std::vector<uint8_t> owned_sin;
+    std::vector<uint8_t> owned_sout;
 };
 
 struct GgufMatrix {
     uint32_t type = 0;
     const uint8_t* data = nullptr;
-    int64_t K = 0; // inner (row length)
-    int64_t N = 0; // rows (outputs)
+    int64_t K = 0;
+    int64_t N = 0;
     size_t row_bytes = 0;
+    const FitqMatrixView* fitq = nullptr;
+    int mtl_id = -1;
     const uint8_t* row(int64_t n) const { return data + (size_t)n * row_bytes; }
 };
 
+struct ColdExpertLoc {
+    size_t off_gate = 0;
+    size_t bytes_gate = 0;
+    size_t off_up = 0;
+    size_t bytes_up = 0;
+    size_t off_down = 0;
+    size_t bytes_down = 0;
+    uint32_t type_gate = 0;
+    uint32_t type_up = 0;
+    uint32_t type_down = 0;
+    int64_t K_gu = 0;
+    int64_t N_gu = 0;
+    size_t rb_gu = 0;
+    size_t rb_up = 0;
+    int64_t K_dn = 0;
+    int64_t N_dn = 0;
+    size_t rb_dn = 0;
+    bool is_cold() const { return bytes_down > 0; }
+};
+
+struct GenericColdMoeStats {
+    int cold_pct = 0;
+    int cache_mb = 0;
+    int cold_experts_total = 0;
+    int hot_experts_total = 0;
+    size_t cold_bytes_spilled = 0;
+    uint64_t cache_hits = 0;
+    uint64_t cache_misses = 0;
+    uint64_t pread_bytes = 0;
+    uint64_t evictions = 0;
+};
+
+class GenericColdMoeCache {
+public:
+    struct Entry {
+        uint64_t key = UINT64_MAX;
+        uint64_t last_use = 0;
+        std::vector<uint8_t> gu_buf;
+        std::vector<uint8_t> dn_buf;
+        size_t up_offset = 0;
+    };
+
+    void configure(size_t budget_bytes, size_t expert_bytes) {
+        slots_.clear();
+        key_to_slot_.clear();
+        clock_ = 0;
+        hits_ = misses_ = pread_bytes_ = evictions_ = 0;
+        if (budget_bytes == 0 || expert_bytes == 0) {
+            max_slots_ = 0;
+            return;
+        }
+        max_slots_ = std::max<size_t>(1, budget_bytes / expert_bytes);
+        slots_.resize(max_slots_);
+    }
+
+    bool fetch(const gguf::GgufFile& g, int layer, int expert, const ColdExpertLoc& loc,
+               GgufMatrix& out_gate, GgufMatrix& out_up, GgufMatrix& out_down) {
+        const uint64_t key = (static_cast<uint64_t>(layer) << 32) | static_cast<uint32_t>(expert);
+        if (max_slots_ > 0) {
+            auto it = key_to_slot_.find(key);
+            if (it != key_to_slot_.end()) {
+                Entry& e = slots_[it->second];
+                e.last_use = ++clock_;
+                ++hits_;
+                bind_views(e, loc, out_gate, out_up, out_down);
+                return true;
+            }
+        }
+        ++misses_;
+        Entry* target = nullptr;
+        if (max_slots_ > 0) {
+            size_t victim = 0;
+            uint64_t oldest = UINT64_MAX;
+            for (size_t i = 0; i < slots_.size(); ++i) {
+                if (slots_[i].key == UINT64_MAX) {
+                    victim = i;
+                    oldest = 0;
+                    break;
+                }
+                if (slots_[i].last_use < oldest) {
+                    oldest = slots_[i].last_use;
+                    victim = i;
+                }
+            }
+            if (slots_[victim].key != UINT64_MAX) {
+                key_to_slot_.erase(slots_[victim].key);
+                ++evictions_;
+            }
+            target = &slots_[victim];
+            target->key = key;
+            target->last_use = ++clock_;
+            key_to_slot_[key] = victim;
+        } else {
+            target = &scratch_;
+        }
+        if (!load_entry(g, loc, *target)) {
+            if (max_slots_ > 0 && target->key == key) {
+                key_to_slot_.erase(key);
+                target->key = UINT64_MAX;
+            }
+            return false;
+        }
+        bind_views(*target, loc, out_gate, out_up, out_down);
+        return true;
+    }
+
+    size_t max_slots() const { return max_slots_; }
+    uint64_t hits() const { return hits_; }
+    uint64_t misses() const { return misses_; }
+    uint64_t pread_bytes() const { return pread_bytes_; }
+    uint64_t evictions() const { return evictions_; }
+
+private:
+    bool load_entry(const gguf::GgufFile& g, const ColdExpertLoc& loc, Entry& e) {
+        const bool contiguous_gu = (loc.off_up == loc.off_gate + loc.bytes_gate);
+        const size_t gu_total = loc.bytes_gate + loc.bytes_up;
+        if (e.gu_buf.size() < gu_total) e.gu_buf.resize(gu_total);
+        if (e.dn_buf.size() < loc.bytes_down) e.dn_buf.resize(loc.bytes_down);
+        e.up_offset = loc.bytes_gate;
+        if (contiguous_gu) {
+            if (!g.read_range(loc.off_gate, e.gu_buf.data(), gu_total)) return false;
+        } else {
+            if (!g.read_range(loc.off_gate, e.gu_buf.data(), loc.bytes_gate)) return false;
+            if (!g.read_range(loc.off_up, e.gu_buf.data() + e.up_offset, loc.bytes_up)) return false;
+        }
+        if (!g.read_range(loc.off_down, e.dn_buf.data(), loc.bytes_down)) return false;
+        pread_bytes_ += gu_total + loc.bytes_down;
+        return true;
+    }
+
+    static void bind_views(const Entry& e, const ColdExpertLoc& loc,
+                           GgufMatrix& out_gate, GgufMatrix& out_up, GgufMatrix& out_down) {
+        out_gate = GgufMatrix{loc.type_gate, e.gu_buf.data(), loc.K_gu, loc.N_gu, loc.rb_gu};
+        out_up = GgufMatrix{loc.type_up, e.gu_buf.data() + e.up_offset, loc.K_gu, loc.N_gu, loc.rb_up};
+        out_down = GgufMatrix{loc.type_down, e.dn_buf.data(), loc.K_dn, loc.N_dn, loc.rb_dn};
+    }
+
+    size_t max_slots_ = 0;
+    std::vector<Entry> slots_;
+    Entry scratch_;
+    std::unordered_map<uint64_t, size_t> key_to_slot_;
+    uint64_t clock_ = 0;
+    uint64_t hits_ = 0;
+    uint64_t misses_ = 0;
+    uint64_t pread_bytes_ = 0;
+    uint64_t evictions_ = 0;
+};
+
 struct GenericLayer {
-    std::vector<float> attn_norm, post_attn_norm, ffn_norm, post_ffn_norm, q_norm, k_norm, bq, bk, bv;
+    std::vector<float> attn_norm, ffn_norm, q_norm, k_norm, bq, bk, bv;
+    std::vector<float> post_attn_norm, post_ffw_norm, post_ffw_norm_1, pre_ffw_norm_2, post_ffw_norm_2;
+    std::vector<float> ffn_gate_inp_s, ffn_down_exps_s;
     float layer_output_scale = 1.0f;
     bool has_layer_output_scale = false;
+    bool is_swa = false;
+    int num_kv_heads = 0;
+    int head_dim = 0;
+    int rope_dim = 0;
+    int sliding_window = 0;
+    bool has_v_proj = true;
+    bool has_kv = true;
+    int kv_source = 0;
+    bool v_norm = false;
     GgufMatrix wq, wk, wv, wo, w_gate, w_up, w_down;
-    // MLA attention weights (active when cfg.is_mla == true)
+    GgufMatrix inp_gate, ple_proj;
+    std::vector<float> post_norm;
     GgufMatrix wq_a, wq_b, wkv_a, wkv_b, wk_b, wv_b;
     std::vector<float> q_a_norm, kv_a_norm;
-    bool wv_b_transposed = false; // true when attn_v_b is 3D [v_head_dim, kv_lora_rank, Hq]
-    // Routed MoE layer weights (active when is_moe == true)
+    bool wv_b_transposed = false;
     bool is_moe = false;
-    GgufMatrix ffn_gate_inp; // [D, expert_count] router projection
+    GgufMatrix ffn_gate_inp;
     std::vector<float> ffn_gate_inp_b, ffn_exp_probs_b;
-    std::vector<GgufMatrix> exp_gate, exp_up, exp_down; // [expert_count]
-    GgufMatrix sh_gate, sh_up, sh_down, sh_gate_inp;    // optional shared expert + optional sigmoid gate
+    std::vector<GgufMatrix> exp_gate, exp_up, exp_down;
+    std::vector<ColdExpertLoc> cold_locs;
+    GgufMatrix sh_gate, sh_up, sh_down, sh_gate_inp;
 };
 
 // Llama-3 RoPE frequency scaling (Meta's apply_scaling / HF rope_type "llama3"): high-frequency pairs
@@ -532,6 +723,18 @@ inline float ffn_gate_act(float x, bool geglu) {
     return x / (1.0f + std::exp(-x));
 }
 
+inline void rms_norm_no_weight_row(const float* x, float* y, int n, float eps) {
+    double ss = 0.0;
+    for (int i = 0; i < n; ++i) ss += (double)x[i] * x[i];
+    float r = (float)(1.0 / std::sqrt(ss / n + eps));
+    for (int i = 0; i < n; ++i) y[i] = x[i] * r;
+}
+
+inline float gelu_tanh_f32(float x) {
+    constexpr float kSqrt2OverPi = 0.7978845608028654f;
+    return 0.5f * x * (1.0f + std::tanh(kSqrt2OverPi * x * (1.0f + 0.044715f * x * x)));
+}
+
 inline bool gguf_arch_uses_neox_rope(const std::string& arch) {
     return arch.rfind("qwen", 0) == 0 || arch == "phi2" || arch == "phi3" ||
            is_gemma_arch(arch) || arch == "stablelm" || arch == "gptneox" || arch == "olmo2";
@@ -586,7 +789,9 @@ inline void configure_tokenizer_from_gguf(const gguf::GgufFile& g, const ModelFa
                 Tokenizer::pre_tokenizer_name(tok.pre_tokenizer));
     }
     const std::string& arch = fam.arch;
-    if (fam.family == ModelFamily::DeepSeekDistill ||
+    if (arch == "gemma4" || (tok.find_special_or_vocab("<|turn>", -1) >= 0 && tok.find_special_or_vocab("<turn|>", -1) >= 0)) {
+        tok.set_chat_template(Tokenizer::ChatTemplate::Gemma4);
+    } else if (fam.family == ModelFamily::DeepSeekDistill ||
         (fam.family == ModelFamily::DeepSeekV2MLA && fam.deepseek_r1_template)) {
         tok.set_chat_template(Tokenizer::ChatTemplate::DeepSeekR1);
     } else if (tok.find_special_or_vocab("<start_of_turn>", -1) >= 0 ||
@@ -614,6 +819,8 @@ public:
     GenericConfig cfg;
     ModelFamilyInfo family_info;
     gguf::GgufFile gguf;
+    FitqFile fitq;
+    bool is_fitq() const { return is_fitq_; }
 
     // Knobs matching OpenAIServer / main.cpp expectations (same names as Qwen4Model)
     int max_slots = 4;
@@ -659,12 +866,16 @@ public:
     bool q8_activations = true;   // INT8 activation GEMM for integer-quantized weights (false: fp32 vec_dot)
     size_t kv_pool_max_bytes = 0; // shared KV block pool cap; 0 = half of physical RAM
     bool quiet = false;
+    int prewarm_threads = 2;
     // Vulkan projection offload (needs a -DWARPGRID_VULKAN build; load() throws otherwise).
     bool use_vulkan = false;
+    bool use_metal = true;
     std::string vulkan_device;    // --vulkan-device: index or case-insensitive name/vendor substring; "" = auto
     std::string vulkan_devices;   // --vulkan-devices: multi-GPU spec ("auto", "all", "0,1", "nvidia,intel")
     bool tp_force = false;        // --tp-force: override anti-straggler guard (e.g. mix discrete GPU + UMA iGPU)
     double vulkan_budget_gb = 0;  // > 0: weight budget on the device (or per GPU in multi-GPU); 0 = automatic
+    /** Resident Vulkan KV in FP16 even when FP32 would fit. */
+    bool vulkan_kv_fp16 = false;
     double ram_budget_gb = 0;     // > 0: host RAM envelope (--ram-budget); 0 = 70% of MemAvailable
     double kv_budget_gb = 0;      // > 0: explicit KV pool cap (--kv-budget-gb)
     // Persistent NVMe prefix cache (--ssd-cache <dir> [--ssd-cache-gb N])
@@ -677,16 +888,91 @@ public:
     // Optional C99 Accelerator / NPU plugin (--plugin <lib.so|lib.dll> [--plugin-config <str>]).
     std::string plugin_path;
     std::string plugin_config;
+    void export_expert_profile(const std::string& path) const {
+        if (path.empty() || expert_hit_counts_.empty()) return;
+        std::error_code ec;
+        std::filesystem::path p(path);
+        for (const auto& part : p) {
+            if (part == "..") return;
+        }
+        const std::filesystem::path parent = p.has_parent_path() ? p.parent_path() : std::filesystem::current_path(ec);
+        const std::filesystem::path canon_parent = std::filesystem::weakly_canonical(parent, ec);
+        if (ec || canon_parent.empty() || !p.has_filename()) return;
+        const std::string safe_path = (canon_parent / p.filename()).string();
+        FILE* f = nullptr;
+#ifdef _WIN32
+        const int fd = ::_open(safe_path.c_str(), _O_WRONLY | _O_CREAT | _O_TRUNC, _S_IREAD | _S_IWRITE);
+        if (fd >= 0) {
+            f = ::_fdopen(fd, "w");
+            if (!f) ::_close(fd);
+        }
+#else
+        int flags = O_WRONLY | O_CREAT | O_TRUNC;
+#ifdef O_NOFOLLOW
+        flags |= O_NOFOLLOW;
+#endif
+#ifdef O_CLOEXEC
+        flags |= O_CLOEXEC;
+#endif
+        const int fd = ::open(safe_path.c_str(), flags, 0600);
+        if (fd >= 0) {
+            if (::fchmod(fd, 0600) == 0) f = ::fdopen(fd, "w");
+            if (!f) ::close(fd);
+        }
+#endif
+        if (!f) return;
+        for (size_t l = 0; l < expert_hit_counts_.size(); ++l) {
+            const auto& row = expert_hit_counts_[l];
+            if (row.empty()) continue;
+            std::vector<int> ord(row.size());
+            for (size_t e = 0; e < row.size(); ++e) ord[e] = (int)e;
+            std::sort(ord.begin(), ord.end(), [&](int a, int b) {
+                return row[(size_t)a] != row[(size_t)b] ? row[(size_t)a] > row[(size_t)b] : a < b;
+            });
+            fprintf(f, "%zu", l);
+            for (int e : ord) fprintf(f, " %d:%llu", e, (unsigned long long)row[(size_t)e]);
+            fprintf(f, "\n");
+        }
+        std::fclose(f);
+    }
 
-    // Weights
+    int cold_moe_pct = 0;
+    int cold_moe_cache_mb = 64;
+    std::string hot_experts_path;
+    std::string export_expert_profile_path;
+
+    PpConfig pp_cfg;
+    PpWanSchedulerConfig pp_wan_cfg;
+    PpWanTelemetry pp_wan_telemetry;
+    PpSpecBatchAdaptiveGate pp_spec_gate;
+    std::unique_ptr<PpComm> pp_comm;
+    int pp_layer_start = 0;
+    int pp_layer_end = -1;
+    uint64_t pp_req_seq = 0;
+    std::atomic<int>* pp_bound_port_out = nullptr;
+
     GgufMatrix tok_embd, output;
+    GgufMatrix per_layer_tok_embd, per_layer_model_proj;
+    std::vector<float> per_layer_proj_norm;
     std::vector<float> output_norm;
     std::vector<GenericLayer> layers;
     RopeTable rope;
     RopeTable rope_local;
     bool has_local_rope_ = false;
+    RopeTable rope_swa;
+
+    GenericColdMoeStats cold_moe_stats() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        GenericColdMoeStats st = cold_moe_stats_;
+        st.cache_hits = cold_moe_cache_.hits();
+        st.cache_misses = cold_moe_cache_.misses();
+        st.pread_bytes = cold_moe_cache_.pread_bytes();
+        st.evictions = cold_moe_cache_.evictions();
+        return st;
+    }
 
     GenericTransformerModel() = default;
+    virtual ~GenericTransformerModel() = default;
     GenericTransformerModel(const GenericTransformerModel&) = delete;
     GenericTransformerModel& operator=(const GenericTransformerModel&) = delete;
 
@@ -697,56 +983,98 @@ public:
         think_id_ = -1;
         think_end_id_ = -1;
         std::string file = path;
+        bool use_fitq = false;
+        std::string fitq_dir;
         std::error_code ec;
         if (std::filesystem::is_directory(path, ec)) {
-            file = find_gguf_in_dir(path);
-            if (file.empty()) {
-                throw std::runtime_error("generic engine: no .gguf file in " + path +
-                                         " (safetensors checkpoints of this family must be converted to GGUF first)");
+            size_t fitq_count = 0u;
+            for (const auto& entry : std::filesystem::directory_iterator(path, ec)) {
+                if (ec) break;
+                std::error_code fec;
+                if (entry.is_regular_file(fec) && entry.path().extension() == ".fitq") ++fitq_count;
+            }
+            if (fitq_count > 1u) {
+                (void)find_fitq_file(path);
+            }
+            if (fitq_count == 1u) {
+                file = find_fitq_file(path);
+                use_fitq = true;
+                fitq_dir = path;
+            } else {
+                file = find_gguf_in_dir(path);
+                if (file.empty()) {
+                    throw std::runtime_error("generic engine: no .gguf file in " + path +
+                                             " (safetensors checkpoints of this family must be converted to GGUF first)");
+                }
             }
         }
         plugin_.reset();
         plugin_ids_.clear();
         plugin_out_ = -1;
 #ifdef WARPGRID_VULKAN
-        // Release any zero-copy imported Vulkan host mappings before gguf.open() unmaps the previous file.
         vk_.reset();
         vk_pool_.reset();
 #endif
-        gguf.open(file);
-        const uint64_t avail_at_open = read_host_avail_bytes();
-        if (!quiet && avail_at_open > 0 && gguf.file_size() > (avail_at_open * 9ull) / 10ull) {
-            fprintf(stderr,
-                    "[generic] WARNING: model file (%.2f GiB) exceeds 90%% of MemAvailable (%.2f GiB); "
-                    "page-cache thrashing or OOM may occur (consider --kv-int4, smaller --max-seq-len, or a smaller quant)\n",
-                    (double)gguf.file_size() / (1024.0 * 1024.0 * 1024.0),
-                    (double)avail_at_open / (1024.0 * 1024.0 * 1024.0));
-        }
-        if (prewarm_mmap) {
-            if (!quiet) {
-                fprintf(stderr, "[generic] prewarming mmap weight pages (%.2f GiB)...\n",
-                        (double)gguf.file_size() / (1024.0 * 1024.0 * 1024.0));
+        mtl_.reset();
+        is_fitq_ = use_fitq;
+        fitq_views_.clear();
+        if (use_fitq) {
+            gguf.close();
+            fitq.open(file, true);
+            rope_freq_factors_.clear();
+            family_info = detect_model_family(fitq_dir);
+            if (!family_info.runnable_generic) {
+                throw std::runtime_error("generic engine cannot run FITQ model '" + fitq_dir + "': " +
+                                         (family_info.note.empty() ? std::string("unsupported architecture") : family_info.note));
             }
-            gguf.prewarm();
-        }
-        rope_freq_factors_.clear(); // a reload must not inherit the previous checkpoint's rope_freqs.weight
-        family_info = detect_from_gguf(gguf);
-        if (!family_info.runnable_generic) {
-            throw std::runtime_error("generic engine cannot run '" + family_info.arch + "' (" +
-                                     model_family_name(family_info.family) + "): " +
-                                     (family_info.note.empty() ? std::string("unsupported architecture") : family_info.note));
-        }
-        read_config();
-        load_weights();
-        {
-            const auto* tok_arr = gguf.get_arr_str("tokenizer.ggml.tokens");
-            if (tok_arr) {
-                for (size_t i = 0; i < tok_arr->size(); ++i) {
-                    const std::string& s = (*tok_arr)[i];
-                    if (s == "<think>") {
-                        think_id_ = (int32_t)i;
-                    } else if (s == "</think>") {
-                        think_end_id_ = (int32_t)i;
+            read_config_fitq(fitq_dir);
+            load_weights_fitq();
+        } else {
+            fitq.close();
+            fitq_config_text_.clear();
+            gguf.open(file);
+            const uint64_t avail_at_open = read_host_avail_bytes();
+            if (!quiet && avail_at_open > 0 && gguf.file_size() > (avail_at_open * 9ull) / 10ull) {
+                fprintf(stderr,
+                        "[generic] WARNING: model file (%.2f GiB) exceeds 90%% of MemAvailable (%.2f GiB); "
+                        "page-cache thrashing or OOM may occur (consider --kv-int4, smaller --max-seq-len, or a smaller quant)\n",
+                        (double)gguf.file_size() / (1024.0 * 1024.0 * 1024.0),
+                        (double)avail_at_open / (1024.0 * 1024.0 * 1024.0));
+            }
+            if (prewarm_mmap && cold_moe_pct <= 0) {
+                if (!quiet) {
+                    fprintf(stderr, "[generic] prewarming mmap weight pages (%.2f GiB)...\n",
+                            (double)gguf.file_size() / (1024.0 * 1024.0 * 1024.0));
+                }
+                gguf.prewarm();
+            } else if (cold_moe_pct <= 0 && prewarm_threads > 0 && should_prewarm_file(gguf.file_size(), read_mem_available_bytes(), read_mem_total_bytes())) {
+                const auto pw0 = std::chrono::steady_clock::now();
+                const size_t pw_bytes = gguf.prewarm_page_cache(prewarm_threads);
+                const double pw_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - pw0).count();
+                if (!quiet) {
+                    fprintf(stderr, "[generic] page cache prewarmed: %.2f GB in %.2f s (%.0f MB/s, %d threads)\n",
+                            (double)pw_bytes / 1e9, pw_s, pw_s > 0.0 ? (double)pw_bytes / 1e6 / pw_s : 0.0, prewarm_threads);
+                }
+            }
+            rope_freq_factors_.clear();
+            family_info = detect_from_gguf(gguf);
+            if (!family_info.runnable_generic) {
+                throw std::runtime_error("generic engine cannot run '" + family_info.arch + "' (" +
+                                         model_family_name(family_info.family) + "): " +
+                                         (family_info.note.empty() ? std::string("unsupported architecture") : family_info.note));
+            }
+            read_config();
+            load_weights();
+            {
+                const auto* tok_arr = gguf.get_arr_str("tokenizer.ggml.tokens");
+                if (tok_arr) {
+                    for (size_t i = 0; i < tok_arr->size(); ++i) {
+                        const std::string& s = (*tok_arr)[i];
+                        if (s == "<think>") {
+                            think_id_ = (int32_t)i;
+                        } else if (s == "</think>") {
+                            think_end_id_ = (int32_t)i;
+                        }
                     }
                 }
             }
@@ -782,10 +1110,19 @@ public:
             local_cfg.yarn_attn_factor = 1.0f;
             rope_local.build(local_cfg, nullptr);
         }
+        if (cfg.head_dim_swa > 0) {
+            GenericConfig swa_cfg = cfg;
+            swa_cfg.head_dim = cfg.head_dim_swa;
+            swa_cfg.rope_dim = cfg.rope_dim_swa > 0 ? cfg.rope_dim_swa : cfg.head_dim_swa;
+            swa_cfg.rope_theta = cfg.rope_theta_swa;
+            rope_swa.build(swa_cfg, nullptr);
+        }
+        setup_cold_moe();
         // Coordinated single host RAM envelope: unified-memory Vulkan weights and KV pool share it.
         const uint64_t host_env = compute_host_ram_envelope();
         const int req_max_seq = (max_seq <= 0) ? 4096 : std::min(max_seq, kGenericMaxContext);
-        init_vulkan(host_env, req_max_seq);
+        init_vulkan(host_env, req_max_seq, std::max(1, n_slots));
+        init_metal(host_env);
         init_plugin(host_env);
 
         if (max_seq <= 0) max_seq = 4096;
@@ -800,10 +1137,16 @@ public:
         max_seq_len = max_seq;
         max_batch_tokens = std::max(1, max_chunk);
         max_slots = std::max(1, n_slots);
+        if (pp_cfg.enabled()) kv_page_tokens = kKvBlockSize;
         if (kv_page_tokens <= 0) kv_page_tokens = 256;
         kv_heads_eff_ = cfg.is_mla ? 1 : cfg.num_kv_heads;
         kv_dim_eff_ = cfg.is_mla ? (cfg.kv_lora_rank + cfg.qk_rope_head_dim) : cfg.head_dim;
-        if (kv_type != KvCacheType::F16 && kv_dim_eff_ % 32 != 0) {
+        bool kv_dim_aligned = (kv_dim_eff_ % 32 == 0);
+        for (int l = 0; l < cfg.num_layers; ++l) {
+            const int ldim = cfg.is_mla ? kv_dim_eff_ : layers[(size_t)l].head_dim;
+            if (ldim % 32 != 0) kv_dim_aligned = false;
+        }
+        if (kv_type != KvCacheType::F16 && !kv_dim_aligned) {
             if (!quiet) fprintf(stderr, "[generic] kv_dim %d is not a multiple of 32: quantized KV disabled, using F16\n", kv_dim_eff_);
             kv_type = KvCacheType::F16;
         }
@@ -813,6 +1156,34 @@ public:
         k_row_bytes_ = gguf::row_bytes(k_row_type_, kv_dim_eff_);
         v_row_bytes_ = cfg.is_mla ? 0 : gguf::row_bytes(v_row_type_, kv_dim_eff_);
         sink_tokens_ = kv_type == KvCacheType::Q4 ? kKvSinkTokens : 0;
+        layer_kv_heads_.resize((size_t)cfg.num_layers);
+        layer_kv_dim_.resize((size_t)cfg.num_layers);
+        layer_k_row_bytes_.resize((size_t)cfg.num_layers);
+        layer_v_row_bytes_.resize((size_t)cfg.num_layers);
+        layer_unit_off_.resize((size_t)cfg.num_layers);
+        layer_sink_off_.resize((size_t)cfg.num_layers);
+        total_tok_bytes_ = 0;
+        total_sink_bytes_ = 0;
+        const size_t nvecs_sink = cfg.is_mla ? 1 : 2;
+        for (int l = 0; l < cfg.num_layers; ++l) {
+            const int lkv = cfg.is_mla ? 1 : layers[(size_t)l].num_kv_heads;
+            const int ldim = cfg.is_mla ? kv_dim_eff_ : layers[(size_t)l].head_dim;
+            const size_t lkb = gguf::row_bytes(k_row_type_, ldim);
+            const size_t lvb = cfg.is_mla ? 0 : gguf::row_bytes(v_row_type_, ldim);
+            layer_kv_heads_[(size_t)l] = lkv;
+            layer_kv_dim_[(size_t)l] = ldim;
+            layer_k_row_bytes_[(size_t)l] = lkb;
+            layer_v_row_bytes_[(size_t)l] = lvb;
+            if (!layers[(size_t)l].has_kv) {
+                layer_unit_off_[(size_t)l] = 0;
+                layer_sink_off_[(size_t)l] = 0;
+                continue;
+            }
+            layer_unit_off_[(size_t)l] = total_tok_bytes_;
+            total_tok_bytes_ += (size_t)lkv * (lkb + lvb);
+            layer_sink_off_[(size_t)l] = total_sink_bytes_;
+            total_sink_bytes_ += nvecs_sink * (size_t)sink_tokens_ * (size_t)lkv * ((size_t)ldim * 2u);
+        }
         slots_.clear();
         slots_.resize((size_t)max_slots);
 
@@ -830,12 +1201,71 @@ public:
             vk_host_used = vk_pool_->uma_resident_bytes() + (256ull << 20);
         }
 #endif
+        if (mtl_ && mtl_->ready() && mtl_->allocated_bytes() > 0) {
+            vk_host_used += mtl_->allocated_bytes();
+        }
         uint64_t rem = host_env > vk_host_used ? (host_env - vk_host_used) : 0;
         if (kv_budget_gb > 0.0) {
             rem = std::min(rem, static_cast<uint64_t>(kv_budget_gb * 1e9));
         }
         if (kv_pool_max_bytes > 0) {
             rem = std::min<uint64_t>(rem, kv_pool_max_bytes);
+        }
+
+        const uint64_t full_all_layers_bytes = total_tok_bytes_ * (uint64_t)max_seq_len * (uint64_t)max_slots;
+        swa_ring_mode_ = false;
+        swa_ring_cap_ = 0;
+        swa_ring_bytes_ = 0;
+        layer_swa_ring_off_.assign((size_t)cfg.num_layers, 0);
+        const bool any_swa_layer = std::any_of(layers.begin(), layers.end(), [](const GenericLayer& x) { return x.is_swa; });
+        const bool any_global_layer = std::any_of(layers.begin(), layers.end(), [](const GenericLayer& x) { return !x.is_swa; });
+        const int swa_pad_gemma = std::min(512, cfg.sliding_window_size);
+        const bool swa_ring_want_cpu =
+            (cfg.is_gemma || cfg.is_gemma4) && !use_vulkan &&
+            max_seq_len > cfg.sliding_window_size + swa_pad_gemma;
+        const bool swa_ring_want_overflow =
+            cfg.is_gemma4 && max_seq_len > cfg.sliding_window_size * 4 && full_all_layers_bytes > rem;
+        if (!cfg.is_mla && any_swa_layer && any_global_layer && cfg.sliding_window_size > 0 &&
+            (swa_ring_want_cpu || swa_ring_want_overflow)) {
+            swa_ring_mode_ = true;
+            swa_ring_cap_ = cfg.sliding_window_size + std::max(64, max_batch_tokens);
+            total_tok_bytes_ = 0;
+            total_sink_bytes_ = 0;
+            swa_ring_bytes_ = 0;
+            for (int l = 0; l < cfg.num_layers; ++l) {
+                const int lkv = layer_kv_heads_[(size_t)l];
+                const int ldim = layer_kv_dim_[(size_t)l];
+                const size_t lkb = layer_k_row_bytes_[(size_t)l];
+                const size_t lvb = layer_v_row_bytes_[(size_t)l];
+                if (!layers[(size_t)l].has_kv) {
+                    layer_swa_ring_off_[(size_t)l] = 0;
+                    layer_unit_off_[(size_t)l] = 0;
+                    layer_sink_off_[(size_t)l] = 0;
+                    continue;
+                }
+                if (layers[(size_t)l].is_swa) {
+                    layer_swa_ring_off_[(size_t)l] = swa_ring_bytes_;
+                    swa_ring_bytes_ += (size_t)swa_ring_cap_ * (size_t)lkv * (lkb + lvb);
+                    layer_unit_off_[(size_t)l] = 0;
+                    layer_sink_off_[(size_t)l] = 0;
+                } else {
+                    layer_unit_off_[(size_t)l] = total_tok_bytes_;
+                    total_tok_bytes_ += (size_t)lkv * (lkb + lvb);
+                    layer_sink_off_[(size_t)l] = total_sink_bytes_;
+                    total_sink_bytes_ += nvecs_sink * (size_t)sink_tokens_ * (size_t)lkv * ((size_t)ldim * 2u);
+                }
+            }
+            const uint64_t swa_reserve = (uint64_t)max_slots * swa_ring_bytes_;
+            rem = rem > swa_reserve ? (rem - swa_reserve) : 0;
+            if (!quiet) {
+                fprintf(stderr,
+                        "[generic] Gemma-4 SWA ring-buffer KV active: SWA=%d tok (%.1f MiB/slot), Global=%d layers (%.1f KB/tok -> %.2f GiB at %d ctx)\n",
+                        cfg.sliding_window_size, (double)swa_ring_bytes_ / (1024.0 * 1024.0),
+                        cfg.num_layers - (int)std::count_if(layers.begin(), layers.end(), [](const GenericLayer& x) { return x.is_swa; }),
+                        (double)total_tok_bytes_ / 1024.0,
+                        (double)total_tok_bytes_ * (double)max_seq_len / (1024.0 * 1024.0 * 1024.0),
+                        max_seq_len);
+            }
         }
 
         // Lossless speculative decoding: load optional draft model BEFORE finalizing target KV pool so
@@ -847,6 +1277,7 @@ public:
             dm->n_threads = n_threads;
             dm->cpu_pin = cpu_pin;
             dm->q8_activations = q8_activations;
+            dm->use_metal = use_metal;
             dm->quiet = true;
             // Partition remaining KV envelope strictly between draft (<= 25%) and target (>= 75%).
             const uint64_t draft_kv_cap = std::max<uint64_t>(rem / 4, 1);
@@ -874,32 +1305,6 @@ public:
         if (draft_k > 7) draft_k = 7;
         if (draft_k < 0) draft_k = 0;
 
-        // Compute SWA ring-buffer layout BEFORE sizing the paged KV block pool:
-        // On hybrid SWA+Global models (e.g. Gemma 3/4/5 with 5:1 SWA:Global ratio), SWA layers only
-        // ever attend to the last `sliding_window_size` tokens. Storing SWA layers in a fixed per-slot
-        // ring buffer and paging only global layers cuts KV RAM by ~5-6x, enabling 128K+ context on mobile.
-        kv_is_swa_layer_.assign((size_t)cfg.num_layers, 0u);
-        kv_layer_slot_.assign((size_t)cfg.num_layers, 0);
-        num_global_layers_ = 0;
-        num_swa_layers_ = 0;
-        for (int l = 0; l < cfg.num_layers; ++l) {
-            if (layer_is_sliding(l)) {
-                kv_is_swa_layer_[(size_t)l] = 1u;
-                kv_layer_slot_[(size_t)l] = num_swa_layers_++;
-            } else {
-                kv_layer_slot_[(size_t)l] = num_global_layers_++;
-            }
-        }
-        const int swa_pad = std::min(512, cfg.sliding_window_size);
-        swa_ring_cap_ = (cfg.sliding_window_size > 0) ? std::min(max_seq_len, cfg.sliding_window_size + swa_pad) : 0;
-        swa_ring_active_ = (!cfg.is_mla && !use_vulkan && swa_ring_cap_ > 0 &&
-                            num_swa_layers_ > 0 && num_global_layers_ > 0 &&
-                            max_seq_len > swa_ring_cap_);
-        const uint64_t swa_slots_reserve = swa_ring_active_ ? (uint64_t)max_slots * (uint64_t)swa_ring_bytes() : 0ull;
-        if (swa_ring_active_ && rem > swa_slots_reserve) {
-            rem -= swa_slots_reserve;
-        }
-
         kv_private_budget_bytes_ = rem;
         const size_t blk_sz = std::max<size_t>(1, block_bytes() + (sink_tokens_ > 0 ? sink_bytes() : 0));
         const int64_t cap_blocks = (int64_t)std::min<uint64_t>(rem / blk_sz, (uint64_t)INT32_MAX);
@@ -908,7 +1313,13 @@ public:
                                      std::to_string(rem / (1024 * 1024)) + " MiB) cannot fit even one " +
                                      std::to_string(kKvBlockSize) + "-token KV block; raise --ram-budget / --kv-budget-gb");
         }
-        if (cap_blocks < blocks_per_slot) {
+        bool all_gpu_g4_kv = false;
+#ifdef WARPGRID_VULKAN
+        all_gpu_g4_kv = (vk_ && vk_->resident_gemma4_layers() == cfg.num_layers);
+#endif
+        if (all_gpu_g4_kv) {
+            kv_private_budget_bytes_ = blk_sz;
+        } else if (cap_blocks < blocks_per_slot) {
             const int clamped_seq = (int)std::min<int64_t>((int64_t)max_seq_len, cap_blocks * kKvBlockSize);
             if (!quiet) {
                 fprintf(stderr, "[generic] clamping max_seq_len %d -> %d to stay strictly within %.2f GB KV budget\n",
@@ -925,14 +1336,14 @@ public:
                 kv_page_tokens = kKvBlockSize;
             }
         }
-        num_kv_blocks = (int)std::min(full_blocks, cap_blocks);
-        num_snapshots = num_kv_blocks;
+        num_kv_blocks = all_gpu_g4_kv ? (int)full_blocks : (int)std::min(full_blocks, cap_blocks);
+        num_snapshots = (swa_ring_mode_ || all_gpu_g4_kv) ? 0 : num_kv_blocks;
         pool_blocks_.clear();
         pool_blocks_.resize((size_t)num_kv_blocks);
         pool_sinks_.clear();
         pool_sinks_.resize(sink_tokens_ > 0 ? (size_t)num_kv_blocks : 0);
         swa_snapshots_.clear();
-        swa_snapshots_.resize(swa_ring_active_ ? (size_t)num_snapshots : 0);
+        swa_snapshots_.resize(swa_ring_mode_ ? (size_t)num_snapshots : 0);
         swa_snap_lru_.clear();
         if (num_kv_blocks < full_blocks && !quiet) {
             fprintf(stderr, "[generic] KV block pool capped at %d blocks (%.2f GB) < %d slots x %d ctx; "
@@ -949,7 +1360,7 @@ public:
             int eff_dec = pool_.size();
             if (decode_threads > 0) {
                 eff_dec = decode_threads;
-            } else if (n_threads <= 0 && gguf.file_size() <= (2500ull << 20)) {
+            } else if (n_threads <= 0 && model_file_size() <= (2500ull << 20)) {
                 const int phys_p = topo.physical_p_cores;
                 const int phys_all = std::max(1, topo.physical_p_cores + topo.physical_e_cores);
                 const int target_dec = (phys_p >= 4) ? std::min(8, phys_p) : std::min(8, std::max(4, phys_all));
@@ -967,9 +1378,100 @@ public:
         draft_pos_.assign((size_t)max_slots, 0);
         ngram_gate_.assign((size_t)max_slots, NgramGateState{});
 
+        pp_comm.reset();
+        pp_layer_start = 0;
+        pp_layer_end = cfg.num_layers - 1;
+        pp_slot_history_.clear();
+        pp_slot_needs_replay_.clear();
+        pp_bytes_per_layer_ = pp_estimate_bytes_per_layer_unlocked();
+        if (pp_cfg.enabled()) {
+            if (pp_cfg.role != PpRole::Head && (!draft_model_path.empty() || spec_ngram || draft_k > 0)) {
+                throw std::runtime_error("PP worker/tail stages do not load speculative drafters; configure drafters on --pp-role head");
+            }
+            if (cfg.ple_dim > 0) {
+                throw std::runtime_error("PP mode does not yet support Gemma-4 per-layer embeddings (PLE)");
+            }
+            num_snapshots = 0;
+            if (!pp_cfg.auto_layers) {
+                if (pp_cfg.layer_start < 0 || pp_cfg.layer_end < pp_cfg.layer_start || pp_cfg.layer_end >= cfg.num_layers) {
+                    throw std::runtime_error("Invalid --pp-layers range for GenericTransformerModel");
+                }
+                if (pp_cfg.role == PpRole::Head && pp_cfg.layer_start != 0) {
+                    throw std::runtime_error("PP head stage must start at layer 0");
+                }
+                if (pp_cfg.role == PpRole::Tail && pp_cfg.layer_end != cfg.num_layers - 1) {
+                    throw std::runtime_error("PP tail stage must end at last layer");
+                }
+            }
+            uint64_t q_used = 0, q_total = 0;
+            pp_query_mem_unlocked(q_used, q_total);
+            if (pp_cfg.total_mem_bytes == 0u) pp_cfg.total_mem_bytes = q_total;
+            if (pp_cfg.free_mem_bytes == 0u) {
+                pp_cfg.free_mem_bytes = (q_total > q_used) ? (q_total - q_used) : q_total;
+            }
+            if (pp_cfg.tp_size == 0u) pp_cfg.tp_size = static_cast<uint32_t>(std::max(1, tp_size));
+            pp_comm = std::make_unique<PpComm>(pp_cfg);
+            PpHandshakeInfo hs{};
+            hs.stage_rank = (pp_cfg.role == PpRole::Head) ? 0u : ((pp_cfg.role == PpRole::Worker) ? 1u : 2u);
+            hs.world_size = (pp_cfg.role == PpRole::Worker) ? 3u : 2u;
+            hs.model_digest_u64 = compute_pp_model_digest(
+                cfg.arch, cfg.vocab_size, cfg.hidden_size, cfg.intermediate_size,
+                cfg.num_layers, cfg.num_heads, cfg.num_kv_heads, cfg.head_dim);
+            hs.hidden_dim = (uint32_t)cfg.hidden_size;
+            hs.num_streams = 1u;
+            hs.layer_start = pp_cfg.auto_layers ? 0 : pp_cfg.layer_start;
+            hs.layer_end = pp_cfg.auto_layers ? -1 : pp_cfg.layer_end;
+            hs.num_hidden_layers = cfg.num_layers;
+            hs.vocab_size = (uint32_t)cfg.vocab_size;
+            hs.free_mem_bytes = pp_cfg.free_mem_bytes;
+            hs.bw_gbps = pp_cfg.bw_gbps;
+            hs.flags = pp_encode_handshake_flags(
+                pp_detect_local_backend(), pp_cfg.auto_layers, pp_cfg.tp_size, pp_cfg.total_mem_bytes);
+            if (pp_cfg.role == PpRole::Head) {
+                pp_comm->connect_downstream(hs);
+            } else if (pp_cfg.role == PpRole::Worker) {
+                const int bound = pp_comm->bind_listener();
+                if (pp_bound_port_out) pp_bound_port_out->store(bound, std::memory_order_release);
+                pp_comm->connect_downstream(hs);
+                pp_comm->accept_upstream(hs);
+            } else if (pp_cfg.role == PpRole::Tail) {
+                const int bound = pp_comm->bind_listener();
+                if (pp_bound_port_out) pp_bound_port_out->store(bound, std::memory_order_release);
+                pp_comm->accept_upstream(hs);
+            }
+            auto apply_range = [&](int ls, int le, uint64_t& mem_used, uint64_t& mem_total) -> bool {
+                return pp_apply_layer_range_unlocked(ls, le, pp_cfg.role == PpRole::Tail, mem_used, mem_total);
+            };
+            if (pp_comm->has_standby_stage()) {
+                PpAssignLayersHeader assigned{};
+                bool ok = false;
+                if (pp_cfg.role == PpRole::Head) {
+                    ok = pp_comm->negotiate_auto_layer_assignment(pp_bytes_per_layer_, assigned, apply_range);
+                } else {
+                    ok = pp_comm->wait_and_apply_layer_assignment(assigned, apply_range);
+                }
+                if (!ok) {
+                    throw std::runtime_error("PP auto layer assignment failed");
+                }
+                pp_cfg.layer_start = assigned.layer_start;
+                pp_cfg.layer_end = assigned.layer_end;
+            } else {
+                uint64_t mu = 0, mt = 0;
+                if (!apply_range(pp_cfg.layer_start, pp_cfg.layer_end, mu, mt)) {
+                    throw std::runtime_error("Invalid --pp-layers range for GenericTransformerModel");
+                }
+                if (mt > 0u) pp_comm->set_local_gpu_mem(mu, mt);
+                if (!pp_comm->sync_ready_barrier()) {
+                    throw std::runtime_error("PP post-load readiness barrier failed");
+                }
+            }
+            pp_slot_history_.assign((size_t)max_slots, {});
+            pp_slot_needs_replay_.assign((size_t)max_slots, false);
+        }
+
         // Persistent NVMe prefix cache (optional --ssd-cache)
         model_sha256_ = compute_model_sha256();
-        if (!ssd_cache_dir.empty()) {
+        if (!ssd_cache_dir.empty() && !swa_ring_mode_) {
             uint64_t fp64 = 0;
             for (int i = 0; i < 8; ++i) fp64 = (fp64 << 8) | (uint64_t)model_sha256_[(size_t)i];
             ssd_store_.init(ssd_cache_dir, fp64, ssd_cache_gb);
@@ -978,6 +1480,9 @@ public:
                         ssd_cache_dir.c_str(), ssd_cache_gb, (unsigned long long)ssd_store_.model_fingerprint());
             }
         } else {
+            if (!ssd_cache_dir.empty() && swa_ring_mode_ && !quiet) {
+                fprintf(stderr, "[generic-ssd] Skipping SSD prefix cache in SWA ring mode to preserve sliding-window ring coherence\n");
+            }
             ssd_store_ = SsdPrefixCacheStore{};
         }
         load_time_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - load_t0).count();
@@ -1000,7 +1505,7 @@ public:
                                   std::to_string(cfg.q_lora_rank) + ",v=" + std::to_string(cfg.v_head_dim) + ")").c_str()
                                : "");
             fprintf(stderr, "[generic] weights %s (%.2f GB mmap), KV %s %.1f KB/token (%.2f GB at %d ctx/slot), %d slots, %d threads\n",
-                    weight_types_summary().c_str(), (double)gguf.file_size() / 1e9, kv_cache_type_name(kv_type),
+                    weight_types_summary().c_str(), (double)model_file_size() / 1e9, kv_cache_type_name(kv_type),
                     kv_bytes_per_token() / 1024.0, kv_bytes_per_token() * (double)max_seq_len / 1e9, max_seq_len,
                     max_slots, pool_.size());
             fprintf(stderr, "[generic] matmul: %s; prefix cache: %d shared KV blocks of %d tokens%s%s\n",
@@ -1016,12 +1521,10 @@ public:
     }
 
     size_t kv_bytes_per_token() const {
-        const size_t paged_layers = swa_ring_active_ ? (size_t)num_global_layers_ : (size_t)cfg.num_layers;
-        return paged_layers * (size_t)kv_heads_eff_ * (k_row_bytes_ + v_row_bytes_);
+        return total_tok_bytes_;
     }
     size_t swa_ring_bytes() const {
-        if (!swa_ring_active_) return 0;
-        return (size_t)num_swa_layers_ * (size_t)swa_ring_cap_ * (size_t)kv_heads_eff_ * (k_row_bytes_ + v_row_bytes_);
+        return swa_ring_mode_ ? swa_ring_bytes_ : 0;
     }
     size_t kv_bytes_allocated() const {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1065,6 +1568,21 @@ public:
     void reset_cache(int slot_id = 0) {
         std::lock_guard<std::mutex> lk(mu_);
         reset_cache_unlocked(slot_id);
+        if (slot_id >= 0 && slot_id < (int)pp_slot_history_.size()) pp_slot_history_[(size_t)slot_id].clear();
+        if (slot_id >= 0 && slot_id < (int)pp_slot_needs_replay_.size()) pp_slot_needs_replay_[(size_t)slot_id] = false;
+        pp_spec_gate.reset_slot(slot_id);
+        if (pp_comm && pp_cfg.role == PpRole::Head && !pp_comm->is_failed_over()) {
+            if (!pp_comm->send_reset_slot(slot_id, ++pp_req_seq) && pp_cfg.local_fallback) {
+                pp_comm->mark_failed_over();
+                pp_layer_start = 0;
+                pp_layer_end = cfg.num_layers - 1;
+                pp_cfg.layer_start = 0;
+                pp_cfg.layer_end = cfg.num_layers - 1;
+                for (int s = 0; s < (int)pp_slot_history_.size(); ++s) {
+                    if (s != slot_id && !pp_slot_history_[(size_t)s].empty()) pp_slot_needs_replay_[(size_t)s] = true;
+                }
+            }
+        }
     }
 
     void clear_slot_block_table(int slot_id = 0) {
@@ -1128,7 +1646,7 @@ public:
         pool_blocks_.swap(new_pool_blocks);
         pool_sinks_.swap(new_pool_sinks);
         swa_snapshots_.clear();
-        swa_snapshots_.resize(swa_ring_active_ ? (size_t)num_snapshots : 0);
+        swa_snapshots_.resize(swa_ring_mode_ ? (size_t)num_snapshots : 0);
         swa_snap_lru_.clear();
         vk_gpu_kv_len_ = 0;
         vk_gpu_kv_synced_len_ = 0;
@@ -1186,19 +1704,20 @@ public:
                 vk_gpu_kv_blocks_.clear();
             }
         }
+        const bool extending_same_seq = s.external && !s.table.empty() && n >= (int)s.table.size() &&
+                                      std::equal(s.table.begin(), s.table.end(), blocks);
         s.pages.clear();
         s.sink.reset();
+        if (!extending_same_seq) s.swa_ring.reset();
         s.external = true;
         s.table.assign(blocks, blocks + n);
     }
-    // Save/restore per-slot SWA ring buffers at prefix checkpoints so RadixPrefixCache remains bit-exact.
     void save_boundary_snapshot(int slot_id, int snap_id) {
-        if (!swa_ring_active_) return;
+        if (!swa_ring_mode_ || swa_ring_bytes_ == 0) return;
         std::lock_guard<std::mutex> lk(mu_);
         if (slot_id < 0 || slot_id >= (int)slots_.size() || snap_id < 0 || snap_id >= (int)swa_snapshots_.size()) return;
         const SlotKv& s = slots_[(size_t)slot_id];
         if (!s.swa_ring) return;
-        const size_t bytes = swa_ring_bytes();
         if (!swa_snapshots_[(size_t)snap_id]) {
             constexpr size_t kMaxSwaSnaps = 4;
             while (swa_snap_lru_.size() >= kMaxSwaSnaps) {
@@ -1206,20 +1725,23 @@ public:
                 swa_snap_lru_.erase(swa_snap_lru_.begin());
                 if (evict >= 0 && evict < (int)swa_snapshots_.size()) swa_snapshots_[(size_t)evict].reset();
             }
-            swa_snapshots_[(size_t)snap_id].reset(new uint8_t[bytes]);
+            swa_snapshots_[(size_t)snap_id].reset(new uint8_t[swa_ring_bytes_]);
             swa_snap_lru_.push_back(snap_id);
         }
-        std::memcpy(swa_snapshots_[(size_t)snap_id].get(), s.swa_ring.get(), bytes);
+        std::memcpy(swa_snapshots_[(size_t)snap_id].get(), s.swa_ring.get(), swa_ring_bytes_);
     }
-    void restore_boundary_snapshot(int slot_id, int snap_id) {
-        if (!swa_ring_active_) return;
+    bool restore_boundary_snapshot(int slot_id, int snap_id) {
         std::lock_guard<std::mutex> lk(mu_);
-        if (slot_id < 0 || slot_id >= (int)slots_.size() || snap_id < 0 || snap_id >= (int)swa_snapshots_.size()) return;
-        if (!swa_snapshots_[(size_t)snap_id]) return;
+#ifdef WARPGRID_VULKAN
+        if (vk_ && vk_->resident_gemma4_active()) return false;
+#endif
+        if (!swa_ring_mode_ || swa_ring_bytes_ == 0) return true;
+        if (slot_id < 0 || slot_id >= (int)slots_.size() || snap_id < 0 || snap_id >= (int)swa_snapshots_.size()) return false;
+        if (!swa_snapshots_[(size_t)snap_id]) return false;
         SlotKv& s = slots_[(size_t)slot_id];
-        const size_t bytes = swa_ring_bytes();
-        if (!s.swa_ring) s.swa_ring.reset(new uint8_t[bytes]);
-        std::memcpy(s.swa_ring.get(), swa_snapshots_[(size_t)snap_id].get(), bytes);
+        if (!s.swa_ring) s.swa_ring.reset(new uint8_t[swa_ring_bytes_]);
+        std::memcpy(s.swa_ring.get(), swa_snapshots_[(size_t)snap_id].get(), swa_ring_bytes_);
+        return true;
     }
 
     // Copy of the first n_tokens cached positions of a slot (F16 sink rows + the KV pages that hold them).
@@ -1241,8 +1763,8 @@ public:
         KvPrefixSnapshot snap;
         snap.n_tokens = n_tokens;
         if (n_tokens > 0 && s.sink) snap.sink.assign(s.sink.get(), s.sink.get() + sink_bytes());
-        if (swa_ring_active_ && n_tokens > 0 && s.swa_ring) {
-            snap.swa_ring.assign(s.swa_ring.get(), s.swa_ring.get() + swa_ring_bytes());
+        if (n_tokens > 0 && swa_ring_mode_ && s.swa_ring && swa_ring_bytes_ > 0) {
+            snap.swa_ring.assign(s.swa_ring.get(), s.swa_ring.get() + swa_ring_bytes_);
         }
         snap.pages.resize(n_pages);
         for (size_t i = 0; i < n_pages; ++i) {
@@ -1257,6 +1779,7 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         if (slot_id < 0 || slot_id >= (int)slots_.size()) throw std::runtime_error("GenericTransformerModel: bad slot id");
         if ((!snap.sink.empty() && snap.sink.size() != sink_bytes()) ||
+            (!snap.swa_ring.empty() && snap.swa_ring.size() != swa_ring_bytes_) ||
             std::any_of(snap.pages.begin(), snap.pages.end(), [&](const std::vector<uint8_t>& p) { return p.size() != page_bytes(); })) {
             throw std::runtime_error("GenericTransformerModel: snapshot layout does not match this model's KV cache");
         }
@@ -1268,9 +1791,9 @@ public:
             s.sink.reset(new uint8_t[sink_bytes()]);
             std::memcpy(s.sink.get(), snap.sink.data(), sink_bytes());
         }
-        if (swa_ring_active_ && snap.swa_ring.size() == swa_ring_bytes() && !snap.swa_ring.empty()) {
-            s.swa_ring.reset(new uint8_t[swa_ring_bytes()]);
-            std::memcpy(s.swa_ring.get(), snap.swa_ring.data(), swa_ring_bytes());
+        if (!snap.swa_ring.empty()) {
+            s.swa_ring.reset(new uint8_t[swa_ring_bytes_]);
+            std::memcpy(s.swa_ring.get(), snap.swa_ring.data(), swa_ring_bytes_);
         }
         s.pages.resize(snap.pages.size());
         for (size_t i = 0; i < snap.pages.size(); ++i) {
@@ -1286,51 +1809,413 @@ public:
             throw std::runtime_error("GenericTransformerModel: write_kv_row out of range");
         }
         ensure_pages(slot_id, pos);
-        store_kv_row(src, kv_row(slot_id, layer, kv, pos, head), kv, pos);
+        store_kv_row(src, kv_row(slot_id, layer, kv, pos, head), kv, pos, layer);
     }
     void read_kv_row(int slot_id, int layer, int kv, int pos, int head, float* dst) const {
         std::lock_guard<std::mutex> lk(mu_);
         if (slot_id < 0 || slot_id >= (int)slots_.size() || pos < 0 || !kv_row_present(slot_id, pos)) {
             throw std::runtime_error("GenericTransformerModel: read_kv_row out of range");
         }
-        dequant_kv_row(kv_row(slot_id, layer, kv, pos, head), dst, kv, pos);
+        dequant_kv_row(kv_row(slot_id, layer, kv, pos, head), dst, kv, pos, layer);
     }
 
-    // ---- forward entry points ----
+    bool supports_tail_sampling() const {
+        return pp_comm && pp_cfg.role == PpRole::Head && !pp_comm->is_failed_over();
+    }
+
     int32_t forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id = 0) {
         std::lock_guard<std::mutex> lk(mu_);
-        run_sequence(h_tokens, T, start_pos, slot_id);
-        return argmax_row(logits_.data());
+        return forward_and_greedy_unlocked(h_tokens, T, start_pos, slot_id);
     }
 
     void forward_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id = 0) {
         std::lock_guard<std::mutex> lk(mu_);
-        run_sequence(h_tokens, T, start_pos, slot_id);
-        h_logits.assign(logits_.begin(), logits_.begin() + cfg.vocab_size);
+        forward_logits_unlocked(h_tokens, T, start_pos, h_logits, slot_id);
+    }
+
+    int32_t forward_and_sample(const int32_t* h_tokens, int T, int start_pos,
+                               float temp, float top_p, int top_k, float min_p,
+                               std::mt19937& rng, int slot_id = 0) {
+        PpSamplingParams sp{};
+        sp.temp = temp;
+        sp.top_p = top_p;
+        sp.min_p = min_p;
+        sp.top_k = top_k;
+        sp.seed = draw_pp_step_seed(rng);
+        return forward_and_sample_with_params(h_tokens, T, start_pos, sp, slot_id);
+    }
+
+    int32_t forward_and_sample_with_params(const int32_t* h_tokens, int T, int start_pos,
+                                           const PpSamplingParams& sp, int slot_id = 0) {
+        std::lock_guard<std::mutex> lk(mu_);
+        return forward_and_sample_with_params_unlocked(h_tokens, T, start_pos, sp, slot_id);
     }
 
     // All-position logits [T, vocab] (used by tests / perplexity tooling).
     void forward_all_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id = 0) {
         std::lock_guard<std::mutex> lk(mu_);
-        std::vector<int32_t> slots((size_t)T, slot_id), pos((size_t)T);
-        std::vector<int> rows((size_t)T);
-        for (int t = 0; t < T; ++t) { pos[(size_t)t] = start_pos + t; rows[(size_t)t] = t; }
-        forward_core(h_tokens, slots.data(), pos.data(), T, rows.data(), T);
-        h_logits.assign(logits_.begin(), logits_.begin() + (size_t)T * cfg.vocab_size);
+        if (pp_comm && pp_cfg.role == PpRole::Head) {
+            pp_replay_slot_if_needed_unlocked(slot_id, start_pos);
+        }
+        if (pp_comm && pp_cfg.role == PpRole::Head && !pp_comm->is_failed_over()) {
+            pp_record_slot_tokens_unlocked(slot_id, start_pos, h_tokens, T);
+            h_logits.resize((size_t)T * (size_t)cfg.vocab_size);
+            int off = 0;
+            while (off < T) {
+                const int n = std::min(max_batch_tokens, T - off);
+                std::vector<int32_t> slots((size_t)n, slot_id), pos((size_t)n);
+                for (int t = 0; t < n; ++t) pos[(size_t)t] = start_pos + off + t;
+                forward_core_range(h_tokens + off, nullptr, slots.data(), pos.data(), n, nullptr, 0,
+                                   pp_layer_start, pp_layer_end, true, false, &pp_act_buf_);
+                PpLogitsReturnHeader lh{};
+                std::vector<float> chunk_logits;
+                const uint32_t flags = kPpActFlagWantLogits | kPpActFlagAllLogits;
+                bool ok = pp_comm->send_activations(++pp_req_seq, slot_id, start_pos + off, n, flags, pp_act_buf_.data()) &&
+                          pp_comm->recv_logits_return(lh, chunk_logits) &&
+                          lh.num_rows == n && lh.vocab_size == (uint32_t)cfg.vocab_size &&
+                          chunk_logits.size() == (size_t)n * (size_t)cfg.vocab_size;
+                if (!ok) {
+                    throw std::runtime_error("PP downstream all-logits handoff failed");
+                }
+                std::memcpy(h_logits.data() + (size_t)off * (size_t)cfg.vocab_size,
+                            chunk_logits.data(), chunk_logits.size() * sizeof(float));
+                off += n;
+            }
+            return;
+        }
+        const int step = (swa_ring_mode_ && swa_ring_cap_ > cfg.sliding_window_size)
+                             ? std::max(1, swa_ring_cap_ - cfg.sliding_window_size)
+                             : std::max(1, T);
+        h_logits.resize((size_t)T * cfg.vocab_size);
+        for (int off = 0; off < T; off += step) {
+            const int n = std::min(step, T - off);
+            std::vector<int32_t> slots((size_t)n, slot_id), pos((size_t)n);
+            std::vector<int> rows((size_t)n);
+            for (int t = 0; t < n; ++t) { pos[(size_t)t] = start_pos + off + t; rows[(size_t)t] = t; }
+            forward_core(h_tokens + off, slots.data(), pos.data(), n, rows.data(), n);
+            std::memcpy(h_logits.data() + (size_t)off * cfg.vocab_size, logits_.data(),
+                        (size_t)n * cfg.vocab_size * sizeof(float));
+        }
     }
 
     void forward_batch_decode_greedy(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
                                      int B, int32_t* h_out_tokens) {
         std::lock_guard<std::mutex> lk(mu_);
-        run_batch(h_tokens, h_slots, h_positions, B);
-        for (int b = 0; b < B; ++b) h_out_tokens[b] = argmax_row(logits_.data() + (size_t)b * cfg.vocab_size);
+        forward_batch_decode_greedy_unlocked(h_tokens, h_slots, h_positions, B, h_out_tokens);
     }
 
-    void forward_batch_decode_logits(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
-                                     int B, std::vector<float>& h_logits_flat) {
+    virtual void forward_batch_decode_logits(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+                                             int B, std::vector<float>& h_logits_flat) {
         std::lock_guard<std::mutex> lk(mu_);
-        run_batch(h_tokens, h_slots, h_positions, B);
-        h_logits_flat.assign(logits_.begin(), logits_.begin() + (size_t)B * cfg.vocab_size);
+        forward_batch_decode_logits_unlocked(h_tokens, h_slots, h_positions, B, h_logits_flat);
+    }
+
+    void forward_batch_decode_sampled(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B,
+        const float* temps, const float* top_ps, std::mt19937* const* rngs,
+        const ThinkingBudgetTracker* const* think_trackers, int32_t* h_out_tokens,
+        const int* top_ks = nullptr, const float* min_ps = nullptr,
+        const DryRepetitionTracker* const* dry_trackers = nullptr) {
+        if (B <= 0) return;
+        bool has_extra_bias = false;
+        for (int b = 0; b < B; ++b) {
+            if (think_trackers && think_trackers[b] && think_trackers[b]->end_message_bias() > 0.0f) {
+                has_extra_bias = true;
+                break;
+            }
+            if (dry_trackers && dry_trackers[b] && dry_trackers[b]->is_armed()) {
+                has_extra_bias = true;
+                break;
+            }
+        }
+        if (!has_extra_bias) {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (pp_comm && pp_cfg.role == PpRole::Head && !pp_comm->is_failed_over()) {
+                forward_batch_decode_sampled_pp_unlocked(
+                    h_tokens, h_slots, h_positions, B, temps, top_ps, rngs,
+                    h_out_tokens, top_ks, min_ps);
+                return;
+            }
+        }
+        std::vector<float> logits_flat;
+        this->forward_batch_decode_logits(h_tokens, h_slots, h_positions, B, logits_flat);
+        std::vector<std::pair<int32_t, float>> dry_pens;
+        for (int b = 0; b < B; ++b) {
+            const float* row = logits_flat.data() + (size_t)b * (size_t)cfg.vocab_size;
+            const uint64_t step_seed = (rngs && rngs[b]) ? draw_pp_step_seed(*rngs[b]) : 0ull;
+            std::mt19937 step_rng(static_cast<uint32_t>(step_seed ^ (step_seed >> 32)));
+            float tb = 0.0f;
+            int32_t btok = -1;
+            if (think_trackers && think_trackers[b]) {
+                tb = think_trackers[b]->end_message_bias();
+                if (tb > 0.0f) btok = think_trackers[b]->end_message_id;
+            }
+            const std::vector<std::pair<int32_t, float>>* dp = nullptr;
+            if (dry_trackers && dry_trackers[b] && dry_trackers[b]->is_armed()) {
+                dry_trackers[b]->compute_penalties(nullptr, 0, dry_pens);
+                if (!dry_pens.empty()) dp = &dry_pens;
+            }
+            const float temp = temps ? temps[b] : 0.0f;
+            const float top_p = top_ps ? top_ps[b] : 1.0f;
+            const int top_k = top_ks ? top_ks[b] : 0;
+            const float min_p = min_ps ? min_ps[b] : 0.0f;
+            h_out_tokens[b] = sample_token(
+                row, cfg.vocab_size, temp, top_p, step_rng,
+                cfg.final_logit_softcapping, btok, tb, top_k, min_p, dp);
+        }
+    }
+
+    void run_pp_worker_loop(std::atomic<bool>* stop_flag = nullptr) {
+        if (!pp_comm || (pp_cfg.role != PpRole::Worker && pp_cfg.role != PpRole::Tail)) return;
+        if (!quiet) {
+            fprintf(stderr, "[warpgrid-pp] GenericModel %s ready on layers %d-%d\n",
+                    pp_role_name(pp_cfg.role), pp_layer_start, pp_layer_end);
+        }
+        auto handle_downstream_failure = [&](uint64_t failed_req_seq) -> bool {
+            PpDownstreamFailedHeader df{};
+            if (pp_comm->consume_downstream_failed(df)) {
+                return pp_comm->send_downstream_failed(df.req_seq, df.failed_stage_rank, df.surviving_stages);
+            }
+            pp_comm->close_downstream_on_failure();
+            const uint32_t dead_rank = pp_comm->downstream_stage_rank();
+            return pp_comm->send_downstream_failed(failed_req_seq, dead_rank, dead_rank);
+        };
+        const int poll_tmo = stop_flag ? 100 : -1;
+        for (;;) {
+            if (stop_flag && stop_flag->load(std::memory_order_acquire)) {
+                pp_comm->close_all();
+                break;
+            }
+            PpMsgType mt{};
+            PpActivationHeader ah{};
+            std::vector<uint16_t> act;
+            PpResetSlotMsg rst{};
+            PpRollbackSlotMsg rb{};
+            PpHeartbeatMsg hb{};
+            PpBatchActivationMsg batch{};
+            PpSamplingParams sp{};
+            std::vector<PpAssignLayersHeader> assign_chain;
+            if (!pp_comm->recv_next_upstream_message(mt, &ah, &act, &rst, &rb, &hb, &batch, poll_tmo, &sp, &assign_chain)) {
+                if (stop_flag && !stop_flag->load(std::memory_order_acquire)) continue;
+                break;
+            }
+            if (mt == PpMsgType::PP_MSG_SHUTDOWN) {
+                if (pp_cfg.role == PpRole::Worker) (void)pp_comm->send_shutdown();
+                break;
+            }
+            if (mt == PpMsgType::PP_MSG_ASSIGN_LAYERS) {
+                PpAssignLayersHeader assigned{};
+                const bool ok = pp_comm->apply_rebalance_assignment(
+                    assign_chain, assigned,
+                    [&](int ls, int le, bool promoted_to_tail, uint64_t& mu_b, uint64_t& mt_b) -> bool {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        if (promoted_to_tail) pp_cfg.role = PpRole::Tail;
+                        pp_cfg.layer_start = ls;
+                        pp_cfg.layer_end = le;
+                        if (!pp_apply_layer_range_unlocked(ls, le, pp_cfg.role == PpRole::Tail, mu_b, mt_b)) {
+                            return false;
+                        }
+                        for (int s = 0; s < max_slots; ++s) {
+                            reset_cache_unlocked(s);
+                        }
+                        return true;
+                    });
+                if (!ok) break;
+                if (!quiet) {
+                    fprintf(stderr, "[warpgrid-pp] GenericModel rebalanced to %s on layers %d-%d\n",
+                            pp_role_name(pp_cfg.role), pp_layer_start, pp_layer_end);
+                }
+                continue;
+            }
+            if (mt == PpMsgType::PP_MSG_HEARTBEAT) {
+                (void)pp_comm->send_heartbeat_ack(hb.seq);
+                continue;
+            }
+            if (mt == PpMsgType::PP_MSG_RESET_SLOT) {
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    reset_cache_unlocked(rst.slot_id);
+                }
+                if (pp_cfg.role == PpRole::Worker) (void)pp_comm->send_reset_slot(rst.slot_id, rst.req_seq);
+                continue;
+            }
+            if (mt == PpMsgType::PP_MSG_ROLLBACK_SLOT) {
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    pp_rollback_slot_state_unlocked(rb.slot_id, rb.new_pos);
+                }
+                if (pp_cfg.role == PpRole::Worker) {
+                    (void)pp_comm->send_rollback_slot(rb.slot_id, rb.new_pos, rb.req_seq);
+                }
+                continue;
+            }
+            if (mt == PpMsgType::PP_MSG_ACTIVATIONS) {
+                const bool is_tail = (pp_cfg.role == PpRole::Tail);
+                const bool want_logits = (ah.flags & kPpActFlagWantLogits) != 0u;
+                const bool tail_sample = (ah.flags & kPpActFlagTailSample) != 0u;
+                const bool all_logits = (ah.flags & kPpActFlagAllLogits) != 0u;
+                const int max_T_cap = std::max(max_batch_tokens, std::max(max_slots, 16));
+                if (ah.T <= 0 || ah.T > max_T_cap || ah.num_streams != 1u ||
+                    ah.hidden_dim != (uint32_t)cfg.hidden_size ||
+                    ah.slot_id < 0 || ah.slot_id >= max_slots ||
+                    ah.pos < 0 || ah.pos + ah.T > max_seq_len ||
+                    act.size() != (size_t)ah.T * (size_t)cfg.hidden_size) {
+                    break;
+                }
+                std::vector<uint16_t> out_act;
+                std::vector<float> out_logits;
+                std::vector<int32_t> out_toks;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    std::vector<int32_t> slots((size_t)ah.T, ah.slot_id), pos((size_t)ah.T);
+                    for (int t = 0; t < ah.T; ++t) pos[(size_t)t] = ah.pos + t;
+                    std::vector<int> rows;
+                    if (is_tail) {
+                        if (all_logits) {
+                            rows.resize((size_t)ah.T);
+                            for (int t = 0; t < ah.T; ++t) rows[(size_t)t] = t;
+                        } else {
+                            rows.push_back(ah.T - 1);
+                        }
+                    }
+                    forward_core_range(
+                        nullptr, act.data(), slots.data(), pos.data(), ah.T,
+                        rows.empty() ? nullptr : rows.data(), (int)rows.size(),
+                        pp_layer_start, pp_layer_end, false, is_tail, is_tail ? nullptr : &out_act);
+                    if (is_tail) {
+                        const int n_rows = all_logits ? ah.T : 1;
+                        if (want_logits) {
+                            out_logits.assign(logits_.begin(), logits_.begin() + (size_t)n_rows * (size_t)cfg.vocab_size);
+                        } else if (tail_sample) {
+                            out_toks.push_back(pp_sample_token(logits_.data(), cfg.vocab_size, sp, cfg.final_logit_softcapping));
+                        } else {
+                            out_toks.resize((size_t)n_rows);
+                            for (int r = 0; r < n_rows; ++r) {
+                                out_toks[(size_t)r] = argmax_row(logits_.data() + (size_t)r * (size_t)cfg.vocab_size);
+                            }
+                        }
+                    }
+                }
+                if (is_tail) {
+                    const int n_rows = all_logits ? ah.T : 1;
+                    if (want_logits) {
+                        if (!pp_comm->send_logits_return(ah.req_seq, ah.slot_id, n_rows, (uint32_t)cfg.vocab_size, out_logits.data())) break;
+                    } else if (tail_sample) {
+                        if (!pp_comm->send_token_return(ah.req_seq, ah.slot_id, out_toks[0], ah.T)) break;
+                    } else {
+                        if (!pp_comm->send_token_return(ah.req_seq, ah.slot_id, out_toks[0], ah.T,
+                                                        n_rows > 1 ? out_toks.data() : nullptr, n_rows)) break;
+                    }
+                } else {
+                    if (!pp_comm->send_activations(ah.req_seq, ah.slot_id, ah.pos, ah.T, ah.flags, out_act.data(),
+                                                   tail_sample ? &sp : nullptr)) {
+                        if (!handle_downstream_failure(ah.req_seq)) break;
+                        continue;
+                    }
+                    if (want_logits) {
+                        PpLogitsReturnHeader lh{};
+                        std::vector<float> h_logits;
+                        if (!pp_comm->recv_logits_return(lh, h_logits)) {
+                            if (!handle_downstream_failure(ah.req_seq)) break;
+                            continue;
+                        }
+                        if (!pp_comm->send_logits_return(lh.req_seq, lh.slot_id, lh.num_rows, lh.vocab_size, h_logits.data())) break;
+                    } else {
+                        PpTokenReturnMsg tr{};
+                        std::vector<int32_t> extra;
+                        if (!pp_comm->recv_token_return(tr, &extra)) {
+                            if (!handle_downstream_failure(ah.req_seq)) break;
+                            continue;
+                        }
+                        if (!pp_comm->send_token_return(tr.req_seq, tr.slot_id, tr.token_id, tr.accepted_len,
+                                                        extra.empty() ? nullptr : extra.data(), tr.num_tokens)) break;
+                    }
+                }
+            } else if (mt == PpMsgType::PP_MSG_BATCH_ACTIVATIONS) {
+                const bool is_tail = (pp_cfg.role == PpRole::Tail);
+                const bool want_logits = (batch.hdr.flags & kPpActFlagWantLogits) != 0u;
+                const bool tail_sample = (batch.hdr.flags & kPpActFlagTailSample) != 0u;
+                const int B = batch.hdr.batch_size;
+                const int max_batch_rows = std::max(max_slots, std::max(max_batch_tokens, 16));
+                bool valid = (B >= 1 && B <= max_batch_rows && B <= kPpMaxBatchSize &&
+                              batch.hdr.num_streams == 1u &&
+                              batch.hdr.hidden_dim == (uint32_t)cfg.hidden_size &&
+                              (int)batch.slot_ids.size() == B &&
+                              (int)batch.positions.size() == B &&
+                              (!tail_sample || (int)batch.sample_params.size() == B) &&
+                              batch.data.size() == (size_t)B * (size_t)cfg.hidden_size);
+                for (int b = 0; valid && b < B; ++b) {
+                    if (batch.slot_ids[(size_t)b] < 0 || batch.slot_ids[(size_t)b] >= max_slots ||
+                        batch.positions[(size_t)b] < 0 || batch.positions[(size_t)b] >= max_seq_len) {
+                        valid = false;
+                    }
+                }
+                if (!valid) break;
+                std::vector<uint16_t> out_act;
+                std::vector<float> out_logits;
+                std::vector<int32_t> out_toks;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    std::vector<int> rows;
+                    if (is_tail) {
+                        rows.resize((size_t)B);
+                        for (int b = 0; b < B; ++b) rows[(size_t)b] = b;
+                    }
+                    forward_core_range(
+                        nullptr, batch.data.data(), batch.slot_ids.data(), batch.positions.data(), B,
+                        rows.empty() ? nullptr : rows.data(), (int)rows.size(),
+                        pp_layer_start, pp_layer_end, false, is_tail, is_tail ? nullptr : &out_act);
+                    if (is_tail) {
+                        if (want_logits) {
+                            out_logits.assign(logits_.begin(), logits_.begin() + (size_t)B * (size_t)cfg.vocab_size);
+                        } else if (tail_sample) {
+                            out_toks.resize((size_t)B);
+                            for (int b = 0; b < B; ++b) {
+                                out_toks[(size_t)b] = pp_sample_token(
+                                    logits_.data() + (size_t)b * (size_t)cfg.vocab_size, cfg.vocab_size,
+                                    batch.sample_params[(size_t)b], cfg.final_logit_softcapping);
+                            }
+                        } else {
+                            out_toks.resize((size_t)B);
+                            for (int b = 0; b < B; ++b) {
+                                out_toks[(size_t)b] = argmax_row(logits_.data() + (size_t)b * (size_t)cfg.vocab_size);
+                            }
+                        }
+                    }
+                }
+                if (is_tail) {
+                    if (want_logits) {
+                        if (!pp_comm->send_batch_logits_return(batch.hdr.req_seq, B, (uint32_t)cfg.vocab_size, out_logits.data())) break;
+                    } else {
+                        if (!pp_comm->send_batch_token_return(batch.hdr.req_seq, B, out_toks.data())) break;
+                    }
+                } else {
+                    if (!pp_comm->send_batch_activations(batch.hdr.req_seq, B, batch.slot_ids.data(),
+                                                         batch.positions.data(), batch.hdr.flags, out_act.data(),
+                                                         tail_sample ? batch.sample_params.data() : nullptr)) {
+                        if (!handle_downstream_failure(batch.hdr.req_seq)) break;
+                        continue;
+                    }
+                    if (want_logits) {
+                        PpBatchLogitsReturnHeader lh{};
+                        std::vector<float> h_logits;
+                        if (!pp_comm->recv_batch_logits_return(lh, h_logits)) {
+                            if (!handle_downstream_failure(batch.hdr.req_seq)) break;
+                            continue;
+                        }
+                        if (!pp_comm->send_batch_logits_return(lh.req_seq, lh.batch_size, lh.vocab_size, h_logits.data())) break;
+                    } else {
+                        PpBatchTokenReturnHeader th{};
+                        std::vector<int32_t> toks;
+                        if (!pp_comm->recv_batch_token_return(th, toks)) {
+                            if (!handle_downstream_failure(batch.hdr.req_seq)) break;
+                            continue;
+                        }
+                        if (!pp_comm->send_batch_token_return(th.req_seq, th.batch_size, toks.data())) break;
+                    }
+                }
+            }
+        }
     }
 
     // ---- OpenAIServer compatibility hooks (SSD prefix cache + lossless speculative decoding) ----
@@ -1444,6 +2329,13 @@ public:
         return false;
 #endif
     }
+    bool vulkan_resident_kv_fp16() const {
+#ifdef WARPGRID_VULKAN
+        return vk_ && vk_->resident_layers() > 0 && vk_->resident_kv_fp16();
+#else
+        return false;
+#endif
+    }
     uint64_t vulkan_resident_submits() const {
 #ifdef WARPGRID_VULKAN
         return vk_ ? vk_->resident_submits() : 0;
@@ -1463,6 +2355,14 @@ public:
     uint64_t ssd_model_fingerprint() const { return ssd_store_.model_fingerprint(); }
     bool supports_ragged_prefill() const { return false; }
     int max_dspark_slots() const { return draft_k > 0 ? max_slots : 0; }
+    ElasticDecodePolicy elastic_decode_policy() const {
+        return elastic_policy_for(ElasticModelFamily::GenericGguf, false, !has_draft_model());
+    }
+    int effective_batch_draft_k(int batch_size, int requested_k, bool any_stochastic = false) const {
+        if (draft_k <= 0) return 0;
+        return elastic_batch_draft_k(
+            elastic_decode_policy(), batch_size, requested_k, any_stochastic, max_batch_tokens);
+    }
     bool has_draft_model() const { return draft_model_ != nullptr; }
     template <typename... Args> void clear_slot_vision(Args&&...) {}
     template <typename... Args> void prepare_slot_vision(Args&&...) {}
@@ -1472,7 +2372,7 @@ public:
     bool export_prefix_to_ssd(int /*slot_id*/, const std::vector<int64_t>& tokens,
                               int num_blocks, const std::vector<int32_t>& phys_blocks, int snap_id) {
         std::lock_guard<std::mutex> lk(mu_);
-        if (swa_ring_active_ || !ssd_store_.enabled() || num_blocks <= 0 || snap_id < 0 || snap_id >= num_snapshots) return false;
+        if (swa_ring_mode_ || !ssd_store_.enabled() || num_blocks <= 0 || snap_id < 0 || snap_id >= num_snapshots) return false;
         if ((int)phys_blocks.size() < num_blocks || (int)tokens.size() < num_blocks * kKvBlockSize) return false;
         const size_t blk_b = block_bytes();
         for (int b = 0; b < num_blocks; ++b) {
@@ -1514,7 +2414,7 @@ public:
     bool import_prefix_from_ssd(const std::vector<int64_t>& prompt_tokens,
                                 RadixPrefixCache& pcache, PrefixMatch& out_match) {
         std::lock_guard<std::mutex> lk(mu_);
-        if (swa_ring_active_ || !ssd_store_.enabled() || num_snapshots <= 0) return false;
+        if (swa_ring_mode_ || !ssd_store_.enabled() || num_snapshots <= 0) return false;
         SsdKvPayload payload;
         if (!ssd_store_.load_longest_match(prompt_tokens, payload)) return false;
 
@@ -1580,10 +2480,7 @@ public:
         if (slot_id < (int)ngram_gate_.size()) {
             ngram_gate_[(size_t)slot_id] = NgramGateState{};
             auto& ng = ngram_gate_[(size_t)slot_id];
-            for (int i = 0; i < n; ++i) {
-                if (think_id_ >= 0 && tokens[i] == think_id_) ng.in_thinking = true;
-                if (think_end_id_ >= 0 && tokens[i] == think_end_id_) ng.in_thinking = false;
-            }
+            for (int i = 0; i < n; ++i) ngram_gate_track_think(ng, tokens[i], think_id_, think_end_id_);
         }
     }
 
@@ -1600,8 +2497,7 @@ public:
             auto& ng = ngram_gate_[(size_t)slot_id];
             const int s_idx = std::max(0, start_pos);
             for (int i = s_idx; i < end_pos && i < (int)h.size(); ++i) {
-                if (think_id_ >= 0 && h[(size_t)i] == think_id_) ng.in_thinking = true;
-                if (think_end_id_ >= 0 && h[(size_t)i] == think_end_id_) ng.in_thinking = false;
+                ngram_gate_track_think(ng, h[(size_t)i], think_id_, think_end_id_);
             }
         }
         record_ngram_commit_unlocked(slot_id, n_tokens);
@@ -1623,8 +2519,7 @@ public:
                 auto& ng = ngram_gate_[(size_t)sid];
                 const int s_idx = std::max(0, starts[b]);
                 for (int i = s_idx; i < end_pos && i < (int)h.size(); ++i) {
-                    if (think_id_ >= 0 && h[(size_t)i] == think_id_) ng.in_thinking = true;
-                    if (think_end_id_ >= 0 && h[(size_t)i] == think_end_id_) ng.in_thinking = false;
+                    ngram_gate_track_think(ng, h[(size_t)i], think_id_, think_end_id_);
                 }
             }
             record_ngram_commit_unlocked(sid, counts[b]);
@@ -1633,8 +2528,21 @@ public:
 
     // Returns actual number of speculative draft tokens proposed (0..k). For N-gram PLD, returns 0 on miss so
     // callers can run a single 1-token decode step with zero speculative overhead; draft_tokens() fills all k.
+    int effective_pp_spec_draft_k(int slot_id, int requested_k) {
+        if (pp_comm && pp_cfg.role == PpRole::Head && !pp_comm->is_failed_over() &&
+            pp_wan_cfg.effective_spec_batch(true, true)) {
+            return pp_spec_gate.effective_draft_k(slot_id, requested_k);
+        }
+        return requested_k;
+    }
+
     int try_draft_tokens(int32_t anchor_tok, int pos, int k, int32_t* out_drafts, int slot_id = 0) {
         std::lock_guard<std::mutex> lk(mu_);
+        if (pp_comm && pp_cfg.role == PpRole::Head && !pp_comm->is_failed_over() &&
+            pp_wan_cfg.effective_spec_batch(true, true)) {
+            k = pp_spec_gate.effective_draft_k(slot_id, k);
+            if (k <= 0) return 0;
+        }
         return draft_tokens_unlocked(anchor_tok, pos, k, out_drafts, slot_id, /*allow_gate=*/true);
     }
 
@@ -1655,6 +2563,72 @@ public:
 
     void forward_verify_greedy(const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens, int slot_id = 0) {
         std::lock_guard<std::mutex> lk(mu_);
+        if (T <= 0) return;
+        if (pp_comm && pp_cfg.role == PpRole::Head) {
+            pp_replay_slot_if_needed_unlocked(slot_id, start_pos);
+        }
+        if (pp_comm && pp_cfg.role == PpRole::Head && !pp_comm->is_failed_over()) {
+            const int draft_k_in = T - 1;
+            const bool use_spec_batch =
+                pp_wan_cfg.effective_spec_batch(true, true) && T <= kPpMaxBatchSize;
+            if (!use_spec_batch) {
+                for (int t = 0; t < T; ++t) {
+                    h_out_tokens[t] = forward_and_greedy_unlocked(h_tokens + t, 1, start_pos + t, slot_id);
+                }
+                const auto outcome = verify_pp_spec_greedy(start_pos, h_tokens + 1, draft_k_in, h_out_tokens);
+                if (outcome.needs_rollback) {
+                    pp_rollback_slot_state_unlocked(slot_id, outcome.rollback_pos);
+                    (void)pp_comm->send_rollback_slot(slot_id, outcome.rollback_pos, ++pp_req_seq);
+                }
+                return;
+            }
+            const auto pack = pack_pp_spec_batch(slot_id, start_pos, h_tokens[0], h_tokens + 1, draft_k_in);
+            pp_record_slot_tokens_unlocked(slot_id, start_pos, pack.tokens.data(), T);
+            forward_core_range(pack.tokens.data(), nullptr, pack.slot_ids.data(), pack.positions.data(), T,
+                               nullptr, 0, pp_layer_start, pp_layer_end, true, false, &pp_act_buf_);
+            PpBatchTokenReturnHeader th{};
+            std::vector<int32_t> toks;
+            const uint64_t seq = ++pp_req_seq;
+            const bool ok =
+                pp_comm->send_batch_activations(seq, T, pack.slot_ids.data(), pack.positions.data(), 0u, pp_act_buf_.data()) &&
+                pp_comm->recv_batch_token_return(th, toks) &&
+                th.req_seq == seq && th.batch_size == T && static_cast<int>(toks.size()) == T;
+            if (ok) {
+                std::memcpy(h_out_tokens, toks.data(), static_cast<size_t>(T) * sizeof(int32_t));
+                const auto outcome = verify_pp_spec_greedy(start_pos, h_tokens + 1, draft_k_in, h_out_tokens);
+                pp_wan_telemetry.record_spec_round(draft_k_in, outcome.accepted, outcome.needs_rollback);
+                pp_spec_gate.record_round(slot_id, draft_k_in, outcome.accepted);
+                if (outcome.needs_rollback) {
+                    pp_rollback_slot_state_unlocked(slot_id, outcome.rollback_pos);
+                    (void)pp_comm->send_rollback_slot(slot_id, outcome.rollback_pos, ++pp_req_seq);
+                }
+                return;
+            }
+            PpDownstreamFailedHeader df{};
+            if (pp_comm->wait_for_downstream_failed(df) && try_pp_rebalance_on_head_unlocked(df.failed_stage_rank)) {
+                if (!pp_comm->is_failed_over()) {
+                    pp_rollback_slot_state_unlocked(slot_id, start_pos);
+                    pp_replay_slot_if_needed_unlocked(slot_id, start_pos);
+                    for (int t = 0; t < T; ++t) {
+                        h_out_tokens[t] = forward_and_greedy_unlocked(h_tokens + t, 1, start_pos + t, slot_id);
+                    }
+                    const auto outcome = verify_pp_spec_greedy(start_pos, h_tokens + 1, draft_k_in, h_out_tokens);
+                    if (outcome.needs_rollback) {
+                        pp_rollback_slot_state_unlocked(slot_id, outcome.rollback_pos);
+                        (void)pp_comm->send_rollback_slot(slot_id, outcome.rollback_pos, ++pp_req_seq);
+                    }
+                    return;
+                }
+                pp_rollback_slot_state_unlocked(slot_id, start_pos);
+                pp_replay_slot_local_unlocked(slot_id);
+            } else if (pp_cfg.local_fallback) {
+                pp_mark_head_local_fallback_unlocked(slot_id);
+                pp_rollback_slot_state_unlocked(slot_id, start_pos);
+                pp_replay_slot_local_unlocked(slot_id);
+            } else {
+                throw std::runtime_error("PP downstream speculative greedy verify handoff failed");
+            }
+        }
         std::vector<int32_t> slots((size_t)T, slot_id), pos((size_t)T);
         std::vector<int> rows((size_t)T);
         for (int t = 0; t < T; ++t) { pos[(size_t)t] = start_pos + t; rows[(size_t)t] = t; }
@@ -1674,6 +2648,113 @@ public:
         const DryRepetitionTracker* dry_tracker = nullptr,
         int slot_id = 0) {
         std::lock_guard<std::mutex> lk(mu_);
+        if (T <= 0) return SpecVerifyResult{};
+        if (pp_comm && pp_cfg.role == PpRole::Head) {
+            pp_replay_slot_if_needed_unlocked(slot_id, start_pos);
+        }
+        if (pp_comm && pp_cfg.role == PpRole::Head && !pp_comm->is_failed_over()) {
+            const int draft_k_in = T - 1;
+            const auto pack = pack_pp_spec_batch(slot_id, start_pos, h_tokens[0], h_tokens + 1, draft_k_in);
+            std::vector<float> pp_logits;
+            bool ok = false;
+            const bool use_spec_batch =
+                pp_wan_cfg.effective_spec_batch(true, true) && T <= kPpMaxBatchSize;
+            if (use_spec_batch) {
+                pp_record_slot_tokens_unlocked(slot_id, start_pos, pack.tokens.data(), T);
+                forward_core_range(pack.tokens.data(), nullptr, pack.slot_ids.data(), pack.positions.data(), T,
+                                   nullptr, 0, pp_layer_start, pp_layer_end, true, false, &pp_act_buf_);
+                PpBatchLogitsReturnHeader lh{};
+                const uint64_t seq = ++pp_req_seq;
+                ok = pp_comm->send_batch_activations(
+                         seq, T, pack.slot_ids.data(), pack.positions.data(), kPpActFlagWantLogits, pp_act_buf_.data()) &&
+                     pp_comm->recv_batch_logits_return(lh, pp_logits) &&
+                     lh.req_seq == seq && lh.batch_size == T && lh.vocab_size == static_cast<uint32_t>(cfg.vocab_size) &&
+                     pp_logits.size() == static_cast<size_t>(T) * static_cast<size_t>(cfg.vocab_size);
+            } else {
+                pp_logits.resize(static_cast<size_t>(T) * static_cast<size_t>(cfg.vocab_size));
+                std::vector<float> row;
+                for (int t = 0; t < T; ++t) {
+                    forward_logits_unlocked(h_tokens + t, 1, start_pos + t, row, slot_id);
+                    std::memcpy(pp_logits.data() + static_cast<size_t>(t) * static_cast<size_t>(cfg.vocab_size),
+                                row.data(), static_cast<size_t>(cfg.vocab_size) * sizeof(float));
+                }
+                ok = true;
+            }
+            if (ok) {
+                const float* verify_logits = pp_logits.data();
+                std::vector<float> compact_logits;
+                if (cfg.n_vocab_tokens < cfg.vocab_size) {
+                    compact_logits.resize(static_cast<size_t>(T) * static_cast<size_t>(cfg.n_vocab_tokens));
+                    for (int t = 0; t < T; ++t) {
+                        std::memcpy(compact_logits.data() + static_cast<size_t>(t) * static_cast<size_t>(cfg.n_vocab_tokens),
+                                    pp_logits.data() + static_cast<size_t>(t) * static_cast<size_t>(cfg.vocab_size),
+                                    static_cast<size_t>(cfg.n_vocab_tokens) * sizeof(float));
+                    }
+                    verify_logits = compact_logits.data();
+                }
+                const auto outcome = verify_pp_spec_sampled(
+                    start_pos, h_tokens + 1, draft_k_in, verify_logits, cfg.n_vocab_tokens,
+                    temp, top_p, rng, cfg.final_logit_softcapping,
+                    draft_dists, think_tracker, top_k, min_p, dry_tracker);
+                if (use_spec_batch) {
+                    pp_wan_telemetry.record_spec_round(draft_k_in, outcome.accepted, outcome.needs_rollback);
+                    pp_spec_gate.record_round(slot_id, draft_k_in, outcome.accepted);
+                }
+                if (outcome.needs_rollback) {
+                    pp_rollback_slot_state_unlocked(slot_id, outcome.rollback_pos);
+                    (void)pp_comm->send_rollback_slot(slot_id, outcome.rollback_pos, ++pp_req_seq);
+                }
+                SpecVerifyResult sr{};
+                sr.accepted = outcome.accepted;
+                sr.next_token = outcome.next_token;
+                return sr;
+            }
+            PpDownstreamFailedHeader df{};
+            if (pp_comm->wait_for_downstream_failed(df) && try_pp_rebalance_on_head_unlocked(df.failed_stage_rank)) {
+                pp_rollback_slot_state_unlocked(slot_id, start_pos);
+                if (!pp_comm->is_failed_over()) {
+                    pp_replay_slot_if_needed_unlocked(slot_id, start_pos);
+                    pp_logits.resize(static_cast<size_t>(T) * static_cast<size_t>(cfg.vocab_size));
+                    std::vector<float> row;
+                    for (int t = 0; t < T; ++t) {
+                        forward_logits_unlocked(h_tokens + t, 1, start_pos + t, row, slot_id);
+                        std::memcpy(pp_logits.data() + static_cast<size_t>(t) * static_cast<size_t>(cfg.vocab_size),
+                                    row.data(), static_cast<size_t>(cfg.vocab_size) * sizeof(float));
+                    }
+                    std::vector<float> compact_retry;
+                    const float* retry_logits = pp_logits.data();
+                    if (cfg.n_vocab_tokens < cfg.vocab_size) {
+                        compact_retry.resize(static_cast<size_t>(T) * static_cast<size_t>(cfg.n_vocab_tokens));
+                        for (int t = 0; t < T; ++t) {
+                            std::memcpy(
+                                compact_retry.data() + static_cast<size_t>(t) * static_cast<size_t>(cfg.n_vocab_tokens),
+                                pp_logits.data() + static_cast<size_t>(t) * static_cast<size_t>(cfg.vocab_size),
+                                static_cast<size_t>(cfg.n_vocab_tokens) * sizeof(float));
+                        }
+                        retry_logits = compact_retry.data();
+                    }
+                    const auto outcome = verify_pp_spec_sampled(
+                        start_pos, h_tokens + 1, draft_k_in, retry_logits, cfg.n_vocab_tokens,
+                        temp, top_p, rng, cfg.final_logit_softcapping,
+                        draft_dists, think_tracker, top_k, min_p, dry_tracker);
+                    if (outcome.needs_rollback) {
+                        pp_rollback_slot_state_unlocked(slot_id, outcome.rollback_pos);
+                        (void)pp_comm->send_rollback_slot(slot_id, outcome.rollback_pos, ++pp_req_seq);
+                    }
+                    SpecVerifyResult sr{};
+                    sr.accepted = outcome.accepted;
+                    sr.next_token = outcome.next_token;
+                    return sr;
+                }
+                pp_replay_slot_local_unlocked(slot_id);
+            } else if (pp_cfg.local_fallback) {
+                pp_mark_head_local_fallback_unlocked(slot_id);
+                pp_rollback_slot_state_unlocked(slot_id, start_pos);
+                pp_replay_slot_local_unlocked(slot_id);
+            } else {
+                throw std::runtime_error("PP downstream speculative sampled verify handoff failed");
+            }
+        }
         std::vector<int32_t> slots((size_t)T, slot_id), pos((size_t)T);
         std::vector<int> rows((size_t)T);
         for (int t = 0; t < T; ++t) { pos[(size_t)t] = start_pos + t; rows[(size_t)t] = t; }
@@ -1698,7 +2779,96 @@ public:
     void forward_batch_verify_greedy(const int32_t* h_tokens_flat, const int32_t* h_slots,
                                      const int32_t* h_positions, int B, int L, int32_t* h_out_flat) {
         std::lock_guard<std::mutex> lk(mu_);
+        if (B <= 0 || L <= 0) return;
         const int total = B * L;
+        if (pp_comm && pp_cfg.role == PpRole::Head) {
+            for (int b = 0; b < B; ++b) pp_replay_slot_if_needed_unlocked(h_slots[b], h_positions[b]);
+        }
+        if (pp_comm && pp_cfg.role == PpRole::Head && !pp_comm->is_failed_over()) {
+            const bool use_spec_batch =
+                pp_wan_cfg.effective_spec_batch(true, true) && total <= kPpMaxBatchSize;
+            if (use_spec_batch) {
+                const auto pack = pack_pp_spec_multi_slot_batch(h_tokens_flat, h_slots, h_positions, B, L);
+                for (int b = 0; b < B; ++b) {
+                    pp_record_slot_tokens_unlocked(h_slots[b], h_positions[b], h_tokens_flat + static_cast<size_t>(b) * L, L);
+                }
+                forward_core_range(pack.tokens.data(), nullptr, pack.slot_ids.data(), pack.positions.data(), total,
+                                   nullptr, 0, pp_layer_start, pp_layer_end, true, false, &pp_act_buf_);
+                PpBatchTokenReturnHeader th{};
+                std::vector<int32_t> toks;
+                const uint64_t seq = ++pp_req_seq;
+                const bool ok =
+                    pp_comm->send_batch_activations(seq, total, pack.slot_ids.data(), pack.positions.data(), 0u, pp_act_buf_.data()) &&
+                    pp_comm->recv_batch_token_return(th, toks) &&
+                    th.req_seq == seq && th.batch_size == total && static_cast<int>(toks.size()) == total;
+                if (ok) {
+                    std::memcpy(h_out_flat, toks.data(), static_cast<size_t>(total) * sizeof(int32_t));
+                    for (int b = 0; b < B; ++b) {
+                        const auto outcome = verify_pp_spec_greedy(
+                            h_positions[b], h_tokens_flat + static_cast<size_t>(b) * L + 1, L - 1,
+                            h_out_flat + static_cast<size_t>(b) * L);
+                        pp_wan_telemetry.record_spec_round(L - 1, outcome.accepted, outcome.needs_rollback);
+                        pp_spec_gate.record_round(h_slots[b], L - 1, outcome.accepted);
+                        if (outcome.needs_rollback) {
+                            pp_rollback_slot_state_unlocked(h_slots[b], outcome.rollback_pos);
+                            (void)pp_comm->send_rollback_slot(h_slots[b], outcome.rollback_pos, ++pp_req_seq);
+                        }
+                    }
+                    return;
+                }
+                PpDownstreamFailedHeader df{};
+                if (pp_comm->wait_for_downstream_failed(df) && try_pp_rebalance_on_head_unlocked(df.failed_stage_rank)) {
+                    for (int b = 0; b < B; ++b) pp_rollback_slot_state_unlocked(h_slots[b], h_positions[b]);
+                    if (!pp_comm->is_failed_over()) {
+                        for (int b = 0; b < B; ++b) {
+                            pp_replay_slot_if_needed_unlocked(h_slots[b], h_positions[b]);
+                            for (int j = 0; j < L; ++j) {
+                                h_out_flat[b * L + j] = forward_and_greedy_unlocked(
+                                    h_tokens_flat + static_cast<size_t>(b) * L + j, 1, h_positions[b] + j, h_slots[b]);
+                            }
+                            const auto outcome = verify_pp_spec_greedy(
+                                h_positions[b], h_tokens_flat + static_cast<size_t>(b) * L + 1, L - 1,
+                                h_out_flat + static_cast<size_t>(b) * L);
+                            if (outcome.needs_rollback) {
+                                pp_rollback_slot_state_unlocked(h_slots[b], outcome.rollback_pos);
+                                (void)pp_comm->send_rollback_slot(h_slots[b], outcome.rollback_pos, ++pp_req_seq);
+                            }
+                        }
+                        return;
+                    }
+                    for (int b = 0; b < B; ++b) pp_replay_slot_local_unlocked(h_slots[b]);
+                } else if (pp_cfg.local_fallback) {
+                    std::vector<bool> in_batch(pp_slot_history_.size(), false);
+                    for (int b = 0; b < B; ++b) {
+                        if (h_slots[b] >= 0 && h_slots[b] < static_cast<int>(in_batch.size())) {
+                            in_batch[static_cast<size_t>(h_slots[b])] = true;
+                        }
+                    }
+                    pp_mark_head_local_fallback_unlocked(-1, &in_batch);
+                    for (int b = 0; b < B; ++b) {
+                        pp_rollback_slot_state_unlocked(h_slots[b], h_positions[b]);
+                        pp_replay_slot_local_unlocked(h_slots[b]);
+                    }
+                } else {
+                    throw std::runtime_error("PP downstream batched speculative greedy verify handoff failed");
+                }
+            } else {
+                for (int b = 0; b < B; ++b) {
+                    for (int j = 0; j < L; ++j) {
+                        h_out_flat[b * L + j] = forward_and_greedy_unlocked(
+                            h_tokens_flat + static_cast<size_t>(b) * L + j, 1, h_positions[b] + j, h_slots[b]);
+                    }
+                    const auto outcome = verify_pp_spec_greedy(
+                        h_positions[b], h_tokens_flat + static_cast<size_t>(b) * L + 1, L - 1,
+                        h_out_flat + static_cast<size_t>(b) * L);
+                    if (outcome.needs_rollback) {
+                        pp_rollback_slot_state_unlocked(h_slots[b], outcome.rollback_pos);
+                        (void)pp_comm->send_rollback_slot(h_slots[b], outcome.rollback_pos, ++pp_req_seq);
+                    }
+                }
+                return;
+            }
+        }
         std::vector<int32_t> slots((size_t)total), pos((size_t)total);
         std::vector<int> rows((size_t)total);
         for (int b = 0; b < B; ++b) {
@@ -1725,7 +2895,139 @@ public:
         const float* min_ps = nullptr,
         const DryRepetitionTracker* const* drys = nullptr) {
         std::lock_guard<std::mutex> lk(mu_);
+        if (B <= 0 || L <= 0) return;
         const int total = B * L;
+        if (pp_comm && pp_cfg.role == PpRole::Head) {
+            for (int b = 0; b < B; ++b) pp_replay_slot_if_needed_unlocked(h_slots[b], h_positions[b]);
+        }
+        if (pp_comm && pp_cfg.role == PpRole::Head && !pp_comm->is_failed_over()) {
+            const bool use_spec_batch =
+                pp_wan_cfg.effective_spec_batch(true, true) && total <= kPpMaxBatchSize;
+            std::vector<float> pp_logits;
+            bool ok = false;
+            if (use_spec_batch) {
+                const auto pack = pack_pp_spec_multi_slot_batch(h_tokens_flat, h_slots, h_positions, B, L);
+                for (int b = 0; b < B; ++b) {
+                    pp_record_slot_tokens_unlocked(h_slots[b], h_positions[b], h_tokens_flat + static_cast<size_t>(b) * L, L);
+                }
+                forward_core_range(pack.tokens.data(), nullptr, pack.slot_ids.data(), pack.positions.data(), total,
+                                   nullptr, 0, pp_layer_start, pp_layer_end, true, false, &pp_act_buf_);
+                PpBatchLogitsReturnHeader lh{};
+                const uint64_t seq = ++pp_req_seq;
+                ok = pp_comm->send_batch_activations(
+                         seq, total, pack.slot_ids.data(), pack.positions.data(), kPpActFlagWantLogits, pp_act_buf_.data()) &&
+                     pp_comm->recv_batch_logits_return(lh, pp_logits) &&
+                     lh.req_seq == seq && lh.batch_size == total && lh.vocab_size == static_cast<uint32_t>(cfg.vocab_size) &&
+                     pp_logits.size() == static_cast<size_t>(total) * static_cast<size_t>(cfg.vocab_size);
+            } else {
+                pp_logits.resize(static_cast<size_t>(total) * static_cast<size_t>(cfg.vocab_size));
+                std::vector<float> row;
+                for (int b = 0; b < B; ++b) {
+                    for (int j = 0; j < L; ++j) {
+                        forward_logits_unlocked(h_tokens_flat + static_cast<size_t>(b) * L + j, 1, h_positions[b] + j, row, h_slots[b]);
+                        std::memcpy(pp_logits.data() + static_cast<size_t>(b * L + j) * static_cast<size_t>(cfg.vocab_size),
+                                    row.data(), static_cast<size_t>(cfg.vocab_size) * sizeof(float));
+                    }
+                }
+                ok = true;
+            }
+            if (ok) {
+                std::vector<float> compact_logits;
+                if (cfg.n_vocab_tokens < cfg.vocab_size) {
+                    compact_logits.resize(static_cast<size_t>(L) * static_cast<size_t>(cfg.n_vocab_tokens));
+                }
+                for (int b = 0; b < B; ++b) {
+                    const float* bl = pp_logits.data() + static_cast<size_t>(b) * L * static_cast<size_t>(cfg.vocab_size);
+                    if (cfg.n_vocab_tokens < cfg.vocab_size) {
+                        for (int j = 0; j < L; ++j) {
+                            std::memcpy(compact_logits.data() + static_cast<size_t>(j) * static_cast<size_t>(cfg.n_vocab_tokens),
+                                        bl + static_cast<size_t>(j) * static_cast<size_t>(cfg.vocab_size),
+                                        static_cast<size_t>(cfg.n_vocab_tokens) * sizeof(float));
+                        }
+                        bl = compact_logits.data();
+                    }
+                    const auto outcome = verify_pp_spec_sampled(
+                        h_positions[b], h_tokens_flat + static_cast<size_t>(b) * L + 1, L - 1,
+                        bl, cfg.n_vocab_tokens,
+                        temps[b], top_ps[b], *rngs[b], cfg.final_logit_softcapping,
+                        draft_dists ? draft_dists[b] : nullptr,
+                        thinks ? thinks[b] : nullptr,
+                        top_ks ? top_ks[b] : 0,
+                        min_ps ? min_ps[b] : 0.0f,
+                        drys ? drys[b] : nullptr);
+                    if (use_spec_batch) {
+                        pp_wan_telemetry.record_spec_round(L - 1, outcome.accepted, outcome.needs_rollback);
+                        pp_spec_gate.record_round(h_slots[b], L - 1, outcome.accepted);
+                    }
+                    if (outcome.needs_rollback) {
+                        pp_rollback_slot_state_unlocked(h_slots[b], outcome.rollback_pos);
+                        (void)pp_comm->send_rollback_slot(h_slots[b], outcome.rollback_pos, ++pp_req_seq);
+                    }
+                    out_results[b].accepted = outcome.accepted;
+                    out_results[b].next_token = outcome.next_token;
+                }
+                return;
+            }
+            PpDownstreamFailedHeader df{};
+            if (pp_comm->wait_for_downstream_failed(df) && try_pp_rebalance_on_head_unlocked(df.failed_stage_rank)) {
+                for (int b = 0; b < B; ++b) pp_rollback_slot_state_unlocked(h_slots[b], h_positions[b]);
+                if (!pp_comm->is_failed_over()) {
+                    pp_logits.resize(static_cast<size_t>(total) * static_cast<size_t>(cfg.vocab_size));
+                    std::vector<float> row;
+                    for (int b = 0; b < B; ++b) {
+                        pp_replay_slot_if_needed_unlocked(h_slots[b], h_positions[b]);
+                        for (int j = 0; j < L; ++j) {
+                            forward_logits_unlocked(h_tokens_flat + static_cast<size_t>(b) * L + j, 1, h_positions[b] + j, row, h_slots[b]);
+                            std::memcpy(pp_logits.data() + static_cast<size_t>(b * L + j) * static_cast<size_t>(cfg.vocab_size),
+                                        row.data(), static_cast<size_t>(cfg.vocab_size) * sizeof(float));
+                        }
+                        const float* bl = pp_logits.data() + static_cast<size_t>(b) * L * static_cast<size_t>(cfg.vocab_size);
+                        std::vector<float> compact_retry;
+                        if (cfg.n_vocab_tokens < cfg.vocab_size) {
+                            compact_retry.resize(static_cast<size_t>(L) * static_cast<size_t>(cfg.n_vocab_tokens));
+                            for (int j = 0; j < L; ++j) {
+                                std::memcpy(
+                                    compact_retry.data() + static_cast<size_t>(j) * static_cast<size_t>(cfg.n_vocab_tokens),
+                                    bl + static_cast<size_t>(j) * static_cast<size_t>(cfg.vocab_size),
+                                    static_cast<size_t>(cfg.n_vocab_tokens) * sizeof(float));
+                            }
+                            bl = compact_retry.data();
+                        }
+                        const auto outcome = verify_pp_spec_sampled(
+                            h_positions[b], h_tokens_flat + static_cast<size_t>(b) * L + 1, L - 1,
+                            bl, cfg.n_vocab_tokens,
+                            temps[b], top_ps[b], *rngs[b], cfg.final_logit_softcapping,
+                            draft_dists ? draft_dists[b] : nullptr,
+                            thinks ? thinks[b] : nullptr,
+                            top_ks ? top_ks[b] : 0,
+                            min_ps ? min_ps[b] : 0.0f,
+                            drys ? drys[b] : nullptr);
+                        if (outcome.needs_rollback) {
+                            pp_rollback_slot_state_unlocked(h_slots[b], outcome.rollback_pos);
+                            (void)pp_comm->send_rollback_slot(h_slots[b], outcome.rollback_pos, ++pp_req_seq);
+                        }
+                        out_results[b].accepted = outcome.accepted;
+                        out_results[b].next_token = outcome.next_token;
+                    }
+                    return;
+                }
+                for (int b = 0; b < B; ++b) pp_replay_slot_local_unlocked(h_slots[b]);
+            } else if (pp_cfg.local_fallback) {
+                std::vector<bool> in_batch(pp_slot_history_.size(), false);
+                for (int b = 0; b < B; ++b) {
+                    if (h_slots[b] >= 0 && h_slots[b] < static_cast<int>(in_batch.size())) {
+                        in_batch[static_cast<size_t>(h_slots[b])] = true;
+                    }
+                }
+                pp_mark_head_local_fallback_unlocked(-1, &in_batch);
+                for (int b = 0; b < B; ++b) {
+                    pp_rollback_slot_state_unlocked(h_slots[b], h_positions[b]);
+                    pp_replay_slot_local_unlocked(h_slots[b]);
+                }
+            } else {
+                throw std::runtime_error("PP downstream batched speculative sampled verify handoff failed");
+            }
+        }
         std::vector<int32_t> slots((size_t)total), pos((size_t)total);
         std::vector<int> rows((size_t)total);
         for (int b = 0; b < B; ++b) {
@@ -1798,20 +3100,15 @@ private:
     CpuThreadPool decode_pool_{1};
     bool use_decode_pool_ = false;
     // Vulkan ids of each layer's projections (-1 = CPU); empty / -1 everywhere without --vulkan.
-    struct VkLayerIds { int q = -1, k = -1, v = -1, o = -1, gate = -1, up = -1, down = -1; };
+    struct VkLayerIds {
+        int q = -1, k = -1, v = -1, o = -1, gate = -1, up = -1, down = -1;
+        std::vector<int> exp_gate, exp_up, exp_down;
+    };
     std::vector<VkLayerIds> vk_ids_;
     int vk_out_ = -1;
     std::unique_ptr<AcceleratorPlugin> plugin_;
     std::vector<VkLayerIds> plugin_ids_;
     int plugin_out_ = -1;
-    struct NgramGateState {
-        int last_drafted = 0;
-        int steps = 0;
-        int cooldown = 0;
-        bool probe_next = false;
-        bool in_thinking = false;
-        float accept_ema = 1.0f;
-    };
     std::vector<NgramGateState> ngram_gate_;
     int vk_gpu_kv_len_ = 0;
     int vk_gpu_kv_synced_len_ = 0;
@@ -1821,20 +3118,20 @@ private:
     std::unique_ptr<VkDevicePool> vk_pool_;
     std::string vk_tp_plan_summary_;
 #endif
+    std::unique_ptr<MetalGgufBackend> mtl_;
+    int mtl_min_t_ = 32;
     std::vector<SlotKv> slots_;
     std::vector<std::unique_ptr<uint8_t[]>> pool_blocks_; // [num_kv_blocks] shared blocks, lazily allocated
     std::vector<std::unique_ptr<uint8_t[]>> pool_sinks_;  // INT4: F16 sink rows of a block used as logical block 0
     std::vector<std::unique_ptr<uint8_t[]>> swa_snapshots_; // per-checkpoint SWA ring snapshots (bounded LRU)
     std::vector<int> swa_snap_lru_;
-    bool swa_ring_active_ = false;
-    int swa_ring_cap_ = 0;
-    int num_global_layers_ = 0;
-    int num_swa_layers_ = 0;
-    std::vector<uint8_t> kv_is_swa_layer_;
-    std::vector<int> kv_layer_slot_;
     uint64_t kv_private_budget_bytes_ = 0;                // strict ceiling on lazily allocated private KV pages
     std::array<uint8_t, 32> model_sha256_{};              // full 256-bit SHA-256 model + KV-config digest
     SsdPrefixCacheStore ssd_store_;
+    bool is_fitq_ = false;
+    std::string fitq_config_text_;
+    std::deque<FitqMatrixView> fitq_views_;
+    size_t model_file_size() const { return is_fitq_ ? fitq.file_size() : gguf.file_size(); }
     std::unique_ptr<GenericTransformerModel> draft_model_;
     std::vector<std::vector<int32_t>> slot_history_; // per-slot token history for N-gram PLD & draft model sync
     std::vector<int> draft_pos_;                     // draft_model_ KV cursor per slot
@@ -1845,15 +3142,832 @@ private:
     int kv_dim_eff_ = 0;   // kv_lora_rank + qk_rope_head_dim for MLA, cfg.head_dim otherwise
     size_t k_row_bytes_ = 0;
     size_t v_row_bytes_ = 0;
-    int sink_tokens_ = 0; // positions [0, sink_tokens_) live in SlotKv::sink as F16
+    int sink_tokens_ = 0;
+    std::vector<int> layer_kv_heads_;
+    std::vector<int> layer_kv_dim_;
+    std::vector<size_t> layer_k_row_bytes_;
+    std::vector<size_t> layer_v_row_bytes_;
+    std::vector<size_t> layer_unit_off_;
+    std::vector<size_t> layer_sink_off_;
+    size_t total_tok_bytes_ = 0;
+    size_t total_sink_bytes_ = 0;
+    bool swa_ring_mode_ = false;
+    int swa_ring_cap_ = 0;
+    size_t swa_ring_bytes_ = 0;
+    std::vector<size_t> layer_swa_ring_off_;
     std::vector<float> rope_freq_factors_;
+    GenericColdMoeStats cold_moe_stats_;
+    GenericColdMoeCache cold_moe_cache_;
+    std::vector<std::vector<uint64_t>> expert_hit_counts_;
 
-    // Scratch
-    std::vector<float> x_, xn_, q_, k_, v_, q_a_, kv_a_, att_, gate_, up_, logits_, cs_, cs_local_, tmp_d_;
+    std::vector<float> x_, xn_, q_, k_, v_, q_a_, kv_a_, att_, gate_, up_, logits_, cs_, cs_local_, cs_swa_, tmp_d_;
+    std::vector<float> ple_, ple_proj_tmp_, ple_g_;
     std::vector<float> part_;                    // split-K partials
     std::vector<std::vector<float>> thr_scores_; // per-thread score buffers
     std::vector<std::vector<float>> thr_vrow_;   // per-thread V row dequant buffer
     std::vector<std::vector<float>> thr_ml_;     // per-thread running max / sum
+    uint64_t pp_bytes_per_layer_ = 1;
+    std::vector<std::vector<int32_t>> pp_slot_history_;
+    std::vector<bool> pp_slot_needs_replay_;
+    std::vector<uint16_t> pp_act_buf_;
+
+    static inline uint16_t f32_to_bf16_rn(float v) {
+        uint32_t u = 0;
+        std::memcpy(&u, &v, sizeof(float));
+        if ((u & 0x7F800000u) == 0x7F800000u) {
+            if ((u & 0x007FFFFFu) != 0u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+            return static_cast<uint16_t>(u >> 16);
+        }
+        uint32_t lsb = (u >> 16) & 1u;
+        u += 0x7FFFu + lsb;
+        return static_cast<uint16_t>(u >> 16);
+    }
+
+    static inline float bf16_to_f32(uint16_t h) {
+        uint32_t u = static_cast<uint32_t>(h) << 16;
+        float f = 0.0f;
+        std::memcpy(&f, &u, sizeof(float));
+        return f;
+    }
+
+    uint64_t pp_estimate_bytes_per_layer_unlocked() const {
+        const uint64_t nl = static_cast<uint64_t>(std::max(1, cfg.num_layers));
+        const uint64_t w_per_layer = model_file_size() / nl;
+        const uint64_t kv_per_layer =
+            (static_cast<uint64_t>(total_tok_bytes_) * static_cast<uint64_t>(max_seq_len) *
+             static_cast<uint64_t>(max_slots)) / nl;
+        return std::max<uint64_t>(1ull, w_per_layer + kv_per_layer);
+    }
+
+    void pp_query_mem_unlocked(uint64_t& used, uint64_t& total) const {
+        uint64_t sys_total = 0u;
+        uint64_t sys_avail = 0u;
+#ifdef _WIN32
+        sys_total = ink::win32::total_ram_bytes();
+        sys_avail = ink::win32::available_ram_bytes();
+#else
+        double total_mib = 0.0, avail_mib = 0.0;
+        if (read_host_memory_mib(total_mib, avail_mib) && total_mib > 0.0) {
+            sys_total = static_cast<uint64_t>(total_mib * 1024.0 * 1024.0);
+            sys_avail = static_cast<uint64_t>(std::max(0.0, avail_mib) * 1024.0 * 1024.0);
+        } else {
+            sys_total = read_mem_total_bytes();
+            sys_avail = read_mem_available_bytes();
+        }
+#endif
+        total = pp_cfg.total_mem_bytes > 0u ? pp_cfg.total_mem_bytes : sys_total;
+        uint64_t avail = sys_avail;
+        if (pp_cfg.total_mem_bytes > 0u && pp_cfg.free_mem_bytes > 0u) {
+            avail = std::min(pp_cfg.free_mem_bytes, total);
+        } else if (avail > total) {
+            avail = total;
+        }
+        used = (total > avail) ? (total - avail) : 0u;
+    }
+
+    bool pp_apply_layer_range_unlocked(int ls, int le, bool need_tail_head, uint64_t& mem_used, uint64_t& mem_total) {
+        (void)need_tail_head;
+        if (ls < 0 || le < ls || le >= cfg.num_layers) return false;
+        if (pp_cfg.enabled()) {
+            if (pp_cfg.role == PpRole::Head && ls != 0) return false;
+            if (pp_cfg.role == PpRole::Tail && le != cfg.num_layers - 1) return false;
+        }
+        for (int l = ls; l <= le; ++l) {
+            if (!layers[(size_t)l].has_kv && layers[(size_t)l].kv_source < ls) {
+                return false;
+            }
+        }
+        pp_layer_start = ls;
+        pp_layer_end = le;
+        pp_query_mem_unlocked(mem_used, mem_total);
+        return true;
+    }
+
+    void pp_rollback_slot_state_unlocked(int slot_id, int new_pos) {
+        if (slot_id < 0 || new_pos < 0) return;
+        if (slot_id < static_cast<int>(pp_slot_history_.size())) {
+            auto& hist = pp_slot_history_[static_cast<size_t>(slot_id)];
+            if (static_cast<int>(hist.size()) > new_pos) {
+                hist.resize(static_cast<size_t>(new_pos));
+            }
+        }
+        if (slot_id < static_cast<int>(slot_history_.size())) {
+            auto& hist = slot_history_[static_cast<size_t>(slot_id)];
+            if (static_cast<int>(hist.size()) > new_pos) {
+                hist.resize(static_cast<size_t>(new_pos));
+            }
+        }
+        if (slot_id == 0 && vk_gpu_kv_len_ > new_pos) {
+            vk_gpu_kv_len_ = new_pos;
+        }
+    }
+
+    void pp_record_slot_tokens_unlocked(int slot_id, int start_pos, const int32_t* toks, int n) {
+        if (!toks || n <= 0 || slot_id < 0 || slot_id >= (int)pp_slot_history_.size()) return;
+        const bool track = pp_cfg.local_fallback || (pp_comm && pp_comm->max_world_size() > 2u);
+        if (!track) return;
+        auto& hist = pp_slot_history_[(size_t)slot_id];
+        if (start_pos == 0) hist.clear();
+        if ((int)hist.size() > start_pos) hist.resize((size_t)start_pos);
+        const int avail = std::max(0, max_seq_len - (int)hist.size());
+        const int take = std::min(n, avail);
+        if (take > 0) hist.insert(hist.end(), toks, toks + take);
+    }
+
+    bool try_pp_rebalance_on_head_unlocked(uint32_t dead_stage_rank) {
+        if (!pp_comm || pp_cfg.role != PpRole::Head) return false;
+        int new_ls = 0, new_le = -1;
+        if (!pp_comm->rebalance_surviving_stages(
+                cfg.num_layers, pp_bytes_per_layer_, (int)dead_stage_rank, new_ls, new_le)) {
+            return false;
+        }
+        pp_cfg.layer_start = new_ls;
+        pp_cfg.layer_end = new_le;
+        uint64_t mu_b = 0, mt_b = 0;
+        if (!pp_apply_layer_range_unlocked(new_ls, new_le, pp_comm->is_failed_over(), mu_b, mt_b)) {
+            return false;
+        }
+        if (mt_b > 0u) pp_comm->set_local_gpu_mem(mu_b, mt_b);
+        for (int s = 0; s < max_slots; ++s) {
+            reset_cache_unlocked(s);
+            if (s < (int)pp_slot_history_.size() && !pp_slot_history_[(size_t)s].empty()) {
+                pp_slot_needs_replay_[(size_t)s] = true;
+            }
+        }
+        if (!quiet) {
+            fprintf(stderr, "[warpgrid-pp] GenericModel head rebalanced to layers %d-%d after stage %u failure\n",
+                    pp_layer_start, pp_layer_end, dead_stage_rank);
+        }
+        return true;
+    }
+
+    void pp_replay_slot_if_needed_unlocked(int slot_id, int target_pos) {
+        if (!pp_comm || pp_cfg.role != PpRole::Head) return;
+        if (slot_id < 0 || slot_id >= (int)pp_slot_needs_replay_.size() || !pp_slot_needs_replay_[(size_t)slot_id]) return;
+        pp_slot_needs_replay_[(size_t)slot_id] = false;
+        if (target_pos <= 0 || pp_slot_history_[(size_t)slot_id].empty()) return;
+        std::vector<int32_t> saved = pp_slot_history_[(size_t)slot_id];
+        if ((int)saved.size() > target_pos) saved.resize((size_t)target_pos);
+        reset_cache_unlocked(slot_id);
+        if (pp_comm->is_failed_over()) {
+            int rpos = 0;
+            while (rpos < (int)saved.size()) {
+                const int rn = std::min(max_batch_tokens, (int)saved.size() - rpos);
+                run_sequence(saved.data() + rpos, rn, rpos, slot_id);
+                rpos += rn;
+            }
+        } else {
+            (void)pp_comm->send_reset_slot(slot_id, ++pp_req_seq);
+            int rpos = 0;
+            while (rpos < (int)saved.size()) {
+                const int rn = std::min(max_batch_tokens, (int)saved.size() - rpos);
+                std::vector<int32_t> slots((size_t)rn, slot_id), pos((size_t)rn);
+                for (int t = 0; t < rn; ++t) pos[(size_t)t] = rpos + t;
+                forward_core_range(saved.data() + rpos, nullptr, slots.data(), pos.data(), rn, nullptr, 0,
+                                   pp_layer_start, pp_layer_end, true, false, &pp_act_buf_);
+                PpTokenReturnMsg tr{};
+                if (!pp_comm->send_activations(++pp_req_seq, slot_id, rpos, rn, 0u, pp_act_buf_.data()) ||
+                    !pp_comm->recv_token_return(tr)) {
+                    throw std::runtime_error("PP slot KV replay failed after rebalance");
+                }
+                rpos += rn;
+            }
+        }
+    }
+
+    int32_t pp_replay_slot_pipeline_greedy_unlocked(int slot_id) {
+        if (slot_id < 0 || slot_id >= (int)pp_slot_history_.size()) return 0;
+        pp_slot_needs_replay_[(size_t)slot_id] = false;
+        const auto& saved = pp_slot_history_[(size_t)slot_id];
+        reset_cache_unlocked(slot_id);
+        (void)pp_comm->send_reset_slot(slot_id, ++pp_req_seq);
+        int rpos = 0;
+        int32_t tok = 0;
+        while (rpos < (int)saved.size()) {
+            const int rn = std::min(max_batch_tokens, (int)saved.size() - rpos);
+            std::vector<int32_t> slots((size_t)rn, slot_id), pos((size_t)rn);
+            for (int t = 0; t < rn; ++t) pos[(size_t)t] = rpos + t;
+            forward_core_range(saved.data() + rpos, nullptr, slots.data(), pos.data(), rn, nullptr, 0,
+                               pp_layer_start, pp_layer_end, true, false, &pp_act_buf_);
+            PpTokenReturnMsg tr{};
+            if (!pp_comm->send_activations(++pp_req_seq, slot_id, rpos, rn, 0u, pp_act_buf_.data()) ||
+                !pp_comm->recv_token_return(tr)) {
+                throw std::runtime_error("PP slot greedy replay failed after rebalance");
+            }
+            tok = tr.token_id;
+            rpos += rn;
+        }
+        return tok;
+    }
+
+    void pp_replay_slot_pipeline_logits_unlocked(int slot_id, std::vector<float>& h_logits) {
+        if (slot_id < 0 || slot_id >= (int)pp_slot_history_.size()) return;
+        pp_slot_needs_replay_[(size_t)slot_id] = false;
+        const auto& saved = pp_slot_history_[(size_t)slot_id];
+        reset_cache_unlocked(slot_id);
+        (void)pp_comm->send_reset_slot(slot_id, ++pp_req_seq);
+        int rpos = 0;
+        while (rpos < (int)saved.size()) {
+            const int rn = std::min(max_batch_tokens, (int)saved.size() - rpos);
+            const bool is_last = (rpos + rn >= (int)saved.size());
+            std::vector<int32_t> slots((size_t)rn, slot_id), pos((size_t)rn);
+            for (int t = 0; t < rn; ++t) pos[(size_t)t] = rpos + t;
+            forward_core_range(saved.data() + rpos, nullptr, slots.data(), pos.data(), rn, nullptr, 0,
+                               pp_layer_start, pp_layer_end, true, false, &pp_act_buf_);
+            const uint32_t flags = is_last ? kPpActFlagWantLogits : 0u;
+            bool ok = pp_comm->send_activations(++pp_req_seq, slot_id, rpos, rn, flags, pp_act_buf_.data());
+            if (ok) {
+                if (is_last) {
+                    PpLogitsReturnHeader lh{};
+                    ok = pp_comm->recv_logits_return(lh, h_logits);
+                } else {
+                    PpTokenReturnMsg tr{};
+                    ok = pp_comm->recv_token_return(tr);
+                }
+            }
+            if (!ok) {
+                throw std::runtime_error("PP slot logits replay failed after rebalance");
+            }
+            rpos += rn;
+        }
+    }
+
+    int32_t pp_replay_slot_pipeline_sampled_unlocked(int slot_id, const PpSamplingParams& sp) {
+        if (slot_id < 0 || slot_id >= (int)pp_slot_history_.size()) return 0;
+        pp_slot_needs_replay_[(size_t)slot_id] = false;
+        const auto& saved = pp_slot_history_[(size_t)slot_id];
+        reset_cache_unlocked(slot_id);
+        (void)pp_comm->send_reset_slot(slot_id, ++pp_req_seq);
+        int rpos = 0;
+        int32_t tok = 0;
+        while (rpos < (int)saved.size()) {
+            const int rn = std::min(max_batch_tokens, (int)saved.size() - rpos);
+            const bool is_last = (rpos + rn >= (int)saved.size());
+            std::vector<int32_t> slots((size_t)rn, slot_id), pos((size_t)rn);
+            for (int t = 0; t < rn; ++t) pos[(size_t)t] = rpos + t;
+            forward_core_range(saved.data() + rpos, nullptr, slots.data(), pos.data(), rn, nullptr, 0,
+                               pp_layer_start, pp_layer_end, true, false, &pp_act_buf_);
+            const uint32_t flags = is_last ? kPpActFlagTailSample : 0u;
+            PpTokenReturnMsg tr{};
+            if (!pp_comm->send_activations(++pp_req_seq, slot_id, rpos, rn, flags, pp_act_buf_.data(), is_last ? &sp : nullptr) ||
+                !pp_comm->recv_token_return(tr)) {
+                throw std::runtime_error("PP slot sampled replay failed after rebalance");
+            }
+            tok = tr.token_id;
+            rpos += rn;
+        }
+        return tok;
+    }
+
+    void pp_replay_slot_local_unlocked(int slot_id) {
+        pp_slot_needs_replay_[(size_t)slot_id] = false;
+        const auto& saved = pp_slot_history_[(size_t)slot_id];
+        reset_cache_unlocked(slot_id);
+        int rpos = 0;
+        while (rpos < (int)saved.size()) {
+            const int rn = std::min(max_batch_tokens, (int)saved.size() - rpos);
+            run_sequence(saved.data() + rpos, rn, rpos, slot_id);
+            rpos += rn;
+        }
+    }
+
+    void pp_mark_head_local_fallback_unlocked(int active_slot, const std::vector<bool>* active_batch_slots = nullptr) {
+        pp_comm->mark_failed_over();
+        pp_layer_start = 0;
+        pp_layer_end = cfg.num_layers - 1;
+        pp_cfg.layer_start = 0;
+        pp_cfg.layer_end = cfg.num_layers - 1;
+        for (int s = 0; s < (int)pp_slot_history_.size(); ++s) {
+            const bool is_active = active_batch_slots
+                ? (s < (int)active_batch_slots->size() && (*active_batch_slots)[(size_t)s])
+                : (s == active_slot);
+            pp_slot_needs_replay_[(size_t)s] = (!is_active && !pp_slot_history_[(size_t)s].empty());
+        }
+    }
+
+    int32_t forward_and_greedy_unlocked(const int32_t* h_tokens, int T, int start_pos, int slot_id) {
+        if (pp_comm && pp_cfg.role == PpRole::Head) {
+            pp_replay_slot_if_needed_unlocked(slot_id, start_pos);
+        }
+        if (pp_comm && pp_cfg.role == PpRole::Head && !pp_comm->is_failed_over()) {
+            pp_record_slot_tokens_unlocked(slot_id, start_pos, h_tokens, T);
+            int off = 0;
+            int32_t tok = 0;
+            while (off < T) {
+                const int n = std::min(max_batch_tokens, T - off);
+                const int pos = start_pos + off;
+                std::vector<int32_t> slots((size_t)n, slot_id), pvec((size_t)n);
+                for (int t = 0; t < n; ++t) pvec[(size_t)t] = pos + t;
+                forward_core_range(h_tokens + off, nullptr, slots.data(), pvec.data(), n, nullptr, 0,
+                                   pp_layer_start, pp_layer_end, true, false, &pp_act_buf_);
+                PpTokenReturnMsg tr{};
+                if (!pp_comm->send_activations(++pp_req_seq, slot_id, pos, n, 0u, pp_act_buf_.data()) ||
+                    !pp_comm->recv_token_return(tr)) {
+                    PpDownstreamFailedHeader df{};
+                    if (pp_comm->wait_for_downstream_failed(df) && try_pp_rebalance_on_head_unlocked(df.failed_stage_rank)) {
+                        if (!pp_comm->is_failed_over()) {
+                            return pp_replay_slot_pipeline_greedy_unlocked(slot_id);
+                        }
+                        pp_replay_slot_local_unlocked(slot_id);
+                        return argmax_row(logits_.data());
+                    }
+                    if (pp_cfg.local_fallback) {
+                        const int prev_end = pp_layer_end;
+                        pp_mark_head_local_fallback_unlocked(slot_id);
+                        if (pos == 0 && prev_end + 1 < cfg.num_layers) {
+                            int last = n - 1;
+                            forward_core_range(nullptr, pp_act_buf_.data(), slots.data(), pvec.data(), n, &last, 1,
+                                               prev_end + 1, cfg.num_layers - 1, false, true, nullptr);
+                            tok = argmax_row(logits_.data());
+                            off += n;
+                            while (off < T) {
+                                const int rn = std::min(max_batch_tokens, T - off);
+                                run_sequence(h_tokens + off, rn, start_pos + off, slot_id);
+                                tok = argmax_row(logits_.data());
+                                off += rn;
+                            }
+                            return tok;
+                        }
+                        pp_replay_slot_local_unlocked(slot_id);
+                        return argmax_row(logits_.data());
+                    }
+                    throw std::runtime_error("PP downstream activation handoff failed");
+                }
+                tok = tr.token_id;
+                off += n;
+            }
+            return tok;
+        }
+        run_sequence(h_tokens, T, start_pos, slot_id);
+        return argmax_row(logits_.data());
+    }
+
+    void forward_logits_unlocked(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id) {
+        if (pp_comm && pp_cfg.role == PpRole::Head) {
+            pp_replay_slot_if_needed_unlocked(slot_id, start_pos);
+        }
+        if (pp_comm && pp_cfg.role == PpRole::Head && !pp_comm->is_failed_over()) {
+            pp_record_slot_tokens_unlocked(slot_id, start_pos, h_tokens, T);
+            int off = 0;
+            while (off < T) {
+                const int n = std::min(max_batch_tokens, T - off);
+                const int pos = start_pos + off;
+                const bool is_last = (off + n >= T);
+                std::vector<int32_t> slots((size_t)n, slot_id), pvec((size_t)n);
+                for (int t = 0; t < n; ++t) pvec[(size_t)t] = pos + t;
+                forward_core_range(h_tokens + off, nullptr, slots.data(), pvec.data(), n, nullptr, 0,
+                                   pp_layer_start, pp_layer_end, true, false, &pp_act_buf_);
+                const uint32_t flags = is_last ? kPpActFlagWantLogits : 0u;
+                bool ok = pp_comm->send_activations(++pp_req_seq, slot_id, pos, n, flags, pp_act_buf_.data());
+                if (ok) {
+                    if (is_last) {
+                        PpLogitsReturnHeader lh{};
+                        ok = pp_comm->recv_logits_return(lh, h_logits) &&
+                             lh.vocab_size == (uint32_t)cfg.vocab_size &&
+                             h_logits.size() == (size_t)cfg.vocab_size;
+                    } else {
+                        PpTokenReturnMsg tr{};
+                        ok = pp_comm->recv_token_return(tr);
+                    }
+                }
+                if (!ok) {
+                    PpDownstreamFailedHeader df{};
+                    if (pp_comm->wait_for_downstream_failed(df) && try_pp_rebalance_on_head_unlocked(df.failed_stage_rank)) {
+                        if (!pp_comm->is_failed_over()) {
+                            pp_replay_slot_pipeline_logits_unlocked(slot_id, h_logits);
+                            return;
+                        }
+                        pp_replay_slot_local_unlocked(slot_id);
+                        h_logits.assign(logits_.begin(), logits_.begin() + cfg.vocab_size);
+                        return;
+                    }
+                    if (pp_cfg.local_fallback) {
+                        const int prev_end = pp_layer_end;
+                        pp_mark_head_local_fallback_unlocked(slot_id);
+                        if (pos == 0 && prev_end + 1 < cfg.num_layers) {
+                            int last = n - 1;
+                            forward_core_range(nullptr, pp_act_buf_.data(), slots.data(), pvec.data(), n, &last, 1,
+                                               prev_end + 1, cfg.num_layers - 1, false, true, nullptr);
+                            off += n;
+                            while (off < T) {
+                                const int rn = std::min(max_batch_tokens, T - off);
+                                run_sequence(h_tokens + off, rn, start_pos + off, slot_id);
+                                off += rn;
+                            }
+                            h_logits.assign(logits_.begin(), logits_.begin() + cfg.vocab_size);
+                            return;
+                        }
+                        pp_replay_slot_local_unlocked(slot_id);
+                        h_logits.assign(logits_.begin(), logits_.begin() + cfg.vocab_size);
+                        return;
+                    }
+                    throw std::runtime_error("PP downstream logits handoff failed");
+                }
+                off += n;
+            }
+            return;
+        }
+        run_sequence(h_tokens, T, start_pos, slot_id);
+        h_logits.assign(logits_.begin(), logits_.begin() + cfg.vocab_size);
+    }
+
+    int32_t forward_and_sample_with_params_unlocked(
+        const int32_t* h_tokens, int T, int start_pos, const PpSamplingParams& sp, int slot_id) {
+        if (pp_comm && pp_cfg.role == PpRole::Head) {
+            pp_replay_slot_if_needed_unlocked(slot_id, start_pos);
+        }
+        if (pp_comm && pp_cfg.role == PpRole::Head && !pp_comm->is_failed_over()) {
+            pp_record_slot_tokens_unlocked(slot_id, start_pos, h_tokens, T);
+            int off = 0;
+            int32_t tok = 0;
+            while (off < T) {
+                const int n = std::min(max_batch_tokens, T - off);
+                const int pos = start_pos + off;
+                const bool is_last = (off + n >= T);
+                std::vector<int32_t> slots((size_t)n, slot_id), pvec((size_t)n);
+                for (int t = 0; t < n; ++t) pvec[(size_t)t] = pos + t;
+                forward_core_range(h_tokens + off, nullptr, slots.data(), pvec.data(), n, nullptr, 0,
+                                   pp_layer_start, pp_layer_end, true, false, &pp_act_buf_);
+                const uint32_t flags = is_last ? kPpActFlagTailSample : 0u;
+                PpTokenReturnMsg tr{};
+                if (!pp_comm->send_activations(++pp_req_seq, slot_id, pos, n, flags, pp_act_buf_.data(), is_last ? &sp : nullptr) ||
+                    !pp_comm->recv_token_return(tr)) {
+                    PpDownstreamFailedHeader df{};
+                    if (pp_comm->wait_for_downstream_failed(df) && try_pp_rebalance_on_head_unlocked(df.failed_stage_rank)) {
+                        if (!pp_comm->is_failed_over()) {
+                            return pp_replay_slot_pipeline_sampled_unlocked(slot_id, sp);
+                        }
+                        pp_replay_slot_local_unlocked(slot_id);
+                        return pp_sample_token(logits_.data(), cfg.vocab_size, sp, cfg.final_logit_softcapping);
+                    }
+                    if (pp_cfg.local_fallback) {
+                        const int prev_end = pp_layer_end;
+                        pp_mark_head_local_fallback_unlocked(slot_id);
+                        if (pos == 0 && prev_end + 1 < cfg.num_layers) {
+                            int last = n - 1;
+                            forward_core_range(nullptr, pp_act_buf_.data(), slots.data(), pvec.data(), n, &last, 1,
+                                               prev_end + 1, cfg.num_layers - 1, false, true, nullptr);
+                            off += n;
+                            while (off < T) {
+                                const int rn = std::min(max_batch_tokens, T - off);
+                                run_sequence(h_tokens + off, rn, start_pos + off, slot_id);
+                                off += rn;
+                            }
+                            return pp_sample_token(logits_.data(), cfg.vocab_size, sp, cfg.final_logit_softcapping);
+                        }
+                        pp_replay_slot_local_unlocked(slot_id);
+                        return pp_sample_token(logits_.data(), cfg.vocab_size, sp, cfg.final_logit_softcapping);
+                    }
+                    throw std::runtime_error("PP downstream tail-sample handoff failed");
+                }
+                tok = tr.token_id;
+                off += n;
+            }
+            return tok;
+        }
+        run_sequence(h_tokens, T, start_pos, slot_id);
+        return pp_sample_token(logits_.data(), cfg.vocab_size, sp, cfg.final_logit_softcapping);
+    }
+
+    void forward_batch_decode_greedy_unlocked(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+        int B, int32_t* h_out_tokens) {
+        if (B <= 0) return;
+        if (B == 1) {
+            h_out_tokens[0] = forward_and_greedy_unlocked(h_tokens, 1, h_positions[0], h_slots[0]);
+            return;
+        }
+        if (pp_comm && pp_cfg.role == PpRole::Head) {
+            for (int b = 0; b < B; ++b) pp_replay_slot_if_needed_unlocked(h_slots[b], h_positions[b]);
+        }
+        if (pp_comm && pp_cfg.role == PpRole::Head && !pp_comm->is_failed_over()) {
+            if (B > max_slots || B > kPpMaxBatchSize) {
+                for (int b = 0; b < B; ++b) {
+                    h_out_tokens[b] = forward_and_greedy_unlocked(h_tokens + b, 1, h_positions[b], h_slots[b]);
+                }
+                return;
+            }
+            for (int b = 0; b < B; ++b) pp_record_slot_tokens_unlocked(h_slots[b], h_positions[b], h_tokens + b, 1);
+            const int req_mb = pp_wan_cfg.effective_microbatches(B, true, pp_comm->is_failed_over());
+            const auto mb_plan = plan_pp_microbatches(B, req_mb, true);
+            bool ok = false;
+            if (mb_plan.num_microbatches == 2) {
+                std::vector<uint16_t> mb_act[2];
+                uint64_t mb_seq[2] = {0, 0};
+                ok = execute_pp_microbatch_pipeline(
+                    mb_plan,
+                    [&](int mb_idx, const PpMicrobatchSlice& sl) -> bool {
+                        forward_core_range(
+                            h_tokens + sl.offset, nullptr, h_slots + sl.offset, h_positions + sl.offset,
+                            sl.count, nullptr, 0, pp_layer_start, pp_layer_end, true, false, &mb_act[mb_idx]);
+                        return true;
+                    },
+                    [&](int mb_idx, const PpMicrobatchSlice& sl) -> bool {
+                        mb_seq[mb_idx] = ++pp_req_seq;
+                        return pp_comm->send_batch_activations(
+                            mb_seq[mb_idx], sl.count, h_slots + sl.offset, h_positions + sl.offset,
+                            0u, mb_act[mb_idx].data());
+                    },
+                    [&](int mb_idx, const PpMicrobatchSlice& sl) -> bool {
+                        PpBatchTokenReturnHeader th{};
+                        std::vector<int32_t> toks;
+                        if (!pp_comm->recv_batch_token_return(th, toks) ||
+                            th.req_seq != mb_seq[mb_idx] || th.batch_size != sl.count ||
+                            static_cast<int>(toks.size()) != sl.count) {
+                            return false;
+                        }
+                        std::memcpy(h_out_tokens + sl.offset, toks.data(), static_cast<size_t>(sl.count) * sizeof(int32_t));
+                        return true;
+                    },
+                    &pp_wan_telemetry);
+                if (ok) return;
+            } else {
+                forward_core_range(h_tokens, nullptr, h_slots, h_positions, B, nullptr, 0,
+                                   pp_layer_start, pp_layer_end, true, false, &pp_act_buf_);
+                PpBatchTokenReturnHeader th{};
+                std::vector<int32_t> toks;
+                ok = pp_comm->send_batch_activations(++pp_req_seq, B, h_slots, h_positions, 0u, pp_act_buf_.data()) &&
+                     pp_comm->recv_batch_token_return(th, toks) &&
+                     th.batch_size == B && (int)toks.size() == B;
+                if (ok) {
+                    std::memcpy(h_out_tokens, toks.data(), (size_t)B * sizeof(int32_t));
+                    return;
+                }
+            }
+            PpDownstreamFailedHeader df{};
+            if (pp_comm->wait_for_downstream_failed(df) && try_pp_rebalance_on_head_unlocked(df.failed_stage_rank)) {
+                if (!pp_comm->is_failed_over()) {
+                    for (int b = 0; b < B; ++b) h_out_tokens[b] = pp_replay_slot_pipeline_greedy_unlocked(h_slots[b]);
+                    return;
+                }
+                for (int b = 0; b < B; ++b) {
+                    pp_replay_slot_local_unlocked(h_slots[b]);
+                    h_out_tokens[b] = argmax_row(logits_.data());
+                }
+                return;
+            }
+            if (pp_cfg.local_fallback) {
+                const int prev_end = pp_layer_end;
+                std::vector<bool> in_batch(pp_slot_history_.size(), false);
+                bool all_pos_zero = (mb_plan.num_microbatches == 1) && (prev_end + 1 < cfg.num_layers);
+                for (int b = 0; b < B; ++b) {
+                    if (h_slots[b] >= 0 && h_slots[b] < (int)in_batch.size()) in_batch[(size_t)h_slots[b]] = true;
+                    if (h_positions[b] != 0) all_pos_zero = false;
+                }
+                pp_mark_head_local_fallback_unlocked(-1, &in_batch);
+                if (all_pos_zero) {
+                    std::vector<int> rows((size_t)B);
+                    for (int b = 0; b < B; ++b) rows[(size_t)b] = b;
+                    forward_core_range(nullptr, pp_act_buf_.data(), h_slots, h_positions, B, rows.data(), B,
+                                       prev_end + 1, cfg.num_layers - 1, false, true, nullptr);
+                    for (int b = 0; b < B; ++b) h_out_tokens[b] = argmax_row(logits_.data() + (size_t)b * cfg.vocab_size);
+                    return;
+                }
+                for (int b = 0; b < B; ++b) {
+                    pp_replay_slot_local_unlocked(h_slots[b]);
+                    h_out_tokens[b] = argmax_row(logits_.data());
+                }
+                return;
+            }
+            throw std::runtime_error("PP downstream batched activation handoff failed");
+        }
+        run_batch(h_tokens, h_slots, h_positions, B);
+        for (int b = 0; b < B; ++b) h_out_tokens[b] = argmax_row(logits_.data() + (size_t)b * cfg.vocab_size);
+    }
+
+    void forward_batch_decode_logits_unlocked(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+        int B, std::vector<float>& h_logits_flat) {
+        if (B <= 0) return;
+        if (B == 1) {
+            forward_logits_unlocked(h_tokens, 1, h_positions[0], h_logits_flat, h_slots[0]);
+            return;
+        }
+        if (pp_comm && pp_cfg.role == PpRole::Head) {
+            for (int b = 0; b < B; ++b) pp_replay_slot_if_needed_unlocked(h_slots[b], h_positions[b]);
+        }
+        if (pp_comm && pp_cfg.role == PpRole::Head && !pp_comm->is_failed_over()) {
+            if (B > max_slots || B > kPpMaxBatchSize) {
+                h_logits_flat.resize((size_t)B * (size_t)cfg.vocab_size);
+                std::vector<float> row;
+                for (int b = 0; b < B; ++b) {
+                    forward_logits_unlocked(h_tokens + b, 1, h_positions[b], row, h_slots[b]);
+                    std::memcpy(h_logits_flat.data() + (size_t)b * (size_t)cfg.vocab_size,
+                                row.data(), (size_t)cfg.vocab_size * sizeof(float));
+                }
+                return;
+            }
+            for (int b = 0; b < B; ++b) pp_record_slot_tokens_unlocked(h_slots[b], h_positions[b], h_tokens + b, 1);
+            const int req_mb = pp_wan_cfg.effective_microbatches(B, true, pp_comm->is_failed_over());
+            const auto mb_plan = plan_pp_microbatches(B, req_mb, true);
+            bool ok = false;
+            if (mb_plan.num_microbatches == 2) {
+                h_logits_flat.resize(static_cast<size_t>(B) * static_cast<size_t>(cfg.vocab_size));
+                std::vector<uint16_t> mb_act[2];
+                uint64_t mb_seq[2] = {0, 0};
+                ok = execute_pp_microbatch_pipeline(
+                    mb_plan,
+                    [&](int mb_idx, const PpMicrobatchSlice& sl) -> bool {
+                        forward_core_range(
+                            h_tokens + sl.offset, nullptr, h_slots + sl.offset, h_positions + sl.offset,
+                            sl.count, nullptr, 0, pp_layer_start, pp_layer_end, true, false, &mb_act[mb_idx]);
+                        return true;
+                    },
+                    [&](int mb_idx, const PpMicrobatchSlice& sl) -> bool {
+                        mb_seq[mb_idx] = ++pp_req_seq;
+                        return pp_comm->send_batch_activations(
+                            mb_seq[mb_idx], sl.count, h_slots + sl.offset, h_positions + sl.offset,
+                            kPpActFlagWantLogits, mb_act[mb_idx].data());
+                    },
+                    [&](int mb_idx, const PpMicrobatchSlice& sl) -> bool {
+                        PpBatchLogitsReturnHeader lh{};
+                        std::vector<float> mb_logits;
+                        if (!pp_comm->recv_batch_logits_return(lh, mb_logits) ||
+                            lh.req_seq != mb_seq[mb_idx] || lh.batch_size != sl.count ||
+                            lh.vocab_size != static_cast<uint32_t>(cfg.vocab_size) ||
+                            mb_logits.size() != static_cast<size_t>(sl.count) * static_cast<size_t>(cfg.vocab_size)) {
+                            return false;
+                        }
+                        std::memcpy(
+                            h_logits_flat.data() + static_cast<size_t>(sl.offset) * static_cast<size_t>(cfg.vocab_size),
+                            mb_logits.data(), mb_logits.size() * sizeof(float));
+                        return true;
+                    },
+                    &pp_wan_telemetry);
+                if (ok) return;
+            } else {
+                forward_core_range(h_tokens, nullptr, h_slots, h_positions, B, nullptr, 0,
+                                   pp_layer_start, pp_layer_end, true, false, &pp_act_buf_);
+                PpBatchLogitsReturnHeader lh{};
+                ok = pp_comm->send_batch_activations(++pp_req_seq, B, h_slots, h_positions, kPpActFlagWantLogits, pp_act_buf_.data()) &&
+                     pp_comm->recv_batch_logits_return(lh, h_logits_flat) &&
+                     lh.batch_size == B && lh.vocab_size == (uint32_t)cfg.vocab_size &&
+                     h_logits_flat.size() == (size_t)B * (size_t)cfg.vocab_size;
+                if (ok) return;
+            }
+            PpDownstreamFailedHeader df{};
+            if (pp_comm->wait_for_downstream_failed(df) && try_pp_rebalance_on_head_unlocked(df.failed_stage_rank)) {
+                h_logits_flat.resize((size_t)B * (size_t)cfg.vocab_size);
+                if (!pp_comm->is_failed_over()) {
+                    std::vector<float> row;
+                    for (int b = 0; b < B; ++b) {
+                        pp_replay_slot_pipeline_logits_unlocked(h_slots[b], row);
+                        std::memcpy(h_logits_flat.data() + (size_t)b * (size_t)cfg.vocab_size,
+                                    row.data(), (size_t)cfg.vocab_size * sizeof(float));
+                    }
+                    return;
+                }
+                for (int b = 0; b < B; ++b) {
+                    pp_replay_slot_local_unlocked(h_slots[b]);
+                    std::memcpy(h_logits_flat.data() + (size_t)b * (size_t)cfg.vocab_size,
+                                logits_.data(), (size_t)cfg.vocab_size * sizeof(float));
+                }
+                return;
+            }
+            if (pp_cfg.local_fallback) {
+                const int prev_end = pp_layer_end;
+                std::vector<bool> in_batch(pp_slot_history_.size(), false);
+                bool all_pos_zero = (mb_plan.num_microbatches == 1) && (prev_end + 1 < cfg.num_layers);
+                for (int b = 0; b < B; ++b) {
+                    if (h_slots[b] >= 0 && h_slots[b] < (int)in_batch.size()) in_batch[(size_t)h_slots[b]] = true;
+                    if (h_positions[b] != 0) all_pos_zero = false;
+                }
+                pp_mark_head_local_fallback_unlocked(-1, &in_batch);
+                h_logits_flat.resize((size_t)B * (size_t)cfg.vocab_size);
+                if (all_pos_zero) {
+                    std::vector<int> rows((size_t)B);
+                    for (int b = 0; b < B; ++b) rows[(size_t)b] = b;
+                    forward_core_range(nullptr, pp_act_buf_.data(), h_slots, h_positions, B, rows.data(), B,
+                                       prev_end + 1, cfg.num_layers - 1, false, true, nullptr);
+                    std::memcpy(h_logits_flat.data(), logits_.data(), h_logits_flat.size() * sizeof(float));
+                    return;
+                }
+                for (int b = 0; b < B; ++b) {
+                    pp_replay_slot_local_unlocked(h_slots[b]);
+                    std::memcpy(h_logits_flat.data() + (size_t)b * (size_t)cfg.vocab_size,
+                                logits_.data(), (size_t)cfg.vocab_size * sizeof(float));
+                }
+                return;
+            }
+            throw std::runtime_error("PP downstream batched logits handoff failed");
+        }
+        run_batch(h_tokens, h_slots, h_positions, B);
+        h_logits_flat.assign(logits_.begin(), logits_.begin() + (size_t)B * cfg.vocab_size);
+    }
+
+    void forward_batch_decode_sampled_pp_unlocked(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B,
+        const float* temps, const float* top_ps, std::mt19937* const* rngs,
+        int32_t* h_out_tokens, const int* top_ks, const float* min_ps) {
+        std::vector<PpSamplingParams> sp((size_t)B);
+        for (int b = 0; b < B; ++b) {
+            sp[(size_t)b].temp = temps ? temps[b] : 0.0f;
+            sp[(size_t)b].top_p = top_ps ? top_ps[b] : 1.0f;
+            sp[(size_t)b].min_p = min_ps ? min_ps[b] : 0.0f;
+            sp[(size_t)b].top_k = top_ks ? top_ks[b] : 0;
+            sp[(size_t)b].seed = (rngs && rngs[b]) ? draw_pp_step_seed(*rngs[b]) : 0ull;
+        }
+        if (B == 1 || B > max_slots || B > kPpMaxBatchSize) {
+            for (int b = 0; b < B; ++b) {
+                h_out_tokens[b] = forward_and_sample_with_params_unlocked(
+                    h_tokens + b, 1, h_positions[b], sp[(size_t)b], h_slots[b]);
+            }
+            return;
+        }
+        for (int b = 0; b < B; ++b) {
+            pp_replay_slot_if_needed_unlocked(h_slots[b], h_positions[b]);
+            pp_record_slot_tokens_unlocked(h_slots[b], h_positions[b], h_tokens + b, 1);
+        }
+        const int req_mb = pp_wan_cfg.effective_microbatches(B, true, pp_comm->is_failed_over());
+        const auto mb_plan = plan_pp_microbatches(B, req_mb, true);
+        bool ok = false;
+        if (mb_plan.num_microbatches == 2) {
+            std::vector<uint16_t> mb_act[2];
+            uint64_t mb_seq[2] = {0, 0};
+            ok = execute_pp_microbatch_pipeline(
+                mb_plan,
+                [&](int mb_idx, const PpMicrobatchSlice& sl) -> bool {
+                    forward_core_range(
+                        h_tokens + sl.offset, nullptr, h_slots + sl.offset, h_positions + sl.offset,
+                        sl.count, nullptr, 0, pp_layer_start, pp_layer_end, true, false, &mb_act[mb_idx]);
+                    return true;
+                },
+                [&](int mb_idx, const PpMicrobatchSlice& sl) -> bool {
+                    mb_seq[mb_idx] = ++pp_req_seq;
+                    return pp_comm->send_batch_activations(
+                        mb_seq[mb_idx], sl.count, h_slots + sl.offset, h_positions + sl.offset,
+                        kPpActFlagTailSample, mb_act[mb_idx].data(), sp.data() + sl.offset);
+                },
+                [&](int mb_idx, const PpMicrobatchSlice& sl) -> bool {
+                    PpBatchTokenReturnHeader th{};
+                    std::vector<int32_t> toks;
+                    if (!pp_comm->recv_batch_token_return(th, toks) ||
+                        th.req_seq != mb_seq[mb_idx] || th.batch_size != sl.count ||
+                        static_cast<int>(toks.size()) != sl.count) {
+                        return false;
+                    }
+                    std::memcpy(h_out_tokens + sl.offset, toks.data(), static_cast<size_t>(sl.count) * sizeof(int32_t));
+                    return true;
+                },
+                &pp_wan_telemetry);
+            if (ok) return;
+        } else {
+            forward_core_range(h_tokens, nullptr, h_slots, h_positions, B, nullptr, 0,
+                               pp_layer_start, pp_layer_end, true, false, &pp_act_buf_);
+            PpBatchTokenReturnHeader th{};
+            std::vector<int32_t> toks;
+            ok = pp_comm->send_batch_activations(
+                     ++pp_req_seq, B, h_slots, h_positions, kPpActFlagTailSample, pp_act_buf_.data(), sp.data()) &&
+                 pp_comm->recv_batch_token_return(th, toks) &&
+                 th.batch_size == B && (int)toks.size() == B;
+            if (ok) {
+                std::memcpy(h_out_tokens, toks.data(), (size_t)B * sizeof(int32_t));
+                return;
+            }
+        }
+        PpDownstreamFailedHeader df{};
+        if (pp_comm->wait_for_downstream_failed(df) && try_pp_rebalance_on_head_unlocked(df.failed_stage_rank)) {
+            if (!pp_comm->is_failed_over()) {
+                for (int b = 0; b < B; ++b) {
+                    h_out_tokens[b] = pp_replay_slot_pipeline_sampled_unlocked(h_slots[b], sp[(size_t)b]);
+                }
+                return;
+            }
+            for (int b = 0; b < B; ++b) {
+                pp_replay_slot_local_unlocked(h_slots[b]);
+                h_out_tokens[b] = pp_sample_token(logits_.data(), cfg.vocab_size, sp[(size_t)b], cfg.final_logit_softcapping);
+            }
+            return;
+        }
+        if (pp_cfg.local_fallback) {
+            const int prev_end = pp_layer_end;
+            std::vector<bool> in_batch(pp_slot_history_.size(), false);
+            bool all_pos_zero = (mb_plan.num_microbatches == 1) && (prev_end + 1 < cfg.num_layers);
+            for (int b = 0; b < B; ++b) {
+                if (h_slots[b] >= 0 && h_slots[b] < (int)in_batch.size()) in_batch[(size_t)h_slots[b]] = true;
+                if (h_positions[b] != 0) all_pos_zero = false;
+            }
+            pp_mark_head_local_fallback_unlocked(-1, &in_batch);
+            if (all_pos_zero) {
+                std::vector<int> rows((size_t)B);
+                for (int b = 0; b < B; ++b) rows[(size_t)b] = b;
+                forward_core_range(nullptr, pp_act_buf_.data(), h_slots, h_positions, B, rows.data(), B,
+                                   prev_end + 1, cfg.num_layers - 1, false, true, nullptr);
+                for (int b = 0; b < B; ++b) {
+                    h_out_tokens[b] = pp_sample_token(
+                        logits_.data() + (size_t)b * (size_t)cfg.vocab_size, cfg.vocab_size,
+                        sp[(size_t)b], cfg.final_logit_softcapping);
+                }
+                return;
+            }
+            for (int b = 0; b < B; ++b) {
+                pp_replay_slot_local_unlocked(h_slots[b]);
+                h_out_tokens[b] = pp_sample_token(logits_.data(), cfg.vocab_size, sp[(size_t)b], cfg.final_logit_softcapping);
+            }
+            return;
+        }
+        throw std::runtime_error("PP downstream batched tail-sample handoff failed");
+    }
 
     [[noreturn]] static void unsupported(const char* what) {
         throw std::runtime_error(std::string("GenericTransformerModel: ") + what + " is not supported");
@@ -1927,11 +4041,12 @@ private:
         add_u64((uint64_t)k_row_type_);
         add_u64((uint64_t)v_row_type_);
         add_u64((uint64_t)sink_tokens_);
-        add_u64((uint64_t)gguf.file_size());
-        // Full byte-for-byte hash for checkpoints <= 64 MiB; full tensor metadata + head/tail/128-stride samples
-        // across every tensor for multi-GB models so any weight change is caught in <20 ms.
+        add_u64((uint64_t)model_file_size());
         constexpr size_t kFullHashCap = 64ULL << 20;
-        if (gguf.file_size() <= kFullHashCap && gguf.raw_data() != nullptr) {
+        if (is_fitq_) {
+            add_str(fitq.weights_sha256());
+            add_str(fitq_config_text_);
+        } else if (gguf.file_size() <= kFullHashCap && gguf.raw_data() != nullptr) {
             h.update(gguf.raw_data(), gguf.file_size());
         } else {
             for (const auto& t : gguf.tensors()) {
@@ -1959,26 +4074,7 @@ private:
 
     void record_ngram_commit_unlocked(int slot_id, int n_tokens) {
         if (draft_model_ || !spec_ngram || slot_id < 0 || slot_id >= (int)ngram_gate_.size()) return;
-        auto& ng = ngram_gate_[(size_t)slot_id];
-        if (ng.last_drafted <= 0) return;
-        const int acc = std::clamp(n_tokens - 1, 0, ng.last_drafted);
-        const float rate = static_cast<float>(acc) / static_cast<float>(ng.last_drafted);
-        ng.last_drafted = 0;
-        ng.steps += 1;
-        if (ng.probe_next) {
-            ng.probe_next = false;
-            if (rate < 0.35f) {
-                ng.accept_ema = rate;
-                ng.cooldown = 16;
-            } else {
-                ng.accept_ema = std::max(0.5f, rate);
-            }
-            return;
-        }
-        ng.accept_ema = (ng.steps == 1) ? rate : (0.65f * ng.accept_ema + 0.35f * rate);
-        if (ng.steps >= 3 && ng.accept_ema < 0.35f) {
-            ng.cooldown = 16;
-        }
+        ngram_gate_record_commit(ngram_gate_[(size_t)slot_id], n_tokens);
     }
 
     int draft_tokens_unlocked(int32_t anchor_tok, int pos, int k, int32_t* out_drafts, int slot_id, bool allow_gate) {
@@ -2020,55 +4116,233 @@ private:
             return produced;
         }
 
-        // Adaptive N-gram gating: during free-form reasoning prose (e.g. <think>) where acceptance
-        // drops below 35%, pause speculative drafting for 16 tokens then run a cheap k<=2 probe.
-        int eff_k = k;
         NgramGateState* ng = (allow_gate && spec_ngram && slot_id < (int)ngram_gate_.size())
                                  ? &ngram_gate_[(size_t)slot_id]
                                  : nullptr;
-        if (ng) {
-            if (think_id_ >= 0 && anchor_tok == think_id_) ng->in_thinking = true;
-            if (think_end_id_ >= 0 && anchor_tok == think_end_id_) ng->in_thinking = false;
-            if (ng->in_thinking) {
-                ng->last_drafted = 0;
-                return 0;
-            }
-            if (ng->cooldown > 0) {
-                --ng->cooldown;
-                if (ng->cooldown == 0) ng->probe_next = true;
-                ng->last_drafted = 0;
-                return 0;
-            }
-            if (ng->probe_next) eff_k = std::min(k, 2);
-        }
+        return ngram_draft(hist, anchor_tok, k, out_drafts, ng, think_id_, think_end_id_);
+    }
 
-        // Zero-RAM Prompt-Lookup / N-gram drafting: search backward for longest matching suffix (n = 4, 3, 2)
-        // ending with `anchor_tok` at position `pos` inside slot_history_[0..pos-1]. Returns 0 on miss.
-        const int hlen = (int)hist.size();
-        if (hlen < 3) {
-            if (ng) ng->last_drafted = 0;
-            return 0;
+    void read_config_fitq(const std::string& dir) {
+        std::string cfg_text;
+        if (!detail::read_safe_child_text_file(dir, "config.json", cfg_text)) {
+            throw std::runtime_error("FITQ directory missing config.json: " + dir);
         }
-        for (int n = 4; n >= 2; --n) {
-            if (hlen < n) continue;
-            for (int start = hlen - n; start >= 0; --start) {
-                if (start + n >= hlen) continue;
-                if (hist[(size_t)(start + n - 1)] != anchor_tok) continue;
-                bool ok = true;
-                for (int m = 0; m < n - 1; ++m) {
-                    if (hist[(size_t)(start + m)] != hist[(size_t)(hlen - (n - 1) + m)]) { ok = false; break; }
-                }
-                if (ok) {
-                    int avail = std::min(eff_k, hlen - (start + n));
-                    for (int j = 0; j < avail; ++j) out_drafts[j] = hist[(size_t)(start + n + j)];
-                    for (int j = avail; j < k; ++j) out_drafts[j] = hist[(size_t)(hlen - 1)];
-                    if (ng) ng->last_drafted = avail;
-                    return avail;
-                }
+        fitq_config_text_ = cfg_text;
+        const json::Value root = json::parse(cfg_text);
+        const json::Value& tc = (root.contains("text_config") && root["text_config"].is_object()) ? root["text_config"] : root;
+        cfg = GenericConfig{};
+        cfg.arch = family_info.arch.empty() ? std::string("llama") : family_info.arch;
+        cfg.name = family_info.name.empty() ? cfg.arch : family_info.name;
+        cfg.family = family_info.family;
+        cfg.hidden_size = tc["hidden_size"].as_int(0);
+        cfg.num_layers = tc["num_hidden_layers"].as_int(0);
+        cfg.num_heads = tc["num_attention_heads"].as_int(0);
+        cfg.num_kv_heads = tc.contains("num_key_value_heads") ? tc["num_key_value_heads"].as_int(cfg.num_heads) : cfg.num_heads;
+        cfg.intermediate_size = tc["intermediate_size"].as_int(0);
+        cfg.expert_count = tc.contains("num_experts") ? tc["num_experts"].as_int(0)
+                                                      : (tc.contains("num_local_experts") ? tc["num_local_experts"].as_int(0) : 0);
+        cfg.expert_used_count = tc.contains("num_experts_per_tok") ? tc["num_experts_per_tok"].as_int(0) : 0;
+        cfg.expert_ffn_length = tc.contains("moe_intermediate_size") ? tc["moe_intermediate_size"].as_int(cfg.intermediate_size)
+                                                                     : cfg.intermediate_size;
+        cfg.shared_expert_ffn_length = tc.contains("shared_expert_intermediate_size") ? tc["shared_expert_intermediate_size"].as_int(0) : 0;
+        cfg.leading_dense_blocks = tc.contains("first_k_dense_replace") ? tc["first_k_dense_replace"].as_int(0) : 0;
+        cfg.expert_gating_func = 1;
+        cfg.expert_weights_norm = tc.contains("norm_topk_prob") ? tc["norm_topk_prob"].as_bool(true) : true;
+        cfg.expert_weights_scale = (float)tc["routed_scaling_factor"].as_double(1.0);
+        if (cfg.intermediate_size <= 0 && cfg.expert_count > 0) cfg.intermediate_size = cfg.expert_ffn_length;
+        if (cfg.hidden_size <= 0 || cfg.num_layers <= 0 || cfg.num_heads <= 0 || cfg.num_kv_heads <= 0 ||
+            cfg.intermediate_size <= 0 || cfg.num_heads % cfg.num_kv_heads != 0) {
+            throw std::runtime_error("FITQ config.json has invalid transformer hyper-parameters");
+        }
+        cfg.head_dim = tc.contains("head_dim") && tc["head_dim"].as_int(0) > 0
+                           ? tc["head_dim"].as_int(0)
+                           : (cfg.hidden_size / cfg.num_heads);
+        cfg.v_head_dim = cfg.head_dim;
+        cfg.rms_eps = (float)tc["rms_norm_eps"].as_double(1e-6);
+        cfg.rope_theta = (float)tc["rope_theta"].as_double(10000.0);
+        cfg.rope_dim = cfg.head_dim;
+        cfg.rope_neox = true;
+        cfg.no_rope_layer_step = tc.contains("no_rope_layer_interval") && !tc["no_rope_layer_interval"].is_null()
+                                     ? tc["no_rope_layer_interval"].as_int(0)
+                                     : gguf_arch_default_no_rope_layer_step(cfg.arch);
+        if (cfg.no_rope_layer_step < 0) cfg.no_rope_layer_step = 0;
+        cfg.context_length = tc.contains("max_position_embeddings") ? tc["max_position_embeddings"].as_i64(4096) : 4096;
+        if (tc.contains("sliding_window") && !tc["sliding_window"].is_null()) {
+            const int64_t sw = tc["sliding_window"].as_i64(0);
+            cfg.sliding_window_size = (sw > 0 && sw < (int64_t)std::numeric_limits<int>::max()) ? (int)sw : 0;
+        }
+        if (tc.contains("rope_scaling") && tc["rope_scaling"].is_object()) {
+            const json::Value& r = tc["rope_scaling"];
+            if (r.contains("type") && r["type"].is_string()) cfg.rope_scaling_type = r["type"].as_str();
+            else if (r.contains("rope_type") && r["rope_type"].is_string()) cfg.rope_scaling_type = r["rope_type"].as_str();
+            if (!rope_scaling_type_supported(cfg.rope_scaling_type)) {
+                throw std::runtime_error("FITQ: unsupported rope_scaling type '" + cfg.rope_scaling_type + "'");
+            }
+            const bool llama3_rope = (cfg.rope_scaling_type == "llama3");
+            cfg.rope_scaling_factor = (float)r["factor"].as_double(llama3_rope ? 8.0 : 1.0);
+            if (cfg.rope_scaling_factor <= 0.0f) cfg.rope_scaling_factor = 1.0f;
+            cfg.rope_orig_ctx = r.contains("original_max_position_embeddings")
+                                    ? r["original_max_position_embeddings"].as_i64(llama3_rope ? 8192 : 0)
+                                    : (llama3_rope ? 8192 : 0);
+            cfg.rope_low_freq_factor = (float)r["low_freq_factor"].as_double(1.0);
+            cfg.rope_high_freq_factor = (float)r["high_freq_factor"].as_double(4.0);
+            if (cfg.rope_low_freq_factor <= 0.0f) cfg.rope_low_freq_factor = 1.0f;
+            if (cfg.rope_high_freq_factor <= 0.0f) cfg.rope_high_freq_factor = 4.0f;
+            cfg.yarn_beta_fast = (float)r["beta_fast"].as_double(32.0);
+            cfg.yarn_beta_slow = (float)r["beta_slow"].as_double(1.0);
+            cfg.yarn_attn_factor = (float)r["attention_factor"].as_double(1.0);
+            if (cfg.yarn_attn_factor <= 0.0f) cfg.yarn_attn_factor = 1.0f;
+        }
+        cfg.vocab_size = tc["vocab_size"].as_int(0);
+        cfg.n_vocab_tokens = cfg.vocab_size;
+        cfg.tied_embeddings = tc.contains("tie_word_embeddings") ? tc["tie_word_embeddings"].as_bool(false) : false;
+    }
+
+    const uint8_t* fitq_bind_part(const std::string& tname, const std::string& pname, std::vector<uint8_t>& owned) const {
+        const uint8_t* p = fitq.part_ptr(tname, pname);
+        if (p != nullptr) return p;
+        const auto sp = fitq.part_span(tname, pname);
+        owned.resize(sp.second);
+        fitq.read_part(tname, pname, owned.data(), sp.second);
+        return owned.data();
+    }
+
+    GgufMatrix fitq_mat_any(const std::vector<std::string>& candidates, int64_t K, int64_t N, bool required = true) {
+        std::string found;
+        for (const auto& c : candidates) {
+            if (fitq.has(c)) {
+                found = c;
+                break;
             }
         }
-        if (ng) ng->last_drafted = 0;
-        return 0;
+        if (found.empty()) {
+            if (required) throw std::runtime_error("FITQ missing tensor: " + (candidates.empty() ? std::string("<none>") : candidates[0]));
+            return {};
+        }
+        const FitqTensorMeta& m = fitq.require_known(found);
+        if (m.shape.size() != 2u || m.shape[1] != K || (N > 0 && m.shape[0] != N)) {
+            throw std::runtime_error("FITQ tensor '" + found + "' shape mismatch");
+        }
+        fitq_views_.emplace_back();
+        FitqMatrixView& fv = fitq_views_.back();
+        fv.meta = &m;
+        if (m.kind == FitqKind::Packed) {
+            fv.primary = fitq_bind_part(m.name, "streams", fv.owned_primary);
+            fv.scales = reinterpret_cast<const uint16_t*>(fitq_bind_part(m.name, "s_row", fv.owned_scales));
+            if (m.has_sign_in) fv.sign_in = reinterpret_cast<const uint32_t*>(fitq_bind_part(m.sign_in, "bits", fv.owned_sin));
+            if (m.rot_out > 1u) fv.sign_out = reinterpret_cast<const uint32_t*>(fitq_bind_part(m.name, "out_signs", fv.owned_sout));
+        } else if (m.kind == FitqKind::Plain8) {
+            fv.primary = fitq_bind_part(m.name, "u8", fv.owned_primary);
+            fv.scales = reinterpret_cast<const uint16_t*>(fitq_bind_part(m.name, "s_row", fv.owned_scales));
+            if (m.has_sign_in) fv.sign_in = reinterpret_cast<const uint32_t*>(fitq_bind_part(m.sign_in, "bits", fv.owned_sin));
+            if (m.rot_out > 1u) fv.sign_out = reinterpret_cast<const uint32_t*>(fitq_bind_part(m.name, "out_signs", fv.owned_sout));
+        } else if (m.kind == FitqKind::Int8Row) {
+            fv.primary = fitq_bind_part(m.name, "u8", fv.owned_primary);
+            fv.scales = reinterpret_cast<const uint16_t*>(fitq_bind_part(m.name, "scale", fv.owned_scales));
+        } else if (m.kind == FitqKind::PackedRow) {
+            fv.primary = fitq_bind_part(m.name, "streams", fv.owned_primary);
+            fv.scales = reinterpret_cast<const uint16_t*>(fitq_bind_part(m.name, "scale", fv.owned_scales));
+        } else if (m.kind == FitqKind::Exact) {
+            fv.primary = fitq_bind_part(m.name, "data", fv.owned_primary);
+        } else {
+            throw std::runtime_error("FITQ tensor '" + found + "' has unsupported matrix kind " + m.kind_str);
+        }
+        GgufMatrix gm;
+        gm.data = fv.primary;
+        gm.K = m.shape[1];
+        gm.N = m.shape[0];
+        gm.fitq = &fv;
+        return gm;
+    }
+
+    std::vector<float> fitq_vec_any(const std::vector<std::string>& candidates, int64_t n, bool required = true) const {
+        for (const auto& c : candidates) {
+            if (fitq.has(c)) {
+                auto v = fitq.dequant_matrix_f32(c);
+                if (static_cast<int64_t>(v.size()) != n) {
+                    throw std::runtime_error("FITQ vector '" + c + "' length mismatch");
+                }
+                return v;
+            }
+        }
+        if (required) throw std::runtime_error("FITQ missing vector: " + (candidates.empty() ? std::string("<none>") : candidates[0]));
+        return {};
+    }
+
+    void load_weights_fitq() {
+        const int D = cfg.hidden_size, I = cfg.intermediate_size, hd = cfg.head_dim;
+        const auto& nm = fitq.names();
+        tok_embd = fitq_mat_any({nm.embedding, "model.embed_tokens.weight", "embed_tokens.weight", "embed.weight"}, D, 0);
+        output = fitq_mat_any({nm.head, "lm_head.weight", "output.weight"}, D, 0, false);
+        cfg.tied_embeddings = (output.data == nullptr);
+        if (cfg.tied_embeddings) output = tok_embd;
+        cfg.vocab_size = static_cast<int>(output.N);
+        cfg.unpadded_vocab_size = cfg.vocab_size;
+        if (cfg.n_vocab_tokens <= 0 || cfg.n_vocab_tokens > cfg.vocab_size) cfg.n_vocab_tokens = cfg.vocab_size;
+        output_norm = fitq_vec_any({"model.norm.weight", "norm.weight", "output_norm.weight"}, D);
+        per_layer_tok_embd = {};
+        per_layer_model_proj = {};
+        per_layer_proj_norm.clear();
+
+        layers.assign(static_cast<size_t>(cfg.num_layers), GenericLayer{});
+        for (int l = 0; l < cfg.num_layers; ++l) {
+            const std::string p = nm.layers + std::to_string(l) + ".";
+            GenericLayer& L = layers[static_cast<size_t>(l)];
+            L.num_kv_heads = cfg.num_kv_heads;
+            L.head_dim = hd;
+            L.rope_dim = cfg.rope_dim;
+            L.is_swa = (cfg.sliding_window_size > 0);
+            L.sliding_window = cfg.sliding_window_size;
+            L.has_kv = true;
+            L.kv_source = l;
+            const int l_qd = cfg.num_heads * hd;
+            const int l_kvd = cfg.num_kv_heads * hd;
+
+            L.attn_norm = fitq_vec_any({p + "input_layernorm.weight", p + "attention_norm.weight", p + "attn_norm.weight"}, D);
+            L.ffn_norm = fitq_vec_any({p + "post_attention_layernorm.weight", p + "ffn_norm.weight"}, D);
+            L.wq = fitq_mat_any({p + "self_attn.q_proj.weight", p + "attn_q.weight"}, D, l_qd);
+            L.wk = fitq_mat_any({p + "self_attn.k_proj.weight", p + "attn_k.weight"}, D, l_kvd);
+            L.wv = fitq_mat_any({p + "self_attn.v_proj.weight", p + "attn_v.weight"}, D, l_kvd);
+            L.has_v_proj = (L.wv.data != nullptr);
+            L.wo = fitq_mat_any({p + "self_attn.o_proj.weight", p + "attn_output.weight"}, l_qd, D);
+            L.bq = fitq_vec_any({p + "self_attn.q_proj.bias", p + "attn_q.bias"}, l_qd, false);
+            L.bk = fitq_vec_any({p + "self_attn.k_proj.bias", p + "attn_k.bias"}, l_kvd, false);
+            L.bv = fitq_vec_any({p + "self_attn.v_proj.bias", p + "attn_v.bias"}, l_kvd, false);
+            L.q_norm = fitq_vec_any({p + "self_attn.q_norm.weight", p + "attn_q_norm.weight"}, hd, false);
+            L.k_norm = fitq_vec_any({p + "self_attn.k_norm.weight", p + "attn_k_norm.weight"}, hd, false);
+            if (!L.bq.empty() || !L.bk.empty() || !L.bv.empty()) cfg.qkv_bias = true;
+            if (!L.q_norm.empty() || !L.k_norm.empty()) cfg.qk_norm = true;
+
+            const bool layer_is_moe = cfg.expert_count > 0 && l >= cfg.leading_dense_blocks &&
+                                      (fitq.has(p + "mlp.gate.weight") || fitq.has(p + "block_sparse_moe.gate.weight"));
+            L.is_moe = layer_is_moe;
+            if (layer_is_moe) {
+                const int E = cfg.expert_count;
+                const int Ie = cfg.expert_ffn_length;
+                L.ffn_gate_inp = fitq_mat_any({p + "mlp.gate.weight", p + "block_sparse_moe.gate.weight"}, D, E);
+                L.ffn_gate_inp_b = fitq_vec_any({p + "mlp.gate.bias", p + "block_sparse_moe.gate.bias"}, E, false);
+                L.exp_gate.resize(static_cast<size_t>(E));
+                L.exp_up.resize(static_cast<size_t>(E));
+                L.exp_down.resize(static_cast<size_t>(E));
+                for (int e = 0; e < E; ++e) {
+                    const std::string ep = p + nm.experts + "." + std::to_string(e) + ".";
+                    L.exp_gate[static_cast<size_t>(e)] = fitq_mat_any({ep + "gate_proj.weight", ep + "w1.weight"}, D, Ie);
+                    L.exp_up[static_cast<size_t>(e)] = fitq_mat_any({ep + "up_proj.weight", ep + "w3.weight"}, D, Ie);
+                    L.exp_down[static_cast<size_t>(e)] = fitq_mat_any({ep + "down_proj.weight", ep + "w2.weight"}, Ie, D);
+                }
+                if (fitq.has(p + "mlp.shared_expert.gate_proj.weight")) {
+                    const int Is = cfg.shared_expert_ffn_length > 0 ? cfg.shared_expert_ffn_length : Ie;
+                    L.sh_gate = fitq_mat_any({p + "mlp.shared_expert.gate_proj.weight"}, D, Is);
+                    L.sh_up = fitq_mat_any({p + "mlp.shared_expert.up_proj.weight"}, D, Is);
+                    L.sh_down = fitq_mat_any({p + "mlp.shared_expert.down_proj.weight"}, Is, D);
+                    L.sh_gate_inp = fitq_mat_any({p + "mlp.shared_expert_gate.weight"}, D, 1, false);
+                }
+            } else {
+                L.w_gate = fitq_mat_any({p + "mlp.gate_proj.weight", p + "ffn_gate.weight"}, D, I);
+                L.w_up = fitq_mat_any({p + "mlp.up_proj.weight", p + "ffn_up.weight"}, D, I);
+                L.w_down = fitq_mat_any({p + "mlp.down_proj.weight", p + "ffn_down.weight"}, I, D);
+            }
+        }
     }
 
     // ---- config / weights ----
@@ -2081,7 +4355,22 @@ private:
         cfg.hidden_size = (int)g.arch_int("embedding_length", 0);
         cfg.num_layers = (int)g.arch_int("block_count", 0);
         cfg.num_heads = (int)g.arch_int("attention.head_count", 0);
-        cfg.num_kv_heads = (int)g.arch_int("attention.head_count_kv", cfg.num_heads);
+        cfg.is_gemma4 = (cfg.arch == "gemma4");
+        if (const auto* kva = g.get_arr_num(cfg.arch + ".attention.head_count_kv"); kva && !kva->empty()) {
+            cfg.layer_kv_heads.resize(kva->size());
+            int max_kv = 0;
+            for (size_t i = 0; i < kva->size(); ++i) {
+                cfg.layer_kv_heads[i] = (int)(*kva)[i];
+                max_kv = std::max(max_kv, cfg.layer_kv_heads[i]);
+            }
+            cfg.num_kv_heads = max_kv > 0 ? max_kv : cfg.num_heads;
+        } else {
+            cfg.num_kv_heads = (int)g.arch_int("attention.head_count_kv", cfg.num_heads);
+        }
+        if (const auto* swp = g.get_arr_num(cfg.arch + ".attention.sliding_window_pattern"); swp && !swp->empty()) {
+            cfg.layer_is_swa.resize(swp->size());
+            for (size_t i = 0; i < swp->size(); ++i) cfg.layer_is_swa[i] = ((*swp)[i] != 0.0) ? 1u : 0u;
+        }
         cfg.intermediate_size = (int)g.arch_int("feed_forward_length", 0);
         cfg.expert_count = (int)g.arch_int("expert_count", 0);
         cfg.expert_used_count = (int)g.arch_int("expert_used_count", 0);
@@ -2090,11 +4379,19 @@ private:
         cfg.leading_dense_blocks = (int)g.arch_int("leading_dense_block_count", 0);
         cfg.expert_gating_func = (int)g.arch_int("expert_gating_func", 1);
         const bool default_norm_topk = (cfg.arch == "qwen3_7_moe" || cfg.arch == "qwen37moe" ||
-                                        cfg.arch == "mixtral" || cfg.arch == "llama");
+                                        cfg.arch == "mixtral" || cfg.arch == "llama" || cfg.is_gemma4);
         cfg.expert_weights_norm = g.get_bool(cfg.arch + ".expert_weights_norm", default_norm_topk);
         cfg.expert_weights_scale = (float)g.arch_f("expert_weights_scale", 1.0);
         cfg.expert_group_count = (int)g.arch_int("expert_group_count", 0);
         cfg.expert_group_used_count = (int)g.arch_int("expert_group_used_count", 0);
+        cfg.final_logit_softcapping = 0.0f;
+        cfg.embed_scale = cfg.is_gemma4 ? std::sqrt((float)cfg.hidden_size) : 1.0f;
+        cfg.attn_scale = cfg.is_gemma4 ? 1.0f : 0.0f;
+        cfg.head_dim_swa = (int)g.arch_int("attention.key_length_swa", 0);
+        cfg.rope_dim_swa = (int)g.arch_int("rope.dimension_count_swa", cfg.head_dim_swa);
+        cfg.rope_theta_swa = (float)g.arch_f("rope.freq_base_swa", 10000.0);
+        cfg.shared_kv_layers = (int)g.arch_int("attention.shared_kv_layers", 0);
+        cfg.ple_dim = (int)g.arch_int("embedding_length_per_layer_input", 0);
         if (cfg.intermediate_size <= 0 && cfg.expert_count > 0) cfg.intermediate_size = cfg.expert_ffn_length;
         if (cfg.hidden_size <= 0 || cfg.num_layers <= 0 || cfg.num_heads <= 0 || cfg.num_kv_heads <= 0 ||
             cfg.intermediate_size <= 0 || cfg.num_heads % cfg.num_kv_heads != 0) {
@@ -2163,9 +4460,6 @@ private:
             }
         }
         if (cfg.is_gemma) {
-            if (cfg.arch == "gemma4" && cfg.expert_count > 0) {
-                throw std::runtime_error("gguf: Gemma 4 parallel dense+MoE layers are not yet executed by GenericTransformerModel");
-            }
             cfg.use_geglu = true;
             cfg.v_norm_unweighted = (cfg.arch == "gemma4");
             cfg.embedding_scale = (float)g.arch_f("embedding_scale", std::sqrt((double)cfg.hidden_size));
@@ -2180,26 +4474,28 @@ private:
                 swa_theta = 10000.0;
             }
             cfg.rope_theta_local = (float)swa_theta;
-            cfg.ple_dim = (int)g.arch_int("embedding_length_per_layer_input",
-                                          g.arch_int("ple.embedding_length", g.arch_int("per_layer_input_dim", 0)));
-            cfg.ple_vocab_size = (int)g.arch_int("vocab_size_per_layer_input", g.arch_int("ple.vocab_size", 0));
-            cfg.kv_shared_layers = (int)g.arch_int("attention.shared_kv_layers", 0);
-            if (cfg.ple_dim > 0 || cfg.ple_vocab_size > 0) {
-                throw std::runtime_error("gguf: per-layer embeddings (PLE) in " + cfg.arch +
-                                         " are not yet executed by GenericTransformerModel");
-            }
-            if (cfg.kv_shared_layers > 0) {
-                throw std::runtime_error("gguf: shared KV layers in " + cfg.arch +
-                                         " are not yet executed by GenericTransformerModel");
-            }
-            const int64_t kdim_swa = g.arch_int("attention.key_length_swa", 0);
-            const int64_t vdim_swa = g.arch_int("attention.value_length_swa", 0);
-            const int64_t rdim_swa = g.arch_int("rope.dimension_count_swa", 0);
-            if ((kdim_swa > 0 && kdim_swa != cfg.head_dim) ||
-                (vdim_swa > 0 && vdim_swa != cfg.v_head_dim) ||
-                (rdim_swa > 0 && rdim_swa != cfg.rope_dim)) {
-                throw std::runtime_error("gguf: distinct sliding-window head/RoPE dimensions in " + cfg.arch +
-                                         " are not yet supported by GenericTransformerModel");
+            if (!cfg.is_gemma4) {
+                cfg.ple_dim = (int)g.arch_int("embedding_length_per_layer_input",
+                                              g.arch_int("ple.embedding_length", g.arch_int("per_layer_input_dim", 0)));
+                cfg.ple_vocab_size = (int)g.arch_int("vocab_size_per_layer_input", g.arch_int("ple.vocab_size", 0));
+                cfg.kv_shared_layers = (int)g.arch_int("attention.shared_kv_layers", 0);
+                if (cfg.ple_dim > 0 || cfg.ple_vocab_size > 0) {
+                    throw std::runtime_error("gguf: per-layer embeddings (PLE) in " + cfg.arch +
+                                             " are not yet executed by GenericTransformerModel");
+                }
+                if (cfg.kv_shared_layers > 0) {
+                    throw std::runtime_error("gguf: shared KV layers in " + cfg.arch +
+                                             " are not yet executed by GenericTransformerModel");
+                }
+                const int64_t kdim_swa = g.arch_int("attention.key_length_swa", 0);
+                const int64_t vdim_swa = g.arch_int("attention.value_length_swa", 0);
+                const int64_t rdim_swa = g.arch_int("rope.dimension_count_swa", 0);
+                if ((kdim_swa > 0 && kdim_swa != cfg.head_dim) ||
+                    (vdim_swa > 0 && vdim_swa != cfg.v_head_dim) ||
+                    (rdim_swa > 0 && rdim_swa != cfg.rope_dim)) {
+                    throw std::runtime_error("gguf: distinct sliding-window head/RoPE dimensions in " + cfg.arch +
+                                             " are not yet supported by GenericTransformerModel");
+                }
             }
         }
         const std::string ffn_act = g.get_str(cfg.arch + ".feed_forward.activation");
@@ -2313,11 +4609,44 @@ private:
         if (tok_embd.N < cfg.n_vocab_tokens) throw std::runtime_error("gguf: token_embd has fewer rows than the vocabulary");
         output_norm = vec("output_norm.weight", D);
         if (gguf.tensor("rope_freqs.weight")) rope_freq_factors_ = vec("rope_freqs.weight", cfg.rope_dim / 2);
+        per_layer_tok_embd = {};
+        per_layer_model_proj = {};
+        per_layer_proj_norm.clear();
+        if (cfg.ple_dim > 0) {
+            const int64_t ple_total = (int64_t)cfg.num_layers * (int64_t)cfg.ple_dim;
+            per_layer_tok_embd = mat("per_layer_token_embd.weight", ple_total, 0);
+            per_layer_model_proj = mat("per_layer_model_proj.weight", D, ple_total);
+            per_layer_proj_norm = vec("per_layer_proj_norm.weight", cfg.ple_dim);
+        }
 
+        const int n_kv_layers = (cfg.shared_kv_layers > 0 && cfg.shared_kv_layers < cfg.num_layers)
+                                    ? (cfg.num_layers - cfg.shared_kv_layers)
+                                    : cfg.num_layers;
         layers.assign((size_t)cfg.num_layers, GenericLayer{});
         for (int l = 0; l < cfg.num_layers; ++l) {
             const std::string p = "blk." + std::to_string(l) + ".";
             GenericLayer& L = layers[(size_t)l];
+            L.is_swa = ((size_t)l < cfg.layer_is_swa.size()) ? (cfg.layer_is_swa[(size_t)l] != 0) : layer_is_sliding(l);
+            L.has_kv = (l < n_kv_layers);
+            L.kv_source = l;
+            if (!L.has_kv) {
+                for (int k = n_kv_layers - 1; k >= 0; --k) {
+                    if (layers[(size_t)k].is_swa == L.is_swa) {
+                        L.kv_source = k;
+                        break;
+                    }
+                }
+            }
+            L.num_kv_heads = ((size_t)l < cfg.layer_kv_heads.size() && cfg.layer_kv_heads[(size_t)l] > 0)
+                                 ? cfg.layer_kv_heads[(size_t)l]
+                                 : cfg.num_kv_heads;
+            L.head_dim = (L.is_swa && cfg.head_dim_swa > 0) ? cfg.head_dim_swa : cfg.head_dim;
+            L.rope_dim = (L.is_swa && cfg.rope_dim_swa > 0) ? cfg.rope_dim_swa : cfg.rope_dim;
+            L.sliding_window = L.is_swa ? cfg.sliding_window_size : 0;
+            L.v_norm = cfg.is_gemma4;
+            const int l_hd = L.head_dim;
+            const int l_qd = cfg.num_heads * l_hd;
+            const int l_kvd = L.num_kv_heads * l_hd;
             L.attn_norm = vec(p + "attn_norm.weight", D);
             if (gguf.tensor(p + "ffn_norm.weight")) {
                 L.ffn_norm = vec(p + "ffn_norm.weight", D);
@@ -2325,13 +4654,23 @@ private:
             } else {
                 L.ffn_norm = vec(p + "post_attention_norm.weight", D);
             }
-            L.post_ffn_norm = gguf.tensor(p + "post_ffw_norm.weight")
+            L.post_ffw_norm = gguf.tensor(p + "post_ffw_norm.weight")
                                   ? vec(p + "post_ffw_norm.weight", D)
                                   : vec(p + "post_ffn_norm.weight", D, false);
             if (gguf.tensor(p + "layer_output_scale.weight")) {
                 auto sc = vec(p + "layer_output_scale.weight", 1);
                 L.layer_output_scale = sc[0];
                 L.has_layer_output_scale = true;
+            }
+            if (cfg.is_gemma4) {
+                L.post_ffw_norm_1 = vec(p + "post_ffw_norm_1.weight", D, false);
+                L.pre_ffw_norm_2 = vec(p + "pre_ffw_norm_2.weight", D, false);
+                L.post_ffw_norm_2 = vec(p + "post_ffw_norm_2.weight", D, false);
+                if (cfg.ple_dim > 0) {
+                    L.inp_gate = mat(p + "inp_gate.weight", D, cfg.ple_dim, false);
+                    L.ple_proj = mat(p + "proj.weight", cfg.ple_dim, D, false);
+                    L.post_norm = vec(p + "post_norm.weight", D, false);
+                }
             }
             if (cfg.is_mla) {
                 const int d_c = cfg.kv_lora_rank, d_q = cfg.q_lora_rank;
@@ -2378,15 +4717,16 @@ private:
                 }
                 L.wo = mat(p + "attn_output.weight", (int64_t)cfg.num_heads * d_v, D);
             } else {
-                L.wq = mat(p + "attn_q.weight", D, qd);
-                L.wk = mat(p + "attn_k.weight", D, kvd);
-                L.wv = mat(p + "attn_v.weight", D, kvd);
-                L.wo = mat(p + "attn_output.weight", qd, D);
-                L.bq = vec(p + "attn_q.bias", qd, false);
-                L.bk = vec(p + "attn_k.bias", kvd, false);
-                L.bv = vec(p + "attn_v.bias", kvd, false);
-                L.q_norm = vec(p + "attn_q_norm.weight", hd, false);
-                L.k_norm = vec(p + "attn_k_norm.weight", hd, false);
+                L.wq = mat(p + "attn_q.weight", D, l_qd);
+                L.wk = L.has_kv ? mat(p + "attn_k.weight", D, l_kvd) : GgufMatrix{};
+                L.wv = L.has_kv ? mat(p + "attn_v.weight", D, l_kvd, !cfg.is_gemma4) : GgufMatrix{};
+                L.has_v_proj = (L.wv.data != nullptr);
+                L.wo = mat(p + "attn_output.weight", l_qd, D);
+                L.bq = vec(p + "attn_q.bias", l_qd, false);
+                L.bk = L.has_kv ? vec(p + "attn_k.bias", l_kvd, false) : std::vector<float>{};
+                L.bv = L.has_kv ? vec(p + "attn_v.bias", l_kvd, false) : std::vector<float>{};
+                L.q_norm = vec(p + "attn_q_norm.weight", l_hd, false);
+                L.k_norm = L.has_kv ? vec(p + "attn_k_norm.weight", l_hd, false) : std::vector<float>{};
             }
             const bool layer_is_moe = cfg.expert_count > 0 && l >= cfg.leading_dense_blocks &&
                                       gguf.tensor(p + "ffn_gate_inp.weight") != nullptr;
@@ -2395,11 +4735,37 @@ private:
                 const int E = cfg.expert_count, Ie = cfg.expert_ffn_length;
                 L.ffn_gate_inp = mat(p + "ffn_gate_inp.weight", D, E);
                 L.ffn_gate_inp_b = vec(p + "ffn_gate_inp.bias", E, false);
+                L.ffn_gate_inp_s = vec(p + "ffn_gate_inp.scale", D, false);
                 L.ffn_exp_probs_b = vec(p + "exp_probs_b.bias", E, false);
-                L.exp_gate = load_experts_3d(p + "ffn_gate_exps.weight", p + "ffn_gate", D, Ie, E);
-                L.exp_up = load_experts_3d(p + "ffn_up_exps.weight", p + "ffn_up", D, Ie, E);
+                L.ffn_down_exps_s = vec(p + "ffn_down_exps.scale", E, false);
+                if (const gguf::GgufTensor* gu = gguf.tensor(p + "ffn_gate_up_exps.weight")) {
+                    if (!gguf::type_supported_compute(gu->type)) {
+                        throw std::runtime_error("gguf: tensor " + p + "ffn_gate_up_exps.weight has unsupported type " +
+                                                 gguf::type_traits(gu->type).name);
+                    }
+                    if (gu->ne[0] != D || gu->ne[1] != (int64_t)Ie * 2 || gu->ne[2] != E || gu->ne[3] != 1) {
+                        throw std::runtime_error("gguf: tensor " + p + "ffn_gate_up_exps.weight has unexpected shape");
+                    }
+                    const size_t rb = gu->row_size();
+                    const size_t half_bytes = (size_t)Ie * rb;
+                    const size_t exp_bytes = half_bytes * 2u;
+                    L.exp_gate.resize((size_t)E);
+                    L.exp_up.resize((size_t)E);
+                    for (int e = 0; e < E; ++e) {
+                        const uint8_t* eb = gu->data + (size_t)e * exp_bytes;
+                        L.exp_gate[(size_t)e] = GgufMatrix{gu->type, eb, D, Ie, rb};
+                        L.exp_up[(size_t)e] = GgufMatrix{gu->type, eb + half_bytes, D, Ie, rb};
+                    }
+                } else {
+                    L.exp_gate = load_experts_3d(p + "ffn_gate_exps.weight", p + "ffn_gate", D, Ie, E);
+                    L.exp_up = load_experts_3d(p + "ffn_up_exps.weight", p + "ffn_up", D, Ie, E);
+                }
                 L.exp_down = load_experts_3d(p + "ffn_down_exps.weight", p + "ffn_down", Ie, D, E);
-                if (const gguf::GgufTensor* shg = gguf.tensor(p + "ffn_gate_shexp.weight")) {
+                if (cfg.is_gemma4 && gguf.tensor(p + "ffn_gate.weight")) {
+                    L.w_gate = mat(p + "ffn_gate.weight", D, I);
+                    L.w_up = mat(p + "ffn_up.weight", D, I);
+                    L.w_down = mat(p + "ffn_down.weight", I, D);
+                } else if (const gguf::GgufTensor* shg = gguf.tensor(p + "ffn_gate_shexp.weight")) {
                     const int64_t Ish = shg->ne[1];
                     L.sh_gate = mat(p + "ffn_gate_shexp.weight", D, Ish);
                     L.sh_up = mat(p + "ffn_up_shexp.weight", D, Ish);
@@ -2416,9 +4782,114 @@ private:
                 cfg.qk_norm = !L.q_norm.empty();
             }
         }
+        (void)kvd;
+    }
+
+    void setup_cold_moe() {
+        cold_moe_stats_ = GenericColdMoeStats{};
+        cold_moe_cache_.configure(0, 0);
+        if (cfg.expert_count > 0) {
+            expert_hit_counts_.assign((size_t)cfg.num_layers, std::vector<uint64_t>((size_t)cfg.expert_count, 0));
+        }
+        const int pct = std::clamp(cold_moe_pct, 0, 50);
+        if (pct <= 0 || cfg.expert_count <= 1 || !gguf.raw_data()) return;
+        const int E = cfg.expert_count;
+        const int cold_per_layer = std::clamp((E * pct + 50) / 100, 1, E - 1);
+        const int hot_per_layer = E - cold_per_layer;
+        std::vector<std::vector<int>> ranked((size_t)cfg.num_layers);
+        if (!hot_experts_path.empty()) {
+            if (FILE* f = std::fopen(hot_experts_path.c_str(), "r")) {
+                char line[8192];
+                while (std::fgets(line, sizeof(line), f)) {
+                    char* p = line;
+                    char* end = nullptr;
+                    long lidx = std::strtol(p, &end, 10);
+                    if (end == p || lidx < 0 || lidx >= cfg.num_layers) continue;
+                    p = end;
+                    std::vector<int> ord;
+                    std::vector<uint8_t> seen((size_t)E, 0);
+                    while (*p) {
+                        while (*p == ' ' || *p == '\t') ++p;
+                        if (*p == '\0' || *p == '\n' || *p == '\r') break;
+                        long eid = std::strtol(p, &end, 10);
+                        if (end == p) break;
+                        p = end;
+                        if (*p == ':') {
+                            ++p;
+                            (void)std::strtoull(p, &end, 10);
+                            p = end;
+                        }
+                        if (eid >= 0 && eid < E && !seen[(size_t)eid]) {
+                            seen[(size_t)eid] = 1;
+                            ord.push_back((int)eid);
+                        }
+                    }
+                    for (int e = 0; e < E; ++e) if (!seen[(size_t)e]) ord.push_back(e);
+                    ranked[(size_t)lidx] = std::move(ord);
+                }
+                std::fclose(f);
+            }
+        }
+        const uint8_t* base = gguf.raw_data();
+        size_t one_expert_bytes = 0;
+        cold_moe_stats_.cold_pct = pct;
+        cold_moe_stats_.cache_mb = std::max(0, cold_moe_cache_mb);
+        for (int l = 0; l < cfg.num_layers; ++l) {
+            GenericLayer& L = layers[(size_t)l];
+            if (!L.is_moe || (int)L.exp_gate.size() != E) continue;
+            L.cold_locs.assign((size_t)E, ColdExpertLoc{});
+            cold_moe_stats_.hot_experts_total += hot_per_layer;
+            cold_moe_stats_.cold_experts_total += cold_per_layer;
+            const bool has_rank = ((int)ranked[(size_t)l].size() == E);
+            for (int r = hot_per_layer; r < E; ++r) {
+                const int e = has_rank ? ranked[(size_t)l][(size_t)r] : r;
+                const GgufMatrix& mg = L.exp_gate[(size_t)e];
+                const GgufMatrix& mu = L.exp_up[(size_t)e];
+                const GgufMatrix& md = L.exp_down[(size_t)e];
+                if (!mg.data || !mu.data || !md.data) continue;
+                ColdExpertLoc loc;
+                loc.off_gate = static_cast<size_t>(mg.data - base);
+                loc.bytes_gate = static_cast<size_t>(mg.N) * mg.row_bytes;
+                loc.off_up = static_cast<size_t>(mu.data - base);
+                loc.bytes_up = static_cast<size_t>(mu.N) * mu.row_bytes;
+                loc.off_down = static_cast<size_t>(md.data - base);
+                loc.bytes_down = static_cast<size_t>(md.N) * md.row_bytes;
+                loc.type_gate = mg.type;
+                loc.type_up = mu.type;
+                loc.type_down = md.type;
+                loc.K_gu = mg.K;
+                loc.N_gu = mg.N;
+                loc.rb_gu = mg.row_bytes;
+                loc.rb_up = mu.row_bytes;
+                loc.K_dn = md.K;
+                loc.N_dn = md.N;
+                loc.rb_dn = md.row_bytes;
+                const size_t ebytes = loc.bytes_gate + loc.bytes_up + loc.bytes_down;
+                if (one_expert_bytes == 0) one_expert_bytes = ebytes;
+                cold_moe_stats_.cold_bytes_spilled += ebytes;
+                gguf.advise_dontneed(loc.off_gate, loc.bytes_gate);
+                gguf.advise_dontneed(loc.off_up, loc.bytes_up);
+                gguf.advise_dontneed(loc.off_down, loc.bytes_down);
+                L.cold_locs[(size_t)e] = loc;
+                L.exp_gate[(size_t)e].data = nullptr;
+                L.exp_up[(size_t)e].data = nullptr;
+                L.exp_down[(size_t)e].data = nullptr;
+            }
+        }
+        const size_t budget_bytes = static_cast<size_t>(std::max(0, cold_moe_cache_mb)) << 20;
+        cold_moe_cache_.configure(budget_bytes, one_expert_bytes);
+        if (!quiet && cold_moe_stats_.cold_experts_total > 0) {
+            fprintf(stderr,
+                    "[generic-cold-moe] pct=%d%% spilled=%d/%d experts (%.2f GiB on NVMe/UFS via pread), LRU cache=%d MiB\n",
+                    pct, cold_moe_stats_.cold_experts_total,
+                    cold_moe_stats_.cold_experts_total + cold_moe_stats_.hot_experts_total,
+                    (double)cold_moe_stats_.cold_bytes_spilled / (1024.0 * 1024.0 * 1024.0),
+                    cold_moe_stats_.cache_mb);
+        }
     }
 
     std::string weight_types_summary() const {
+        if (is_fitq_) return "FITQ";
         int counts[64] = {};
         auto add = [&](const GgufMatrix& m) { if (m.data && m.type < 64) ++counts[m.type]; };
         for (const auto& L : layers) {
@@ -2443,8 +4914,7 @@ private:
 
     // ---- KV pages / shared blocks (same row layout: [layer][pos in unit][kv head] x {K row, V row}; MLA: 1 latent row) ----
     size_t unit_bytes(int tokens) const {
-        const size_t paged_layers = swa_ring_active_ ? (size_t)num_global_layers_ : (size_t)cfg.num_layers;
-        return paged_layers * (size_t)tokens * (size_t)kv_heads_eff_ * (k_row_bytes_ + v_row_bytes_);
+        return total_tok_bytes_ * (size_t)tokens;
     }
     size_t page_bytes() const { return unit_bytes(kv_page_tokens); }
     size_t block_bytes() const { return unit_bytes(kKvBlockSize); }
@@ -2477,40 +4947,41 @@ private:
         const size_t p = (size_t)(pos / kv_page_tokens);
         return p < s.pages.size() && s.pages[p];
     }
-    size_t sink_row_bytes() const { return (size_t)kv_dim_eff_ * 2; }
-    size_t sink_bytes() const {
-        const size_t nvecs = cfg.is_mla ? 1 : 2;
-        return (size_t)cfg.num_layers * nvecs * (size_t)sink_tokens_ * (size_t)kv_heads_eff_ * sink_row_bytes();
-    }
-    uint32_t kv_row_type_at(int kv, int pos) const {
+    size_t sink_bytes() const { return total_sink_bytes_; }
+    uint32_t kv_row_type_at(int kv, int pos, int layer = -1) const {
+        if (swa_ring_mode_ && layer >= 0 && (size_t)layer < layers.size() && layers[(size_t)layer].is_swa) {
+            return kv == 0 ? k_row_type_ : v_row_type_;
+        }
         return pos < sink_tokens_ ? gguf::GGML_F16 : (kv == 0 ? k_row_type_ : v_row_type_);
     }
     uint8_t* kv_row(int slot, int layer, int kv, int pos, int head) const {
         const SlotKv& s = slots_[(size_t)slot];
-        if (pos < sink_tokens_) {
-            const size_t nvecs = cfg.is_mla ? 1 : 2;
-            const size_t kvi = cfg.is_mla ? 0 : (size_t)kv;
-            size_t idx = (((size_t)layer * nvecs + kvi) * (size_t)sink_tokens_ + (size_t)pos) * (size_t)kv_heads_eff_ + (size_t)head;
-            uint8_t* sink = s.external ? pool_sinks_[(size_t)s.table[0]].get() : s.sink.get();
-            return sink + idx * sink_row_bytes();
+        const size_t l_nkv = (size_t)layer_kv_heads_[(size_t)layer];
+        const size_t l_kb = layer_k_row_bytes_[(size_t)layer];
+        const size_t l_vb = layer_v_row_bytes_[(size_t)layer];
+        const size_t pair_bytes = l_kb + l_vb;
+        if (swa_ring_mode_ && layers[(size_t)layer].is_swa) {
+            const size_t rpos = (size_t)(pos % swa_ring_cap_);
+            const size_t idx = rpos * l_nkv + (size_t)head;
+            return s.swa_ring.get() + layer_swa_ring_off_[(size_t)layer] + idx * pair_bytes + (kv ? l_kb : 0);
         }
-        const size_t pair_bytes = k_row_bytes_ + v_row_bytes_;
-        if (swa_ring_active_ && kv_is_swa_layer_[(size_t)layer]) {
-            const size_t idx = ((size_t)kv_layer_slot_[(size_t)layer] * (size_t)swa_ring_cap_ +
-                                (size_t)(pos % swa_ring_cap_)) * (size_t)kv_heads_eff_ + (size_t)head;
-            return s.swa_ring.get() + idx * pair_bytes + (kv ? k_row_bytes_ : 0);
+        if (pos < sink_tokens_) {
+            const size_t kvi = cfg.is_mla ? 0 : (size_t)kv;
+            const size_t srb = (size_t)layer_kv_dim_[(size_t)layer] * 2u;
+            const size_t idx = (kvi * (size_t)sink_tokens_ + (size_t)pos) * l_nkv + (size_t)head;
+            uint8_t* sink = s.external ? pool_sinks_[(size_t)s.table[0]].get() : s.sink.get();
+            return sink + layer_sink_off_[(size_t)layer] + idx * srb;
         }
         const int unit = s.external ? kKvBlockSize : kv_page_tokens;
         uint8_t* page = s.external ? pool_blocks_[(size_t)s.table[(size_t)(pos / unit)]].get()
                                    : s.pages[(size_t)(pos / unit)].get();
-        const size_t l_idx = swa_ring_active_ ? (size_t)kv_layer_slot_[(size_t)layer] : (size_t)layer;
-        const size_t idx = (l_idx * (size_t)unit + (size_t)(pos % unit)) * (size_t)kv_heads_eff_ + (size_t)head;
-        return page + idx * pair_bytes + (kv ? k_row_bytes_ : 0);
+        const size_t idx = (size_t)(pos % unit) * l_nkv + (size_t)head;
+        return page + layer_unit_off_[(size_t)layer] * (size_t)unit + idx * pair_bytes + (kv ? l_kb : 0);
     }
     void ensure_pages(int slot, int last_pos) {
         SlotKv& s = slots_[(size_t)slot];
-        if (swa_ring_active_ && !s.swa_ring) {
-            s.swa_ring.reset(new uint8_t[swa_ring_bytes()]());
+        if (swa_ring_mode_ && swa_ring_bytes_ > 0 && !s.swa_ring) {
+            s.swa_ring.reset(new uint8_t[swa_ring_bytes_]());
         }
         if (s.external) {
             const size_t need = (size_t)(last_pos / kKvBlockSize) + 1;
@@ -2555,7 +5026,7 @@ private:
 
     // ---- matmul: y[t*N + n] = dot(W[n], x[t*K]) (+ bias) ----
     bool uses_q8(const GgufMatrix& W) const {
-        return q8_activations && W.data && W.K % 32 == 0 && gguf::q8_dot_supported(W.type);
+        return !W.fitq && q8_activations && W.data && W.K % 32 == 0 && gguf::q8_dot_supported(W.type);
     }
 
     // Quantize T activation rows once (Q8_0 blocks); reused by every matmul that reads the same input
@@ -2581,8 +5052,98 @@ private:
     // xq: x already quantized (same rows, same K) or nullptr. Integer-quantized weights run the INT8 GEMM:
     // each weight row is decoded once per tile of up to 4 tokens (bit-identical per token to a 1-token tile,
     // so prefill chunking and batched decode never change a token's numbers).
+    static void dequant_fitq_row(const FitqMatrixView& fv, int64_t row, float* out) {
+        const FitqTensorMeta& m = *fv.meta;
+        const size_t d = static_cast<size_t>(m.shape[1]);
+        if (m.kind == FitqKind::Int8Row) {
+            const float sr = fitq_f16_to_f32(fv.scales[row]);
+            const uint8_t* src = fv.primary + static_cast<size_t>(row) * d;
+            for (size_t c = 0; c < d; ++c) out[c] = sr * static_cast<float>(static_cast<int>(src[c]) - 128);
+            return;
+        }
+        if (m.kind == FitqKind::PackedRow) {
+            const FitqCodeSpec* spec = fitq_code_spec(m.code);
+            if (!spec) throw std::runtime_error("FITQ unknown packedrow code");
+            const size_t full_pieces = d / 256u;
+            const size_t rem = d & 255u;
+            const size_t row_stride = static_cast<size_t>(fitq_packedrow_stride_words(*spec, static_cast<uint64_t>(d)));
+            const float centre = static_cast<float>(static_cast<double>(spec->centre256) / 256.0);
+            const float unit_f = static_cast<float>(m.unit);
+            const float sr = fitq_f16_to_f32(fv.scales[row]);
+            const uint32_t* rw = reinterpret_cast<const uint32_t*>(fv.primary) + static_cast<size_t>(row) * row_stride;
+            uint8_t q[256];
+            for (size_t p = 0; p < full_pieces; ++p) {
+                fitq_decode_tile_u8(*spec, rw + p * static_cast<size_t>(spec->W), q);
+                for (size_t i = 0; i < 256u; ++i) out[p * 256u + i] = ((static_cast<float>(q[i]) - centre) * unit_f) * sr;
+            }
+            if (rem > 0u) {
+                fitq_decode_ring_u8(*spec, rw + full_pieces * static_cast<size_t>(spec->W), static_cast<int>(rem), q);
+                for (size_t i = 0; i < rem; ++i) out[full_pieces * 256u + i] = ((static_cast<float>(q[i]) - centre) * unit_f) * sr;
+            }
+            return;
+        }
+        if (m.kind == FitqKind::Exact) {
+            const size_t isz = fitq_dtype_itemsize(m.dtype);
+            fitq_dequant_exact_f32(m.dtype, fv.primary + static_cast<size_t>(row) * d * isz, d, out);
+            return;
+        }
+        std::vector<float> full(static_cast<size_t>(m.shape[0]) * d);
+        fitq_dequant_matrix_f32(m, fv.primary, fv.scales, fv.sign_in, fv.sign_out, full.data());
+        std::memcpy(out, full.data() + static_cast<size_t>(row) * d, d * sizeof(float));
+    }
+
+    void matmul_fitq(const FitqMatrixView& fv, const float* x, int T, float* y, const std::vector<float>* bias) {
+        const FitqTensorMeta& m = *fv.meta;
+        const int64_t N = m.shape[0];
+        const int64_t K = m.shape[1];
+        const bool has_bias = bias && !bias->empty();
+        CpuThreadPool& active_pool = (T == 1 && use_decode_pool_) ? decode_pool_ : pool_;
+        if (m.kind == FitqKind::Int8Row || m.kind == FitqKind::PackedRow || m.kind == FitqKind::Exact) {
+            const int nthr = active_pool.size();
+            const int64_t chunk = std::max<int64_t>(8, (N + (int64_t)nthr * 4 - 1) / ((int64_t)nthr * 4));
+            const int n_tasks = (int)((N + chunk - 1) / chunk);
+            active_pool.run(n_tasks, [&](int task, int) {
+                const int64_t n0 = (int64_t)task * chunk, n1 = std::min(N, n0 + chunk);
+                std::vector<float> row_buf(static_cast<size_t>(K));
+                for (int64_t n = n0; n < n1; ++n) {
+                    dequant_fitq_row(fv, n, row_buf.data());
+                    const float b = has_bias ? (*bias)[(size_t)n] : 0.0f;
+                    for (int t = 0; t < T; ++t) {
+                        const float* xt = x + (size_t)t * (size_t)K;
+                        double acc = 0.0;
+                        for (int64_t c = 0; c < K; ++c) acc += (double)row_buf[(size_t)c] * (double)xt[(size_t)c];
+                        y[(size_t)t * (size_t)N + (size_t)n] = (float)acc + b;
+                    }
+                }
+            });
+            return;
+        }
+        if (T > 1) {
+            active_pool.run(T, [&](int t, int) {
+                float* yt = y + (size_t)t * (size_t)N;
+                fitq_linear_f32(m, fv.primary, fv.scales, fv.sign_in, fv.sign_out,
+                                x + (size_t)t * (size_t)K, yt);
+                if (has_bias) {
+                    for (int64_t n = 0; n < N; ++n) yt[n] += (*bias)[(size_t)n];
+                }
+            });
+        } else {
+            fitq_linear_f32(m, fv.primary, fv.scales, fv.sign_in, fv.sign_out, x, y);
+            if (has_bias) {
+                for (int64_t n = 0; n < N; ++n) y[n] += (*bias)[(size_t)n];
+            }
+        }
+    }
+
     void matmul(const GgufMatrix& W, const float* x, int T, float* y, const std::vector<float>* bias = nullptr,
                 const gguf::Q8ActBuffer* xq = nullptr) {
+        if (W.fitq) {
+            matmul_fitq(*W.fitq, x, T, y, bias);
+            return;
+        }
+        if (mtl_ && W.mtl_id >= 0 && T >= mtl_min_t_) {
+            if (mtl_->matmul(W.mtl_id, x, T, y, bias)) return;
+        }
         const int64_t N = W.N, K = W.K;
         CpuThreadPool& active_pool = (T == 1 && use_decode_pool_) ? decode_pool_ : pool_;
         const int nthr = active_pool.size();
@@ -2748,13 +5309,20 @@ private:
     }
 
     // ---- Vulkan offload ----
-    void init_vulkan(uint64_t host_env, int req_max_seq) {
+    void init_vulkan(uint64_t host_env, int req_max_seq, int req_slots = 1) {
         vk_ids_.assign(layers.size(), VkLayerIds{});
         vk_out_ = -1;
         vk_gpu_kv_len_ = 0;
+        if (is_fitq_) {
+            if (use_vulkan || !vulkan_devices.empty()) {
+                throw std::runtime_error("generic engine: --vulkan GGUF offload is not supported for FITQ checkpoints");
+            }
+            return;
+        }
 #ifdef WARPGRID_VULKAN
         vk_.reset();
         vk_pool_.reset();
+        mtl_.reset();
         vk_tp_plan_summary_.clear();
         if (!use_vulkan && vulkan_devices.empty()) return;
 
@@ -2809,6 +5377,7 @@ private:
 
         auto vk = std::make_unique<VkGgufBackend>();
         vk->init(single_dev_spec, vulkan_budget_gb, host_env);
+        vk->set_weight_source(gguf.path(), gguf.raw_data(), gguf.file_size());
         if (vk_prefill_min_t > 0) vk->set_prefill_min_t(vk_prefill_min_t);
 
         bool has_qkv_bias = false;
@@ -2830,58 +5399,196 @@ private:
             vk->attach_host_mapping(gguf.raw_data(), gguf.file_size(), /*page_backed_mmap=*/true);
         }
         auto up = [&](const GgufMatrix& m) { return m.data ? vk->upload(m.type, m.data, m.K, m.N) : -1; };
+        if (cfg.is_gemma4 && (cfg.expert_count == 128 || cfg.expert_count == 0) && !layers.empty() && req_max_seq > 0 &&
+            req_slots == 1 && export_expert_profile_path.empty() && vk->supports_gemma4_resident()) {
+            const int D = cfg.hidden_size;
+            const int Ie = cfg.expert_ffn_length;
+            const float inv_sqrt_d = 1.0f / std::sqrt((float)D);
+            int max_hkv = cfg.num_kv_heads, max_hd = cfg.head_dim;
+            for (const auto& L : layers) {
+                max_hkv = std::max(max_hkv, L.num_kv_heads);
+                max_hd = std::max(max_hd, L.head_dim);
+            }
+            std::vector<VkGgufBackend::Gemma4ResidentLayerDesc> gdescs;
+            gdescs.reserve(layers.size());
+            uint64_t kv_needed_total = 0;
+            for (size_t l = 0; l < layers.size(); ++l) {
+                const GenericLayer& L = layers[l];
+                const std::string p = "blk." + std::to_string(l) + ".";
+                const gguf::GgufTensor* t_gu = nullptr;
+                const gguf::GgufTensor* t_dn = nullptr;
+                uint64_t gu_bank_bytes = 0, dn_bank_bytes = 0;
+                if (L.is_moe) {
+                    t_gu = gguf.tensor(p + "ffn_gate_up_exps.weight");
+                    t_dn = gguf.tensor(p + "ffn_down_exps.weight");
+                    if (!t_gu || !t_dn || (t_gu->type != gguf::GGML_Q4_0 && t_gu->type != gguf::GGML_Q2_K) || t_dn->type != gguf::GGML_Q4_0) break;
+                    gu_bank_bytes = 32ull * (uint64_t)(2 * Ie) * t_gu->row_size();
+                    dn_bank_bytes = 64ull * (uint64_t)D * t_dn->row_size();
+                }
+                auto next_pow2_u64 = [](uint64_t v) {
+                    uint64_t p = 1;
+                    while (p < v) p <<= 1;
+                    return p;
+                };
+                const uint64_t kv_dim_l = (uint64_t)L.num_kv_heads * (uint64_t)L.head_dim;
+                const uint64_t kv_slots = (L.is_swa && L.sliding_window > 0)
+                    ? next_pow2_u64((uint64_t)L.sliding_window + 64ull)
+                    : (uint64_t)req_max_seq;
+                const uint64_t kv_bytes_l = L.has_kv
+                    ? (2ull * kv_slots * warpgrid::vulkan::kv_token_bytes(warpgrid::vulkan::VkKvFmt::Q4, kv_dim_l))
+                    : 0ull;
+                uint64_t dense_bytes = 0;
+                for (const GgufMatrix* w : {&L.wq, &L.wk, &L.wv, &L.wo, &L.w_gate, &L.w_up, &L.w_down, &L.ffn_gate_inp, &L.inp_gate, &L.ple_proj})
+                    if (w->data) dense_bytes += (uint64_t)w->N * w->row_bytes;
+                const uint64_t layer_total = dense_bytes + 4ull * gu_bank_bytes + 2ull * dn_bank_bytes + kv_bytes_l + (4ull << 20);
+                if (vk->remaining_bytes() < layer_total + kv_needed_total) break;
+
+                VkGgufBackend::Gemma4ResidentLayerDesc gd;
+                gd.is_moe = L.is_moe;
+                gd.has_kv = L.has_kv;
+                gd.kv_source = L.kv_source;
+                gd.wq = up(L.wq);
+                gd.wk = L.has_kv ? up(L.wk) : -1;
+                gd.wv = (L.has_kv && L.has_v_proj) ? up(L.wv) : -1;
+                gd.wo = up(L.wo);
+                gd.wg = up(L.w_gate);
+                gd.wu = up(L.w_up);
+                gd.wd = up(L.w_down);
+                gd.attn_norm = vk->upload_vec(L.attn_norm);
+                gd.post_attn_norm = vk->upload_vec(L.post_attn_norm);
+                gd.q_norm = vk->upload_vec(L.q_norm);
+                gd.k_norm = L.has_kv ? vk->upload_vec(L.k_norm) : -1;
+                gd.ffn_norm = vk->upload_vec(L.ffn_norm);
+                gd.post_ffn_norm = vk->upload_vec(L.post_ffw_norm);
+                if (cfg.ple_dim > 0 && L.inp_gate.data && L.ple_proj.data && !L.post_norm.empty()) {
+                    gd.inp_gate = up(L.inp_gate);
+                    gd.ple_proj = up(L.ple_proj);
+                    gd.post_norm = vk->upload_vec(L.post_norm);
+                }
+                bool banks_ok = true;
+                if (L.is_moe) {
+                    gd.wrouter = up(L.ffn_gate_inp);
+                    gd.post_ffn_norm_1 = vk->upload_vec(L.post_ffw_norm_1);
+                    gd.pre_ffn_norm_2 = vk->upload_vec(L.pre_ffw_norm_2);
+                    gd.post_ffn_norm_2 = vk->upload_vec(L.post_ffw_norm_2);
+                    std::vector<float> rscale((size_t)D, inv_sqrt_d);
+                    if ((int)L.ffn_gate_inp_s.size() == D) {
+                        for (int d = 0; d < D; ++d) rscale[(size_t)d] *= L.ffn_gate_inp_s[(size_t)d];
+                    }
+                    gd.router_scale = vk->upload_vec(rscale);
+                    std::vector<float> dscale((size_t)cfg.expert_count, 1.0f);
+                    if ((int)L.ffn_down_exps_s.size() == cfg.expert_count) dscale = L.ffn_down_exps_s;
+                    gd.down_exps_scale = vk->upload_vec(dscale);
+                    const uint8_t* p_gu = t_gu->data;
+                    const uint8_t* p_dn = t_dn->data;
+                    for (int b = 0; b < 4; ++b) {
+                        gd.gu_banks[b] = vk->upload_raw_buf(p_gu + (uint64_t)b * gu_bank_bytes, gu_bank_bytes);
+                        if (gd.gu_banks[b] < 0) banks_ok = false;
+                    }
+                    for (int b = 0; b < 2; ++b) {
+                        gd.dn_banks[b] = vk->upload_raw_buf(p_dn + (uint64_t)b * dn_bank_bytes, dn_bank_bytes);
+                        if (gd.dn_banks[b] < 0) banks_ok = false;
+                    }
+                    gd.gu_is_q2_k = (t_gu->type == gguf::GGML_Q2_K);
+                }
+                gd.num_kv_heads = L.num_kv_heads;
+                gd.head_dim = L.head_dim;
+                gd.rope_dim = L.rope_dim;
+                gd.sliding_window = L.sliding_window;
+                gd.is_swa = L.is_swa;
+                gd.layer_output_scale = L.layer_output_scale;
+                if (!banks_ok || gd.wq < 0 || (L.has_kv && gd.wk < 0) || gd.wo < 0 || gd.wg < 0 || gd.wu < 0 || gd.wd < 0 ||
+                    (L.is_moe && gd.wrouter < 0)) break;
+                gdescs.push_back(gd);
+                kv_needed_total += kv_bytes_l;
+            }
+            if (!gdescs.empty() && gdescs.size() < layers.size()) {
+                size_t cut = gdescs.size();
+                for (size_t l = cut; l < layers.size(); ++l) {
+                    if (!layers[l].has_kv && layers[l].kv_source >= 0 && (size_t)layers[l].kv_source < cut) {
+                        cut = (size_t)layers[l].kv_source;
+                    }
+                }
+                gdescs.resize(cut);
+            }
+            if (!gdescs.empty()) {
+                int out_norm_id = -1;
+                if (gdescs.size() == layers.size()) {
+                    const uint64_t head_est = output.data ? (uint64_t)output.N * output.row_bytes : 0;
+                    if (vk->remaining_bytes() >= head_est + kv_needed_total + (4ull << 20)) {
+                        vk_out_ = up(output);
+                        if (vk_out_ >= 0) out_norm_id = vk->upload_vec(output_norm);
+                    }
+                }
+                VkGgufBackend::Gemma4ResidentConfig gc;
+                gc.hidden_size = cfg.hidden_size;
+                gc.intermediate_size = cfg.intermediate_size;
+                gc.expert_intermediate = cfg.expert_ffn_length;
+                gc.num_heads = cfg.num_heads;
+                gc.num_experts = cfg.expert_count;
+                gc.num_experts_used = cfg.expert_used_count;
+                gc.max_kv_heads = max_hkv;
+                gc.max_head_dim = max_hd;
+                gc.max_kv_seq = req_max_seq;
+                gc.sliding_window = cfg.sliding_window_size > 0 ? cfg.sliding_window_size : 1024;
+                gc.vocab_size = cfg.vocab_size;
+                gc.num_layers = cfg.num_layers;
+                gc.ple_dim = cfg.ple_dim;
+                gc.rms_eps = cfg.rms_eps;
+                gc.final_logit_softcapping = cfg.final_logit_softcap;
+                const int n_g4 = vk->setup_resident_gemma4(gc, gdescs, rope_swa.inv_freq, rope.inv_freq, out_norm_id, vk_out_);
+                if (n_g4 > 0) {
+                    vk_ = std::move(vk);
+                    if (!quiet) {
+                        fprintf(stderr,
+                                "[generic-vulkan] Gemma-4 %s resident: %d/%d layers%s (1 submit/token, Q4 KV %dctx, %.2f GiB alloc)\n",
+                                cfg.expert_count > 0 ? "MoE" : "Dense",
+                                n_g4, (int)layers.size(), vk_->resident_gemma4_has_head() ? "+head" : "",
+                                req_max_seq, (double)vk_->allocated_bytes() / (1024.0 * 1024.0 * 1024.0));
+                    }
+                    return;
+                }
+            }
+        }
+
         // Layers first (every layer gains), reserving GPU KV room for dense resident layers before spending
         // the last bytes of budget on tail projections so full-layer 1-submit/token residency activates cleanly.
         const uint64_t kvd = (uint64_t)cfg.num_kv_heads * (uint64_t)cfg.head_dim;
         int gpu_kv_seq = 0;
         uint64_t kv_per_layer = 0;
         warpgrid::vulkan::VkKvFmt gpu_kv_fmt = warpgrid::vulkan::VkKvFmt::F32;
+        auto layer_weight_bytes = [](const GenericLayer& L) {
+            uint64_t b = 0;
+            for (const GgufMatrix* w : {&L.wq, &L.wk, &L.wv, &L.wo, &L.w_gate, &L.w_up, &L.w_down})
+                if (w->data) b += (uint64_t)w->N * w->row_bytes;
+            return b;
+        };
         size_t chosen_kl = 0;
         bool has_post_norm = false;
         for (const auto& L : layers) {
-            if (!L.post_attn_norm.empty() || !L.post_ffn_norm.empty() || L.has_layer_output_scale) {
+            if (!L.post_attn_norm.empty() || !L.post_ffw_norm.empty() || L.has_layer_output_scale) {
                 has_post_norm = true;
                 break;
             }
         }
-        const bool resident_arch_ok = !cfg.is_mla && cfg.expert_count == 0 && !cfg.is_gemma && !cfg.use_geglu &&
-                                      !cfg.v_norm_unweighted && !has_post_norm && cfg.rms_weight_offset == 0.0f &&
-                                      cfg.attn_logit_softcap <= 0.0f && cfg.final_logit_softcap <= 0.0f &&
-                                      cfg.sliding_window_pattern == 0 && cfg.sliding_window_layers.empty() &&
-                                      cfg.attn_scale <= 0.0f && cfg.query_pre_attn_scalar <= 0.0f;
+        const bool resident_arch_ok = !cfg.is_mla && !cfg.is_gemma4 && cfg.expert_count == 0 && !cfg.is_gemma &&
+                                      !cfg.use_geglu && !cfg.v_norm_unweighted && !has_post_norm &&
+                                      cfg.rms_weight_offset == 0.0f && cfg.attn_logit_softcap <= 0.0f &&
+                                      cfg.final_logit_softcap <= 0.0f && cfg.sliding_window_pattern == 0 &&
+                                      cfg.sliding_window_layers.empty() && cfg.attn_scale <= 0.0f &&
+                                      cfg.query_pre_attn_scalar <= 0.0f;
         if (resident_arch_ok && !layers.empty() && kvd > 0 && req_max_seq > 0 &&
             cfg.head_dim % 4 == 0 && cfg.head_dim <= (int)warpgrid::vulkan::spirv::kAttnMaxHeadDim) {
-            // Keep resident KV within <= 25% (F32), <= 33% (Q8), or <= 40% (Q4) of Vulkan budget and
-            // maxStorageBufferRange. Honor --kv-int4 (Q4, 5.33x vs FP32) and --kv-q8 (Q8, 3.56x vs FP32),
-            // and automatically compress FP32 -> Q8 -> Q4 when long context would otherwise fall back to 0/32!
             const bool can_quant = (cfg.head_dim % (int)warpgrid::vulkan::spirv::kKvQuantBlockElems) == 0;
-            std::vector<warpgrid::vulkan::VkKvFmt> candidates;
-            if (can_quant && kv_type == KvCacheType::Q4) {
-                candidates = has_qkv_bias ? std::vector<warpgrid::vulkan::VkKvFmt>{warpgrid::vulkan::VkKvFmt::Q8}
-                                          : std::vector<warpgrid::vulkan::VkKvFmt>{warpgrid::vulkan::VkKvFmt::Q4};
-            } else if (can_quant && kv_type == KvCacheType::Q8) {
-                candidates = has_qkv_bias ? std::vector<warpgrid::vulkan::VkKvFmt>{warpgrid::vulkan::VkKvFmt::Q8}
-                                          : std::vector<warpgrid::vulkan::VkKvFmt>{warpgrid::vulkan::VkKvFmt::Q8, warpgrid::vulkan::VkKvFmt::Q4};
-            } else if (can_quant) {
-                candidates = has_qkv_bias ? std::vector<warpgrid::vulkan::VkKvFmt>{warpgrid::vulkan::VkKvFmt::F32, warpgrid::vulkan::VkKvFmt::Q8}
-                                          : std::vector<warpgrid::vulkan::VkKvFmt>{warpgrid::vulkan::VkKvFmt::F32, warpgrid::vulkan::VkKvFmt::Q8,
-                                                                                  warpgrid::vulkan::VkKvFmt::Q4};
-            } else {
-                candidates = {warpgrid::vulkan::VkKvFmt::F32};
-            }
+            const std::vector<warpgrid::vulkan::VkKvFmt> candidates = vkb::resident_kv_candidates(
+                can_quant, kv_type == KvCacheType::Q4, kv_type == KvCacheType::Q8, vulkan_kv_fp16, kvd % 2 == 0, has_qkv_bias);
             // Measure how many dense layers (+ LM head) fit purely as weights so KV residency prefers keeping
             // all max_w_layers (+ head) resident first, and never cannibalizes > 4 GPU layers into CPU fallback.
             std::vector<uint64_t> prefix_w(layers.size() + 1, 0);
             size_t max_w_layers = 0;
             for (size_t l = 0; l < layers.size(); ++l) {
                 const GenericLayer& L = layers[l];
-                const uint64_t lw = (L.wq.data ? (uint64_t)L.wq.N * L.wq.row_bytes : 0) +
-                                    (L.wk.data ? (uint64_t)L.wk.N * L.wk.row_bytes : 0) +
-                                    (L.wv.data ? (uint64_t)L.wv.N * L.wv.row_bytes : 0) +
-                                    (L.wo.data ? (uint64_t)L.wo.N * L.wo.row_bytes : 0) +
-                                    (L.w_gate.data ? (uint64_t)L.w_gate.N * L.w_gate.row_bytes : 0) +
-                                    (L.w_up.data ? (uint64_t)L.w_up.N * L.w_up.row_bytes : 0) +
-                                    (L.w_down.data ? (uint64_t)L.w_down.N * L.w_down.row_bytes : 0);
+                const uint64_t lw = layer_weight_bytes(L);
                 prefix_w[l + 1] = prefix_w[l] + lw;
                 if (prefix_w[l + 1] <= vk->remaining_bytes()) max_w_layers = l + 1;
             }
@@ -2893,13 +5600,8 @@ private:
                 const uint64_t headroom = vk->remaining_bytes() - need_w - (4ull << 20);
                 for (auto cand : candidates) {
                     const uint64_t one_tok_one_buf = warpgrid::vulkan::kv_token_bytes(cand, kvd);
-                    const uint64_t kv_cap_budget = std::min<uint64_t>(
-                        headroom,
-                        (cand == warpgrid::vulkan::VkKvFmt::Q4)
-                            ? ((vk->budget_bytes() * 2ull) / 5ull)
-                            : (cand == warpgrid::vulkan::VkKvFmt::Q8)
-                                  ? (vk->budget_bytes() / 3ull)
-                                  : (vk->budget_bytes() / 4ull));
+                    const uint64_t kv_cap_budget =
+                        vkb::resident_kv_budget(cand, vk->shares_host_ram(), vk->budget_bytes(), headroom, need_w);
                     const uint64_t kv_one_bytes = (uint64_t)req_max_seq * one_tok_one_buf;
                     const uint64_t total_kv_bytes = (uint64_t)keep_layers * 2ull * kv_one_bytes;
                     if (kv_one_bytes <= vk->device_info().max_storage_buffer_range && total_kv_bytes <= kv_cap_budget) {
@@ -2940,13 +5642,7 @@ private:
             VkLayerIds& id = vk_ids_[l];
             // Check if keeping KV headroom for already-resident layers + this layer fits.
             const bool want_res = (kv_per_layer > 0 && !L.is_moe && (l == 0 || kv_reserved == l * kv_per_layer));
-            const uint64_t layer_w_est = (L.wq.data ? (uint64_t)L.wq.N * L.wq.row_bytes : 0) +
-                                         (L.wk.data ? (uint64_t)L.wk.N * L.wk.row_bytes : 0) +
-                                         (L.wv.data ? (uint64_t)L.wv.N * L.wv.row_bytes : 0) +
-                                         (L.wo.data ? (uint64_t)L.wo.N * L.wo.row_bytes : 0) +
-                                         (L.w_gate.data ? (uint64_t)L.w_gate.N * L.w_gate.row_bytes : 0) +
-                                         (L.w_up.data ? (uint64_t)L.w_up.N * L.w_up.row_bytes : 0) +
-                                         (L.w_down.data ? (uint64_t)L.w_down.N * L.w_down.row_bytes : 0);
+            const uint64_t layer_w_est = layer_weight_bytes(L);
             if (want_res && vk->remaining_bytes() >= layer_w_est + kv_reserved + kv_per_layer + (1ull << 20)) {
                 id.q = up(L.wq); id.k = up(L.wk); id.v = up(L.wv); id.o = up(L.wo);
                 id.gate = up(L.w_gate); id.up = up(L.w_up); id.down = up(L.w_down);
@@ -2961,10 +5657,45 @@ private:
                 break;
             }
         }
-        // Upload LM head only if it fits while preserving reserved GPU KV headroom.
         const uint64_t head_est = output.data ? (uint64_t)output.N * output.row_bytes : 0;
         if (vk->remaining_bytes() >= head_est + kv_reserved + (1ull << 20)) {
             vk_out_ = up(output);
+        }
+        int vk_moe_experts = 0;
+        int vk_moe_total = 0;
+        if (cfg.expert_count > 0 && kv_reserved == 0) {
+            for (size_t l = 0; l < layers.size(); ++l) {
+                const GenericLayer& L = layers[l];
+                if (!L.is_moe || L.exp_gate.empty()) continue;
+                VkLayerIds& id = vk_ids_[l];
+                const int E = (int)L.exp_gate.size();
+                id.exp_gate.assign((size_t)E, -1);
+                id.exp_up.assign((size_t)E, -1);
+                id.exp_down.assign((size_t)E, -1);
+                vk_moe_total += E;
+                for (int e = 0; e < E; ++e) {
+                    if (!L.exp_gate[(size_t)e].data || !L.exp_up[(size_t)e].data || !L.exp_down[(size_t)e].data) continue;
+                    const uint64_t eb = (uint64_t)L.exp_gate[(size_t)e].N * L.exp_gate[(size_t)e].row_bytes +
+                                        (uint64_t)L.exp_up[(size_t)e].N * L.exp_up[(size_t)e].row_bytes +
+                                        (uint64_t)L.exp_down[(size_t)e].N * L.exp_down[(size_t)e].row_bytes;
+                    if (vk->remaining_bytes() < eb + (32ull << 20)) break;
+                    const int ig = up(L.exp_gate[(size_t)e]);
+                    const int iu = up(L.exp_up[(size_t)e]);
+                    const int idn = up(L.exp_down[(size_t)e]);
+                    if (ig >= 0 && iu >= 0 && idn >= 0) {
+                        id.exp_gate[(size_t)e] = ig;
+                        id.exp_up[(size_t)e] = iu;
+                        id.exp_down[(size_t)e] = idn;
+                        ++vk_moe_experts;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if (!quiet && vk_moe_total > 0) {
+                fprintf(stderr, "[generic-vulkan] MoE experts offloaded to GPU: %d/%d (%.2f GiB alloc)\n",
+                        vk_moe_experts, vk_moe_total, (double)vk->allocated_bytes() / (1024.0 * 1024.0 * 1024.0));
+            }
         }
         // Set up full-layer GPU residency (1 submit/token, zero intermediate CPU round-trips) for dense prefix layers.
         int n_res = 0;
@@ -3031,6 +5762,9 @@ private:
         plugin_out_ = -1;
         plugin_.reset();
         if (plugin_path.empty()) return;
+        if (is_fitq_) {
+            throw std::runtime_error("generic engine: --plugin GGUF offload is not supported for FITQ checkpoints");
+        }
         auto pl = std::make_unique<AcceleratorPlugin>();
         pl->load(plugin_path, plugin_config, host_env);
         auto up_if = [&](const GgufMatrix& m, int vk_id) -> int {
@@ -3060,6 +5794,46 @@ private:
         }
     }
 
+    void init_metal(uint64_t host_env) {
+        mtl_.reset();
+        if (is_fitq_ || !use_metal) return;
+        const char* env = std::getenv("WARPGRID_GGUF_METAL");
+        if (env && std::strcmp(env, "0") == 0) return;
+        const char* min_t_env = std::getenv("WARPGRID_GGUF_METAL_MIN_T");
+        mtl_min_t_ = (min_t_env && std::atoi(min_t_env) > 0) ? std::atoi(min_t_env) : 32;
+        auto m = create_metal_gguf_backend();
+        if (!m || !m->ready()) return;
+        bool attached = false;
+        if (gguf.is_open() && gguf.raw_data() && gguf.file_size() > 0) {
+            attached = m->attach_host_mapping(gguf.raw_data(), gguf.file_size());
+        }
+        const uint64_t copy_cap = attached ? 0ull : (host_env / 4ull);
+        m->set_copy_budget(static_cast<size_t>(std::min<uint64_t>(copy_cap, std::numeric_limits<size_t>::max())));
+        auto reg = [&](GgufMatrix& w) {
+            w.mtl_id = (w.data && !w.fitq) ? m->register_matrix(w.type, w.data, w.K, w.N) : -1;
+        };
+        for (auto& L : layers) {
+            reg(L.wq);
+            reg(L.wk);
+            reg(L.wv);
+            reg(L.wo);
+            reg(L.w_gate);
+            reg(L.w_up);
+            reg(L.w_down);
+            reg(L.ffn_gate_inp);
+            reg(L.inp_gate);
+            reg(L.ple_proj);
+        }
+        reg(output);
+        if (m->registered_matrices() > 0) {
+            if (!quiet) {
+                fprintf(stderr, "[generic-metal] %s | offloaded=%zu matrices (zero-copy=%zu)\n",
+                        m->device_name().c_str(), m->registered_matrices(), m->zero_copy_matrices());
+            }
+            mtl_ = std::move(m);
+        }
+    }
+
     // y = W x for T tokens: on the Vulkan device(s) when W is resident there (vk_id >= 0),
     // else on the optional C99 Accelerator/NPU plugin when enabled for this T, else the CPU matmul.
     void project(const GgufMatrix& W, int vk_id, const float* x, int T, float* y, const std::vector<float>* bias = nullptr,
@@ -3075,6 +5849,9 @@ private:
         }
 #endif
         (void)vk_id;
+        if (mtl_ && W.mtl_id >= 0 && T >= mtl_min_t_) {
+            if (mtl_->matmul(W.mtl_id, x, T, y, bias)) return;
+        }
         if (plugin_ && plugin_id >= 0 && plugin_->should_offload(T)) {
             if (plugin_->matmul(plugin_id, x, T, y, bias)) return;
         }
@@ -3093,6 +5870,17 @@ private:
             return;
         }
 #endif
+        if (mtl_ && n > 0 && n <= 8) {
+            int mids[8];
+            bool all_mtl = true;
+            for (int i = 0; i < n; ++i) {
+                mids[i] = W[i]->mtl_id;
+                if (mids[i] < 0) all_mtl = false;
+            }
+            if (all_mtl && T >= mtl_min_t_) {
+                if (mtl_->matmul_group(mids, n, x, T, y, bias)) return;
+            }
+        }
         bool q8 = false;
         for (int i = 0; i < n; ++i) {
             const bool on_plugin = (plugin_ && plugin_id && plugin_id[i] >= 0 && plugin_->should_offload(T));
@@ -3104,25 +5892,26 @@ private:
         }
     }
 
-    void store_kv_row(const float* src, uint8_t* dst, int kv, int pos) const {
-        gguf::quantize_row(kv_row_type_at(kv, pos), src, dst, kv_dim_eff_);
+    void store_kv_row(const float* src, uint8_t* dst, int kv, int pos, int layer = -1) const {
+        const int dim = (layer >= 0 && (size_t)layer < layer_kv_dim_.size()) ? layer_kv_dim_[(size_t)layer] : kv_dim_eff_;
+        gguf::quantize_row(kv_row_type_at(kv, pos, layer), src, dst, dim);
     }
 
-    void dequant_kv_row(const uint8_t* src, float* dst, int kv, int pos) const {
-        const uint32_t type = kv_row_type_at(kv, pos);
+    void dequant_kv_row(const uint8_t* src, float* dst, int kv, int pos, int layer = -1) const {
+        const int dim = (layer >= 0 && (size_t)layer < layer_kv_dim_.size()) ? layer_kv_dim_[(size_t)layer] : kv_dim_eff_;
+        const uint32_t type = kv_row_type_at(kv, pos, layer);
 #if WG_GGUF_AVX2 && defined(__F16C__)
         if (type == gguf::GGML_F16) {
             int i = 0;
-            for (; i + 8 <= kv_dim_eff_; i += 8)
+            for (; i + 8 <= dim; i += 8)
                 _mm256_storeu_ps(dst + i, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 2 * i))));
-            for (; i < kv_dim_eff_; ++i) dst[i] = gguf::rd_f16(src + 2 * i);
+            for (; i < dim; ++i) dst[i] = gguf::rd_f16(src + 2 * i);
             return;
         }
 #endif
-        gguf::dequant_row(type, src, dst, kv_dim_eff_);
+        gguf::dequant_row(type, src, dst, dim);
     }
 
-    // ---- attention over the KV cache for every (token, kv-head, split) ----
     bool layer_is_sliding(int layer) const {
         if (cfg.sliding_window_size <= 0) return false;
         if (!cfg.sliding_window_layers.empty()) {
@@ -3133,24 +5922,25 @@ private:
         return true;
     }
 
-    float effective_attn_scale() const {
+    float effective_attn_scale(int hd) const {
         if (cfg.attn_scale > 0.0f) return cfg.attn_scale;
         if (cfg.query_pre_attn_scalar > 0.0f) return 1.0f / std::sqrt(cfg.query_pre_attn_scalar);
         if (cfg.arch == "gemma4") return 1.0f;
         if (cfg.arch == "gemma3" && cfg.hidden_size >= 5376 && cfg.num_heads > 0) {
             return 1.0f / std::sqrt((float)(cfg.hidden_size / cfg.num_heads));
         }
-        return 1.0f / std::sqrt((float)cfg.head_dim);
+        return 1.0f / std::sqrt((float)hd);
     }
 
     void attention(int layer, const int32_t* slots, const int32_t* pos, int T, int t_off = 0) {
-        const int Hq = cfg.num_heads, Hkv = cfg.num_kv_heads, hd = cfg.head_dim, G = Hq / Hkv;
-        const float scale = effective_attn_scale();
+        const GenericLayer& L = layers[(size_t)layer];
+        const int Hq = cfg.num_heads, Hkv = L.num_kv_heads, hd = L.head_dim, G = Hq / Hkv;
+        const float scale = effective_attn_scale(hd);
         const float softcap = cfg.attn_logit_softcap;
         const float inv_softcap = softcap > 0.0f ? (1.0f / softcap) : 0.0f;
         CpuThreadPool& active_pool = (T == 1 && use_decode_pool_) ? decode_pool_ : pool_;
         const int nthr = active_pool.size();
-        const int window = layer_is_sliding(layer) ? cfg.sliding_window_size : 0;
+        const int window = L.sliding_window;
         auto first_key = [window](int p) { return window > 0 ? std::max(0, p + 1 - window) : 0; };
         int max_len = 0;
         for (int t = 0; t < T; ++t) max_len = std::max(max_len, pos[t] + 1 - first_key(pos[t]));
@@ -3187,9 +5977,10 @@ private:
             float* mm = ml.data();
             float* ll = ml.data() + G;
             for (int g = 0; g < G; ++g) mm[g] = -std::numeric_limits<float>::infinity();
+            const int kv_layer = L.kv_source;
             for (int j = 0; j < n; ++j) {
-                const uint8_t* krow = kv_row(slot, layer, 0, j0 + j, kvh);
-                const uint32_t ktype = kv_row_type_at(0, j0 + j);
+                const uint8_t* krow = kv_row(slot, kv_layer, 0, j0 + j, kvh);
+                const uint32_t ktype = kv_row_type_at(0, j0 + j, kv_layer);
                 for (int g = 0; g < G; ++g) {
                     float s = gguf::vec_dot(ktype, krow, qbase + (size_t)g * hd, hd) * scale;
                     if (softcap > 0.0f) s = softcap * std::tanh(s * inv_softcap);
@@ -3212,7 +6003,7 @@ private:
                 ll[g] = (float)l;
             }
             for (int j = 0; j < n; ++j) {
-                dequant_kv_row(kv_row(slot, layer, 1, j0 + j, kvh), vrow.data(), 1, j0 + j);
+                dequant_kv_row(kv_row(slot, kv_layer, 1, j0 + j, kvh), vrow.data(), 1, j0 + j, kv_layer);
                 for (int g = 0; g < G; ++g) {
                     float p = sc[(size_t)g * n + j];
                     out = part ? part + (size_t)g * (hd + 2) + 2 : att_out + (size_t)g * hd;
@@ -3489,19 +6280,33 @@ private:
         }
     }
 
-    // ---- routed MoE FFN (x += sum_{k in topK} w_k * Expert_k(xn) [+ SharedExpert(xn)]) ----
-    void forward_moe_ffn(const GenericLayer& L, int T) {
+    void forward_moe_ffn(int layer_idx, const GenericLayer& L, int T) {
         const int D = cfg.hidden_size, E = cfg.expert_count, K = cfg.expert_used_count, Ie = cfg.expert_ffn_length;
+        const bool gemma4_moe = cfg.is_gemma4;
         std::vector<float> router_logits((size_t)T * E);
-        matmul(L.ffn_gate_inp, xn_.data(), T, router_logits.data(), L.ffn_gate_inp_b.empty() ? nullptr : &L.ffn_gate_inp_b);
+        if (gemma4_moe) {
+            std::vector<float> router_in((size_t)T * D);
+            const float inv_sqrt_d = 1.0f / std::sqrt((float)D);
+            for (int t = 0; t < T; ++t) {
+                float* rt = router_in.data() + (size_t)t * D;
+                rms_norm_no_weight_row(x_.data() + (size_t)t * D, rt, D, cfg.rms_eps);
+                if (!L.ffn_gate_inp_s.empty()) {
+                    for (int d = 0; d < D; ++d) rt[d] *= inv_sqrt_d * L.ffn_gate_inp_s[(size_t)d];
+                } else {
+                    for (int d = 0; d < D; ++d) rt[d] *= inv_sqrt_d;
+                }
+            }
+            matmul(L.ffn_gate_inp, router_in.data(), T, router_logits.data());
+        } else {
+            matmul(L.ffn_gate_inp, xn_.data(), T, router_logits.data(), L.ffn_gate_inp_b.empty() ? nullptr : &L.ffn_gate_inp_b);
+        }
 
-        // Select top-K experts per token and group tokens by expert for batched matmul.
         std::vector<std::vector<std::pair<int, float>>> exp_tokens((size_t)E);
         std::vector<float> probs((size_t)E);
         std::vector<int> idx((size_t)E);
         for (int t = 0; t < T; ++t) {
             const float* rl = router_logits.data() + (size_t)t * E;
-            if (cfg.expert_gating_func == 2) {
+            if (cfg.expert_gating_func == 2 && !gemma4_moe) {
                 for (int e = 0; e < E; ++e) probs[(size_t)e] = 1.0f / (1.0f + std::exp(-rl[e]));
             } else {
                 float mx = rl[0];
@@ -3517,9 +6322,6 @@ private:
             const int n_grp = cfg.expert_group_count;
             const int topk_grp = cfg.expert_group_used_count;
             if (n_grp > 1 && topk_grp > 0 && topk_grp < n_grp && E % n_grp == 0) {
-                // DeepSeek-V3 group-limited / noaux_tc routing:
-                // 1) score each group by sum of its top-2 expert scores (or top-1 if group size == 1)
-                // 2) pick top `topk_grp` groups, then select top-K experts strictly inside those groups.
                 const int eg = E / n_grp;
                 std::vector<std::pair<float, int>> gscores((size_t)n_grp);
                 for (int g = 0; g < n_grp; ++g) {
@@ -3556,21 +6358,201 @@ private:
                 });
             }
             double wsum = 0.0;
-            for (int k = 0; k < K; ++k) wsum += probs[(size_t)idx[(size_t)k]];
-            const float norm = (cfg.expert_weights_norm && wsum > 0.0) ? (float)(1.0 / wsum) : 1.0f;
+            for (int k = 0; k < K; ++k) {
+                wsum += probs[(size_t)idx[(size_t)k]];
+                if ((size_t)layer_idx < expert_hit_counts_.size() &&
+                    (size_t)idx[(size_t)k] < expert_hit_counts_[(size_t)layer_idx].size()) {
+                    ++expert_hit_counts_[(size_t)layer_idx][(size_t)idx[(size_t)k]];
+                }
+            }
+            const double denom = gemma4_moe ? std::max(wsum, 6.103515625e-5) : wsum;
+            const float norm = (cfg.expert_weights_norm && denom > 0.0) ? (float)(1.0 / denom) : 1.0f;
             for (int k = 0; k < K; ++k) {
                 int e = idx[(size_t)k];
                 float w = probs[(size_t)e] * norm * cfg.expert_weights_scale;
+                if (!L.ffn_down_exps_s.empty()) w *= L.ffn_down_exps_s[(size_t)e];
                 exp_tokens[(size_t)e].push_back({t, w});
             }
         }
 
-        const bool has_post_norm = !L.post_ffn_norm.empty();
-        float* moe_acc = has_post_norm ? tmp_d_.data() : x_.data();
-        if (has_post_norm) std::fill(moe_acc, moe_acc + (size_t)T * D, 0.0f);
+        std::vector<float> moe_in;
+        const float* exp_src = xn_.data();
+        if (gemma4_moe && !L.pre_ffw_norm_2.empty()) {
+            moe_in.resize((size_t)T * D);
+            for (int t = 0; t < T; ++t) {
+                rms_norm_row(x_.data() + (size_t)t * D, L.pre_ffw_norm_2.data(), moe_in.data() + (size_t)t * D, D, cfg.rms_eps, cfg.rms_weight_offset);
+            }
+            exp_src = moe_in.data();
+        }
+
+        const bool has_post_norm = !gemma4_moe && !L.post_ffw_norm.empty();
+        std::vector<float> moe_acc;
+        if (gemma4_moe) moe_acc.assign((size_t)T * D, 0.0f);
+        if (has_post_norm) std::fill(tmp_d_.data(), tmp_d_.data() + (size_t)T * D, 0.0f);
+        float* non_g4_acc = has_post_norm ? tmp_d_.data() : x_.data();
+
+        bool ran_fast_t1 = false;
+        bool vk_ran_mlp = false;
+        std::vector<float> mlp_out_vk;
+#ifdef WARPGRID_VULKAN
+        if (vk_ && T == 1 && (size_t)layer_idx < vk_ids_.size()) {
+            const VkLayerIds& vid = vk_ids_[(size_t)layer_idx];
+            std::vector<int> vk_g, vk_u, vk_d, cpu_e;
+            std::vector<float> vk_w, cpu_w;
+            for (int e = 0; e < E; ++e) {
+                if (exp_tokens[(size_t)e].empty()) continue;
+                const float w = exp_tokens[(size_t)e][0].second;
+                if ((size_t)e < vid.exp_gate.size() && vid.exp_gate[(size_t)e] >= 0 &&
+                    vid.exp_up[(size_t)e] >= 0 && vid.exp_down[(size_t)e] >= 0) {
+                    vk_g.push_back(vid.exp_gate[(size_t)e]);
+                    vk_u.push_back(vid.exp_up[(size_t)e]);
+                    vk_d.push_back(vid.exp_down[(size_t)e]);
+                    vk_w.push_back(w);
+                } else {
+                    cpu_e.push_back(e);
+                    cpu_w.push_back(w);
+                }
+            }
+            const bool do_vk_mlp = gemma4_moe && L.w_gate.data && vid.gate >= 0 && vid.up >= 0 && vid.down >= 0;
+            if (!vk_g.empty() || do_vk_mlp) {
+                if (do_vk_mlp) mlp_out_vk.assign((size_t)D, 0.0f);
+                float* acc_base = gemma4_moe ? moe_acc.data() : non_g4_acc;
+                std::vector<float> cpu_acc;
+                auto run_cpu_overlap = [&]() {
+                    if (cpu_e.empty()) return;
+                    cpu_acc.assign((size_t)D, 0.0f);
+                    std::vector<float> cg((size_t)Ie), cu((size_t)Ie), co((size_t)D);
+                    quantize_act(exp_src, 1, D, actq_);
+                    for (size_t ci = 0; ci < cpu_e.size(); ++ci) {
+                        const int e = cpu_e[ci];
+                        GgufMatrix mg = L.exp_gate[(size_t)e];
+                        GgufMatrix mu = L.exp_up[(size_t)e];
+                        GgufMatrix md = L.exp_down[(size_t)e];
+                        if (!mg.data && (size_t)e < L.cold_locs.size() && L.cold_locs[(size_t)e].is_cold()) {
+                            if (!cold_moe_cache_.fetch(gguf, layer_idx, e, L.cold_locs[(size_t)e], mg, mu, md)) {
+                                throw std::runtime_error("GenericTransformerModel: cold-MoE pread failed for layer " +
+                                                         std::to_string(layer_idx) + " expert " + std::to_string(e));
+                            }
+                        }
+                        const bool q8 = uses_q8(mg) || uses_q8(mu);
+                        matmul(mg, exp_src, 1, cg.data(), nullptr, q8 ? &actq_ : nullptr);
+                        matmul(mu, exp_src, 1, cu.data(), nullptr, q8 ? &actq_ : nullptr);
+                        if (gemma4_moe || cfg.use_geglu) {
+                            for (int i = 0; i < Ie; ++i) cg[(size_t)i] = gelu_tanh_f32(cg[(size_t)i]) * cu[(size_t)i];
+                        } else {
+                            for (int i = 0; i < Ie; ++i) {
+                                float gv = cg[(size_t)i];
+                                cg[(size_t)i] = gv / (1.0f + std::exp(-gv)) * cu[(size_t)i];
+                            }
+                        }
+                        matmul(md, cg.data(), 1, co.data());
+                        const float w = cpu_w[ci];
+                        for (int d = 0; d < D; ++d) cpu_acc[(size_t)d] += w * co[(size_t)d];
+                    }
+                };
+                vk_->moe_fused_t1(
+                    exp_src, D, Ie,
+                    vk_g.data(), vk_u.data(), vk_d.data(), vk_w.data(), (int)vk_g.size(), gemma4_moe || cfg.use_geglu,
+                    acc_base,
+                    do_vk_mlp ? xn_.data() : nullptr, do_vk_mlp ? cfg.intermediate_size : 0,
+                    do_vk_mlp ? vid.gate : -1, do_vk_mlp ? vid.up : -1, do_vk_mlp ? vid.down : -1,
+                    do_vk_mlp ? mlp_out_vk.data() : nullptr,
+                    run_cpu_overlap);
+                if (!cpu_acc.empty()) {
+                    for (int d = 0; d < D; ++d) acc_base[d] += cpu_acc[(size_t)d];
+                }
+                ran_fast_t1 = true;
+                vk_ran_mlp = do_vk_mlp;
+            }
+        }
+#endif
+        if (!ran_fast_t1 && T == 1) {
+            std::vector<int> act_e;
+            std::vector<float> act_w;
+            act_e.reserve((size_t)K);
+            act_w.reserve((size_t)K);
+            for (int e = 0; e < E; ++e) {
+                if (!exp_tokens[(size_t)e].empty()) {
+                    act_e.push_back(e);
+                    act_w.push_back(exp_tokens[(size_t)e][0].second);
+                }
+            }
+            const int Ke = (int)act_e.size();
+            bool can_parallel_cold = true;
+            int n_cold_active = 0;
+            for (int k = 0; k < Ke; ++k) {
+                const int e = act_e[(size_t)k];
+                if (!L.exp_gate[(size_t)e].data) ++n_cold_active;
+            }
+            if (n_cold_active > 0 && cold_moe_cache_.max_slots() < (size_t)Ke) can_parallel_cold = false;
+            if (Ke > 0 && can_parallel_cold) {
+                std::vector<GgufMatrix> mgs((size_t)Ke), mus((size_t)Ke), mds((size_t)Ke);
+                bool all_q8 = true;
+                for (int k = 0; k < Ke; ++k) {
+                    const int e = act_e[(size_t)k];
+                    mgs[(size_t)k] = L.exp_gate[(size_t)e];
+                    mus[(size_t)k] = L.exp_up[(size_t)e];
+                    mds[(size_t)k] = L.exp_down[(size_t)e];
+                    if (!mgs[(size_t)k].data && (size_t)e < L.cold_locs.size() && L.cold_locs[(size_t)e].is_cold()) {
+                        if (!cold_moe_cache_.fetch(gguf, layer_idx, e, L.cold_locs[(size_t)e],
+                                                   mgs[(size_t)k], mus[(size_t)k], mds[(size_t)k])) {
+                            throw std::runtime_error("GenericTransformerModel: cold-MoE pread failed for layer " +
+                                                     std::to_string(layer_idx) + " expert " + std::to_string(e));
+                        }
+                    }
+                    all_q8 = all_q8 && uses_q8(mgs[(size_t)k]) && uses_q8(mus[(size_t)k]) && uses_q8(mds[(size_t)k]);
+                }
+                if (all_q8) {
+                    CpuThreadPool& active_pool = use_decode_pool_ ? decode_pool_ : pool_;
+                    const int nthr = active_pool.size();
+                    quantize_act(exp_src, 1, D, actq_);
+                    const gguf::Q8ActRow xrow = actq_.row(0);
+                    std::vector<float> act_all((size_t)Ke * (size_t)Ie);
+                    const int rchunk = std::max(16, (Ie + std::max(1, nthr * 2 / Ke) - 1) / std::max(1, nthr * 2 / Ke));
+                    const int rchunks_per_exp = (Ie + rchunk - 1) / rchunk;
+                    active_pool.run(Ke * rchunks_per_exp, [&](int task, int) {
+                        const int k = task / rchunks_per_exp;
+                        const int n0 = (task % rchunks_per_exp) * rchunk;
+                        const int n1 = std::min(Ie, n0 + rchunk);
+                        const GgufMatrix& mg = mgs[(size_t)k];
+                        const GgufMatrix& mu = mus[(size_t)k];
+                        const gguf::Q8DotFn fn_g = gguf::q8_dot_fn(mg.type, 1);
+                        const gguf::Q8DotFn fn_u = gguf::q8_dot_fn(mu.type, 1);
+                        float* dst = act_all.data() + (size_t)k * (size_t)Ie;
+                        for (int n = n0; n < n1; ++n) {
+                            float gv = 0.0f, uv = 0.0f;
+                            fn_g(mg.row(n), &xrow, D, &gv);
+                            fn_u(mu.row(n), &xrow, D, &uv);
+                            dst[n] = (gemma4_moe || cfg.use_geglu) ? (gelu_tanh_f32(gv) * uv) : (gv / (1.0f + std::exp(-gv)) * uv);
+                        }
+                    });
+                    quantize_act(act_all.data(), Ke, Ie, actq_tmp_);
+                    float* acc_base = gemma4_moe ? moe_acc.data() : non_g4_acc;
+                    const int dchunk = std::max(16, (D + nthr * 4 - 1) / (nthr * 4));
+                    const int dtasks = (D + dchunk - 1) / dchunk;
+                    active_pool.run(dtasks, [&](int task, int) {
+                        const int d0 = task * dchunk;
+                        const int d1 = std::min(D, d0 + dchunk);
+                        for (int d = d0; d < d1; ++d) {
+                            float acc = 0.0f;
+                            for (int k = 0; k < Ke; ++k) {
+                                const GgufMatrix& md = mds[(size_t)k];
+                                const gguf::Q8DotFn fn_d = gguf::q8_dot_fn(md.type, 1);
+                                const gguf::Q8ActRow arow = actq_tmp_.row(k);
+                                float dv = 0.0f;
+                                fn_d(md.row(d), &arow, Ie, &dv);
+                                acc += act_w[(size_t)k] * dv;
+                            }
+                            acc_base[d] += acc;
+                        }
+                    });
+                    ran_fast_t1 = true;
+                }
+            }
+        }
 
         std::vector<float> ex_in, ex_g, ex_u, ex_out;
-        for (int e = 0; e < E; ++e) {
+        for (int e = 0; !ran_fast_t1 && e < E; ++e) {
             const auto& list = exp_tokens[(size_t)e];
             if (list.empty()) continue;
             const int Te = (int)list.size();
@@ -3579,25 +6561,110 @@ private:
             ex_u.resize((size_t)Te * Ie);
             ex_out.resize((size_t)Te * D);
             for (int i = 0; i < Te; ++i) {
-                std::memcpy(ex_in.data() + (size_t)i * D, xn_.data() + (size_t)list[(size_t)i].first * D, (size_t)D * 4);
+                std::memcpy(ex_in.data() + (size_t)i * D, exp_src + (size_t)list[(size_t)i].first * D, (size_t)D * 4);
             }
-            const bool q8 = uses_q8(L.exp_gate[(size_t)e]) || uses_q8(L.exp_up[(size_t)e]);
-            if (q8) quantize_act(ex_in.data(), Te, D, actq_);
-            matmul(L.exp_gate[(size_t)e], ex_in.data(), Te, ex_g.data(), nullptr, q8 ? &actq_ : nullptr);
-            matmul(L.exp_up[(size_t)e], ex_in.data(), Te, ex_u.data(), nullptr, q8 ? &actq_ : nullptr);
-            for (size_t i = 0; i < (size_t)Te * Ie; ++i) {
-                ex_g[i] = ffn_gate_act(ex_g[i], cfg.use_geglu) * ex_u[i];
+            GgufMatrix mg = L.exp_gate[(size_t)e];
+            GgufMatrix mu = L.exp_up[(size_t)e];
+            GgufMatrix md = L.exp_down[(size_t)e];
+            if (!mg.data && (size_t)e < L.cold_locs.size() && L.cold_locs[(size_t)e].is_cold()) {
+                if (!cold_moe_cache_.fetch(gguf, layer_idx, e, L.cold_locs[(size_t)e], mg, mu, md)) {
+                    throw std::runtime_error("GenericTransformerModel: cold-MoE pread failed for layer " +
+                                             std::to_string(layer_idx) + " expert " + std::to_string(e));
+                }
             }
-            matmul(L.exp_down[(size_t)e], ex_g.data(), Te, ex_out.data());
+            int vg_id = -1, vu_id = -1, vd_id = -1;
+#ifdef WARPGRID_VULKAN
+            if (vk_ && Te >= 8 && (size_t)layer_idx < vk_ids_.size()) {
+                const VkLayerIds& vid = vk_ids_[(size_t)layer_idx];
+                if ((size_t)e < vid.exp_gate.size() && vid.exp_gate[(size_t)e] >= 0 &&
+                    vid.exp_up[(size_t)e] >= 0 && vid.exp_down[(size_t)e] >= 0) {
+                    vg_id = vid.exp_gate[(size_t)e];
+                    vu_id = vid.exp_up[(size_t)e];
+                    vd_id = vid.exp_down[(size_t)e];
+                }
+            }
+#endif
+            if (vg_id >= 0) {
+                const GgufMatrix* W[2] = {&mg, &mu};
+                const int ids[2] = {vg_id, vu_id};
+                float* ys[2] = {ex_g.data(), ex_u.data()};
+                const std::vector<float>* bs[2] = {nullptr, nullptr};
+                project_group(2, W, ids, ex_in.data(), Te, D, ys, bs);
+            } else {
+                const bool q8 = uses_q8(mg) || uses_q8(mu);
+                if (q8) quantize_act(ex_in.data(), Te, D, actq_);
+                matmul(mg, ex_in.data(), Te, ex_g.data(), nullptr, q8 ? &actq_ : nullptr);
+                matmul(mu, ex_in.data(), Te, ex_u.data(), nullptr, q8 ? &actq_ : nullptr);
+            }
+            if (gemma4_moe) {
+                for (size_t i = 0; i < (size_t)Te * Ie; ++i) {
+                    ex_g[i] = gelu_tanh_f32(ex_g[i]) * ex_u[i];
+                }
+            } else {
+                for (size_t i = 0; i < (size_t)Te * Ie; ++i) {
+                    float gv = ex_g[i];
+                    ex_g[i] = gv / (1.0f + std::exp(-gv)) * ex_u[i];
+                }
+            }
+            if (vd_id >= 0) {
+                project(md, vd_id, ex_g.data(), Te, ex_out.data());
+            } else {
+                matmul(md, ex_g.data(), Te, ex_out.data());
+            }
+            float* acc_base = gemma4_moe ? moe_acc.data() : non_g4_acc;
             for (int i = 0; i < Te; ++i) {
                 const int tok_i = list[(size_t)i].first;
                 const float w = list[(size_t)i].second;
-                float* dst = moe_acc + (size_t)tok_i * D;
+                float* dst = acc_base + (size_t)tok_i * D;
                 const float* src = ex_out.data() + (size_t)i * D;
                 for (int d = 0; d < D; ++d) dst[d] += w * src[d];
             }
         }
 
+        if (gemma4_moe) {
+            if (!L.post_ffw_norm_2.empty()) {
+                for (int t = 0; t < T; ++t) {
+                    float* row = moe_acc.data() + (size_t)t * D;
+                    rms_norm_row(row, L.post_ffw_norm_2.data(), row, D, cfg.rms_eps);
+                }
+            }
+            std::vector<float> mlp_out((size_t)T * D, 0.0f);
+            if (vk_ran_mlp) {
+                mlp_out = std::move(mlp_out_vk);
+                if (!L.post_ffw_norm_1.empty()) {
+                    rms_norm_row(mlp_out.data(), L.post_ffw_norm_1.data(), mlp_out.data(), D, cfg.rms_eps);
+                }
+            } else if (L.w_gate.data) {
+                const int I = cfg.intermediate_size;
+                const VkLayerIds& vid = vk_ids_[(size_t)layer_idx];
+                const VkLayerIds& pid = plugin_ids_[(size_t)layer_idx];
+                const GgufMatrix* W[2] = {&L.w_gate, &L.w_up};
+                const int ids[2] = {vid.gate, vid.up};
+                const int pids[2] = {pid.gate, pid.up};
+                float* ys[2] = {gate_.data(), up_.data()};
+                const std::vector<float>* bs[2] = {nullptr, nullptr};
+                project_group(2, W, ids, xn_.data(), T, D, ys, bs, pids);
+                for (size_t i = 0; i < (size_t)T * I; ++i) {
+                    gate_[i] = gelu_tanh_f32(gate_[i]) * up_[i];
+                }
+                project(L.w_down, vid.down, gate_.data(), T, mlp_out.data(), nullptr, nullptr, pid.down);
+                if (!L.post_ffw_norm_1.empty()) {
+                    for (int t = 0; t < T; ++t) {
+                        float* row = mlp_out.data() + (size_t)t * D;
+                        rms_norm_row(row, L.post_ffw_norm_1.data(), row, D, cfg.rms_eps);
+                    }
+                }
+            }
+            for (size_t i = 0; i < (size_t)T * D; ++i) moe_acc[i] += mlp_out[i];
+            if (!L.post_ffw_norm.empty()) {
+                for (int t = 0; t < T; ++t) {
+                    float* row = moe_acc.data() + (size_t)t * D;
+                    rms_norm_row(row, L.post_ffw_norm.data(), row, D, cfg.rms_eps);
+                }
+            }
+            for (size_t i = 0; i < (size_t)T * D; ++i) x_[i] += moe_acc[i];
+            return;
+        }
         if (L.sh_gate.data) {
             const int Ish = (int)L.sh_gate.N;
             ex_g.resize((size_t)T * Ish);
@@ -3617,7 +6684,7 @@ private:
                 for (int t = 0; t < T; ++t) sh_scale[(size_t)t] = 1.0f / (1.0f + std::exp(-sh_scale[(size_t)t]));
             }
             for (int t = 0; t < T; ++t) {
-                float* dst = moe_acc + (size_t)t * D;
+                float* dst = non_g4_acc + (size_t)t * D;
                 const float* src = ex_out.data() + (size_t)t * D;
                 const float sc = sh_scale[(size_t)t];
                 for (int d = 0; d < D; ++d) dst[d] += sc * src[d];
@@ -3625,31 +6692,60 @@ private:
         }
         if (has_post_norm) {
             for (int t = 0; t < T; ++t) {
-                rms_norm_row(tmp_d_.data() + (size_t)t * D, L.post_ffn_norm.data(),
+                rms_norm_row(tmp_d_.data() + (size_t)t * D, L.post_ffw_norm.data(),
                              tmp_d_.data() + (size_t)t * D, D, cfg.rms_eps, cfg.rms_weight_offset);
             }
             for (size_t i = 0; i < (size_t)T * D; ++i) x_[i] += tmp_d_[i];
         }
     }
 
-    // ---- full forward for T tokens with per-token (slot, pos); logits for the listed rows ----
     void forward_core(const int32_t* toks, const int32_t* slots, const int32_t* pos, int T, const int* logit_rows, int n_logits) {
+        forward_core_range(toks, nullptr, slots, pos, T, logit_rows, n_logits, 0, cfg.num_layers - 1, true, true, nullptr);
+    }
+
+    void forward_core_range(const int32_t* toks, const uint16_t* hidden_in_bf16,
+                            const int32_t* slots, const int32_t* pos, int T,
+                            const int* logit_rows, int n_logits,
+                            int layer_start, int layer_end, bool do_embed, bool do_head,
+                            std::vector<uint16_t>* hidden_out_bf16) {
         if (T <= 0) throw std::runtime_error("GenericTransformerModel: empty forward");
         if (layers.empty()) throw std::runtime_error("GenericTransformerModel: model not loaded");
+        if (layer_start < 0 || layer_end < layer_start || layer_end >= cfg.num_layers) {
+            throw std::runtime_error("GenericTransformerModel: invalid layer range");
+        }
         const int D = cfg.hidden_size, I = cfg.intermediate_size, hd = cfg.head_dim;
         const int Hq = cfg.num_heads, Hkv = cfg.num_kv_heads;
-        const size_t qd = (size_t)Hq * hd, kvd = (size_t)Hkv * hd;
+        size_t max_qd = (size_t)Hq * hd, max_kvd = (size_t)Hkv * hd;
+        for (const auto& L : layers) {
+            max_qd = std::max(max_qd, (size_t)Hq * (size_t)L.head_dim);
+            max_kvd = std::max(max_kvd, (size_t)L.num_kv_heads * (size_t)L.head_dim);
+        }
+        const size_t qd = max_qd, kvd = max_kvd;
         for (int t = 0; t < T; ++t) {
             if (slots[t] < 0 || slots[t] >= (int)slots_.size()) throw std::runtime_error("GenericTransformerModel: bad slot id");
             if (pos[t] < 0 || pos[t] >= max_seq_len) {
                 throw std::runtime_error("GenericTransformerModel: position " + std::to_string(pos[t]) +
                                          " exceeds max_seq_len " + std::to_string(max_seq_len));
             }
-            if (toks[t] < 0 || toks[t] >= tok_embd.N) throw std::runtime_error("GenericTransformerModel: token id out of range");
+            if (do_embed && (!toks || toks[t] < 0 || toks[t] >= tok_embd.N)) {
+                throw std::runtime_error("GenericTransformerModel: token id out of range");
+            }
         }
+        bool skip_cpu_pages = false;
+#ifdef WARPGRID_VULKAN
+        const bool full_model_run = (do_embed && do_head && layer_start == 0 && layer_end == cfg.num_layers - 1);
+        bool g4_res_contiguous = false;
+        if (full_model_run && vk_ && vk_->resident_gemma4_active()) {
+            g4_res_contiguous = (slots[0] == 0 && pos[0] + T <= max_seq_len);
+            for (int t = 1; g4_res_contiguous && t < T; ++t) {
+                if (slots[t] != 0 || pos[t] != pos[0] + t) g4_res_contiguous = false;
+            }
+            skip_cpu_pages = (g4_res_contiguous && vk_->resident_gemma4_layers() == cfg.num_layers);
+        }
+#endif
         for (int t = 0; t < T; ++t) {
-            ensure_pages(slots[t], pos[t]);
-            if (draft_k > 0 && slots[t] < (int)slot_history_.size()) {
+            if (!skip_cpu_pages) ensure_pages(slots[t], pos[t]);
+            if (do_embed && draft_k > 0 && slots[t] < (int)slot_history_.size()) {
                 auto& hist = slot_history_[(size_t)slots[t]];
                 if ((int)hist.size() <= pos[t]) hist.resize((size_t)pos[t] + 1, 0);
                 hist[(size_t)pos[t]] = toks[t];
@@ -3673,23 +6769,94 @@ private:
         tmp_d_.resize((size_t)T * D);
         cs_.resize((size_t)T * cfg.rope_dim);
         if (has_local_rope_) cs_local_.resize((size_t)T * cfg.rope_dim);
+        const int swa_rdim = (cfg.head_dim_swa > 0) ? (cfg.rope_dim_swa > 0 ? cfg.rope_dim_swa : cfg.head_dim_swa) : 0;
+        if (swa_rdim > 0) cs_swa_.resize((size_t)T * swa_rdim);
 
-        for (int t = 0; t < T; ++t) {
-            float* xt = x_.data() + (size_t)t * D;
-            gguf::dequant_row(tok_embd.type, tok_embd.row(toks[t]), xt, D);
-            if (cfg.embedding_scale != 1.0f) {
-                for (int d = 0; d < D; ++d) xt[d] *= cfg.embedding_scale;
+        const float eff_embed_scale = (cfg.embed_scale != 1.0f) ? cfg.embed_scale : cfg.embedding_scale;
+        if (do_embed) {
+            for (int t = 0; t < T; ++t) {
+                float* xt = x_.data() + (size_t)t * D;
+                if (tok_embd.fitq) {
+                    dequant_fitq_row(*tok_embd.fitq, toks[t], xt);
+                } else {
+                    gguf::dequant_row(tok_embd.type, tok_embd.row(toks[t]), xt, D);
+                }
+                if (eff_embed_scale != 1.0f) {
+                    for (int d = 0; d < D; ++d) xt[d] *= eff_embed_scale;
+                }
+                rope.angles(pos[t], cs_.data() + (size_t)t * cfg.rope_dim);
+                if (has_local_rope_) rope_local.angles(pos[t], cs_local_.data() + (size_t)t * cfg.rope_dim);
+                if (swa_rdim > 0) rope_swa.angles(pos[t], cs_swa_.data() + (size_t)t * swa_rdim);
             }
-            rope.angles(pos[t], cs_.data() + (size_t)t * cfg.rope_dim);
-            if (has_local_rope_) rope_local.angles(pos[t], cs_local_.data() + (size_t)t * cfg.rope_dim);
+        } else {
+            if (!hidden_in_bf16) throw std::runtime_error("GenericTransformerModel: missing hidden_in_bf16");
+            const size_t total = (size_t)T * (size_t)D;
+            for (size_t i = 0; i < total; ++i) x_[i] = bf16_to_f32(hidden_in_bf16[i]);
+            for (int t = 0; t < T; ++t) {
+                rope.angles(pos[t], cs_.data() + (size_t)t * cfg.rope_dim);
+                if (has_local_rope_) rope_local.angles(pos[t], cs_local_.data() + (size_t)t * cfg.rope_dim);
+                if (swa_rdim > 0) rope_swa.angles(pos[t], cs_swa_.data() + (size_t)t * swa_rdim);
+            }
+        }
+        if (do_embed && cfg.ple_dim > 0 && per_layer_tok_embd.data && per_layer_model_proj.data) {
+            const int P = cfg.ple_dim;
+            const size_t ple_tot = (size_t)cfg.num_layers * (size_t)P;
+            ple_.resize((size_t)T * ple_tot);
+            ple_proj_tmp_.resize((size_t)T * ple_tot);
+            ple_g_.resize((size_t)T * (size_t)P);
+            const float inv_sqrt2 = 0.7071067811865475244f;
+            const float tok_scale = std::sqrt((float)P) * inv_sqrt2;
+            const float proj_eps = cfg.rms_eps * (float)D;
+            for (int t = 0; t < T; ++t) {
+                float* pt = ple_.data() + (size_t)t * ple_tot;
+                gguf::dequant_row(per_layer_tok_embd.type, per_layer_tok_embd.row(toks[t]), pt, (int64_t)ple_tot);
+                for (size_t i = 0; i < ple_tot; ++i) pt[i] *= tok_scale;
+            }
+            matmul(per_layer_model_proj, x_.data(), T, ple_proj_tmp_.data());
+            for (int t = 0; t < T; ++t) {
+                for (int l = 0; l < cfg.num_layers; ++l) {
+                    float* pr = ple_proj_tmp_.data() + ((size_t)t * (size_t)cfg.num_layers + (size_t)l) * (size_t)P;
+                    float* pt = ple_.data() + ((size_t)t * (size_t)cfg.num_layers + (size_t)l) * (size_t)P;
+                    rms_norm_row(pr, per_layer_proj_norm.data(), pr, P, proj_eps);
+                    for (int p = 0; p < P; ++p) pt[p] += pr[p] * inv_sqrt2;
+                }
+            }
         }
 
         using clk = std::chrono::steady_clock;
         auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
 
-        int start_layer = 0;
+        int start_layer = layer_start;
 #ifdef WARPGRID_VULKAN
-        if (vk_ && vk_->resident_layers() > 0) {
+        if (full_model_run && vk_ && vk_->resident_gemma4_active() && g4_res_contiguous) {
+            const int n_res = vk_->resident_gemma4_layers();
+            {
+                auto tr0 = clk::now();
+                bool want_all_head = (n_res == cfg.num_layers && n_logits == T && T > 1 && T <= 16 && vk_->resident_gemma4_has_head());
+                for (int i = 0; want_all_head && i < n_logits; ++i) {
+                    if (logit_rows[i] != i) want_all_head = false;
+                }
+                const bool want_last_head = (!want_all_head && n_res == cfg.num_layers && n_logits == 1 && logit_rows[0] == T - 1 && vk_->resident_gemma4_has_head());
+                const bool want_head = want_last_head || want_all_head;
+                if (want_head) logits_.resize((size_t)(want_all_head ? T : 1) * (size_t)cfg.vocab_size);
+                const bool got_logits = vk_->forward_resident_gemma4(
+                    x_.data(), want_head ? nullptr : x_.data(),
+                    want_head ? logits_.data() : nullptr, T, pos[0], want_last_head, want_all_head,
+                    cfg.ple_dim > 0 ? ple_.data() : nullptr);
+                if (profile_stages) prof_.proj_ms += ms(tr0, clk::now());
+                if (got_logits) {
+                    const int n_out = want_all_head ? T : 1;
+                    for (int ri = 0; ri < n_out; ++ri) {
+                        for (int vi = cfg.n_vocab_tokens; vi < cfg.vocab_size; ++vi)
+                            logits_[(size_t)ri * (size_t)cfg.vocab_size + (size_t)vi] = -std::numeric_limits<float>::infinity();
+                    }
+                    if (profile_stages) prof_.steps += 1;
+                    return;
+                }
+                start_layer = n_res;
+            }
+        }
+        if (full_model_run && vk_ && vk_->resident_layers() > 0) {
             const int n_res = vk_->resident_layers();
             const bool ext0 = slots_[0].external;
             bool contiguous = (slots[0] == 0 && pos[0] + T <= vk_->resident_max_seq());
@@ -3803,7 +6970,7 @@ private:
             }
         }
 #endif
-        for (int l = start_layer; l < cfg.num_layers; ++l) {
+        for (int l = start_layer; l <= layer_end; ++l) {
             const GenericLayer& L = layers[(size_t)l];
             const VkLayerIds& vid = vk_ids_[(size_t)l];
             const VkLayerIds& pid = plugin_ids_[(size_t)l];
@@ -3811,7 +6978,6 @@ private:
             for (int t = 0; t < T; ++t)
                 rms_norm_row(x_.data() + (size_t)t * D, L.attn_norm.data(), xn_.data() + (size_t)t * D, D, cfg.rms_eps, cfg.rms_weight_offset);
             const bool use_rope = layer_uses_rope(l, cfg.no_rope_layer_step);
-            const std::vector<float>& active_cs = (has_local_rope_ && layer_is_sliding(l)) ? cs_local_ : cs_;
             if (cfg.is_mla) {
                 const int d_c = cfg.kv_lora_rank, d_q = cfg.q_lora_rank;
                 const int d_nope = cfg.qk_nope_head_dim, d_rope = cfg.qk_rope_head_dim;
@@ -3839,31 +7005,51 @@ private:
                     store_kv_row(lat, kv_row(slots[t], l, 0, pos[t], 0), 0, pos[t]);
                 }
             } else {
-                {
+                const int l_hd = L.head_dim;
+                const int l_Hkv = L.num_kv_heads;
+                const size_t l_qd = (size_t)Hq * l_hd;
+                const size_t l_kvd = (size_t)l_Hkv * l_hd;
+                const int l_rdim = L.rope_dim;
+                const bool use_swa_rope = (L.is_swa && swa_rdim > 0);
+                const float* cs_buf = use_swa_rope ? cs_swa_.data()
+                                                   : ((L.is_swa && has_local_rope_) ? cs_local_.data() : cs_.data());
+                if (!L.has_kv) {
+                    project(L.wq, vid.q, xn_.data(), T, q_.data(), L.bq.empty() ? nullptr : &L.bq, nullptr, pid.q);
+                } else if (L.has_v_proj) {
                     const GgufMatrix* W[3] = {&L.wq, &L.wk, &L.wv};
                     const int ids[3] = {vid.q, vid.k, vid.v};
                     const int pids[3] = {pid.q, pid.k, pid.v};
                     float* ys[3] = {q_.data(), k_.data(), v_.data()};
                     const std::vector<float>* bs[3] = {&L.bq, &L.bk, &L.bv};
                     project_group(3, W, ids, xn_.data(), T, D, ys, bs, pids);
+                } else {
+                    const GgufMatrix* W[2] = {&L.wq, &L.wk};
+                    const int ids[2] = {vid.q, vid.k};
+                    const int pids[2] = {pid.q, pid.k};
+                    float* ys[2] = {q_.data(), k_.data()};
+                    const std::vector<float>* bs[2] = {&L.bq, &L.bk};
+                    project_group(2, W, ids, xn_.data(), T, D, ys, bs, pids);
+                    std::memcpy(v_.data(), k_.data(), (size_t)T * l_kvd * sizeof(float));
                 }
-                const bool is_swa_ring_layer = swa_ring_active_ && kv_is_swa_layer_[(size_t)l];
+                const bool is_swa_ring_layer = swa_ring_mode_ && L.is_swa && L.has_kv;
                 for (int t = 0; t < T; ++t) {
-                    const float* cs = active_cs.data() + (size_t)t * cfg.rope_dim;
+                    const float* cs = cs_buf + (size_t)t * l_rdim;
                     for (int h = 0; h < Hq; ++h) {
-                        float* qh = q_.data() + (size_t)t * qd + (size_t)h * hd;
-                        if (!L.q_norm.empty()) rms_norm_row(qh, L.q_norm.data(), qh, hd, cfg.rms_eps, cfg.rms_weight_offset);
-                        if (use_rope) RopeTable::apply(qh, cs, cfg.rope_dim, cfg.rope_neox);
+                        float* qh = q_.data() + (size_t)t * l_qd + (size_t)h * l_hd;
+                        if (!L.q_norm.empty()) rms_norm_row(qh, L.q_norm.data(), qh, l_hd, cfg.rms_eps, cfg.rms_weight_offset);
+                        if (use_rope) RopeTable::apply(qh, cs, l_rdim, cfg.rope_neox);
                     }
-                    for (int h = 0; h < Hkv; ++h) {
-                        float* kh = k_.data() + (size_t)t * kvd + (size_t)h * hd;
-                        if (!L.k_norm.empty()) rms_norm_row(kh, L.k_norm.data(), kh, hd, cfg.rms_eps, cfg.rms_weight_offset);
-                        if (use_rope) RopeTable::apply(kh, cs, cfg.rope_dim, cfg.rope_neox);
-                        float* vh = v_.data() + (size_t)t * kvd + (size_t)h * hd;
-                        if (cfg.v_norm_unweighted) rms_norm_row_unweighted(vh, vh, hd, cfg.rms_eps);
-                        if (!is_swa_ring_layer) {
-                            store_kv_row(kh, kv_row(slots[t], l, 0, pos[t], h), 0, pos[t]);
-                            store_kv_row(vh, kv_row(slots[t], l, 1, pos[t], h), 1, pos[t]);
+                    if (L.has_kv) {
+                        for (int h = 0; h < l_Hkv; ++h) {
+                            float* kh = k_.data() + (size_t)t * l_kvd + (size_t)h * l_hd;
+                            float* vh = v_.data() + (size_t)t * l_kvd + (size_t)h * l_hd;
+                            if (!L.k_norm.empty()) rms_norm_row(kh, L.k_norm.data(), kh, l_hd, cfg.rms_eps, cfg.rms_weight_offset);
+                            if (use_rope) RopeTable::apply(kh, cs, l_rdim, cfg.rope_neox);
+                            if (L.v_norm || cfg.v_norm_unweighted) rms_norm_no_weight_row(vh, vh, l_hd, cfg.rms_eps);
+                            if (!is_swa_ring_layer) {
+                                store_kv_row(kh, kv_row(slots[t], l, 0, pos[t], h), 0, pos[t], l);
+                                store_kv_row(vh, kv_row(slots[t], l, 1, pos[t], h), 1, pos[t], l);
+                            }
                         }
                     }
                 }
@@ -3871,18 +7057,19 @@ private:
             auto t1 = clk::now();
             if (cfg.is_mla) {
                 attention_mla(l, slots, pos, T);
-            } else if (swa_ring_active_ && kv_is_swa_layer_[(size_t)l]) {
-                // Sub-batch KV store + attention so writes in [t0, t0+sub_T) never overwrite
-                // ring slots still needed by earlier queries in the same sub-batch.
-                const int step = std::max(1, swa_ring_cap_ - cfg.sliding_window_size + 1);
+            } else if (swa_ring_mode_ && L.is_swa && L.has_kv) {
+                const int l_hd = L.head_dim;
+                const int l_Hkv = L.num_kv_heads;
+                const size_t l_kvd = (size_t)l_Hkv * l_hd;
+                const int step = std::max(1, swa_ring_cap_ - L.sliding_window + 1);
                 for (int t0 = 0; t0 < T; t0 += step) {
                     const int sub_T = std::min(step, T - t0);
                     for (int t = t0; t < t0 + sub_T; ++t) {
-                        for (int h = 0; h < Hkv; ++h) {
-                            const float* kh = k_.data() + (size_t)t * kvd + (size_t)h * hd;
-                            const float* vh = v_.data() + (size_t)t * kvd + (size_t)h * hd;
-                            store_kv_row(kh, kv_row(slots[t], l, 0, pos[t], h), 0, pos[t]);
-                            store_kv_row(vh, kv_row(slots[t], l, 1, pos[t], h), 1, pos[t]);
+                        for (int h = 0; h < l_Hkv; ++h) {
+                            const float* kh = k_.data() + (size_t)t * l_kvd + (size_t)h * l_hd;
+                            const float* vh = v_.data() + (size_t)t * l_kvd + (size_t)h * l_hd;
+                            store_kv_row(kh, kv_row(slots[t], l, 0, pos[t], h), 0, pos[t], l);
+                            store_kv_row(vh, kv_row(slots[t], l, 1, pos[t], h), 1, pos[t], l);
                         }
                     }
                     attention(l, slots + t0, pos + t0, sub_T, t0);
@@ -3894,8 +7081,8 @@ private:
             project(L.wo, vid.o, att_.data(), T, tmp_d_.data(), nullptr, nullptr, pid.o);
             if (!L.post_attn_norm.empty()) {
                 for (int t = 0; t < T; ++t) {
-                    rms_norm_row(tmp_d_.data() + (size_t)t * D, L.post_attn_norm.data(),
-                                 tmp_d_.data() + (size_t)t * D, D, cfg.rms_eps, cfg.rms_weight_offset);
+                    float* row = tmp_d_.data() + (size_t)t * D;
+                    rms_norm_row(row, L.post_attn_norm.data(), row, D, cfg.rms_eps, cfg.rms_weight_offset);
                 }
             }
             for (size_t i = 0; i < (size_t)T * D; ++i) x_[i] += tmp_d_[i];
@@ -3903,7 +7090,7 @@ private:
                 rms_norm_row(x_.data() + (size_t)t * D, L.ffn_norm.data(), xn_.data() + (size_t)t * D, D, cfg.rms_eps, cfg.rms_weight_offset);
             auto t3 = clk::now();
             if (L.is_moe) {
-                forward_moe_ffn(L, T);
+                forward_moe_ffn(l, L, T);
             } else {
                 const GgufMatrix* W[2] = {&L.w_gate, &L.w_up};
                 const int ids[2] = {vid.gate, vid.up};
@@ -3912,19 +7099,37 @@ private:
                 const std::vector<float>* bs[2] = {nullptr, nullptr};
                 project_group(2, W, ids, xn_.data(), T, D, ys, bs, pids);
                 for (size_t i = 0; i < (size_t)T * I; ++i) {
-                    gate_[i] = ffn_gate_act(gate_[i], cfg.use_geglu) * up_[i];
+                    gate_[i] = ffn_gate_act(gate_[i], cfg.use_geglu || cfg.is_gemma4) * up_[i];
                 }
                 project(L.w_down, vid.down, gate_.data(), T, tmp_d_.data(), nullptr, nullptr, pid.down);
-                if (!L.post_ffn_norm.empty()) {
+                if (!L.post_ffw_norm.empty()) {
                     for (int t = 0; t < T; ++t) {
-                        rms_norm_row(tmp_d_.data() + (size_t)t * D, L.post_ffn_norm.data(),
-                                     tmp_d_.data() + (size_t)t * D, D, cfg.rms_eps, cfg.rms_weight_offset);
+                        float* row = tmp_d_.data() + (size_t)t * D;
+                        rms_norm_row(row, L.post_ffw_norm.data(), row, D, cfg.rms_eps, cfg.rms_weight_offset);
                     }
                 }
                 for (size_t i = 0; i < (size_t)T * D; ++i) x_[i] += tmp_d_[i];
+                if (cfg.ple_dim > 0 && L.inp_gate.data && L.ple_proj.data) {
+                    const int P = cfg.ple_dim;
+                    matmul(L.inp_gate, x_.data(), T, ple_g_.data());
+                    for (int t = 0; t < T; ++t) {
+                        float* gt = ple_g_.data() + (size_t)t * (size_t)P;
+                        const float* pt = ple_.data() + ((size_t)t * (size_t)cfg.num_layers + (size_t)l) * (size_t)P;
+                        for (int p = 0; p < P; ++p) gt[p] = gelu_tanh_f32(gt[p]) * pt[p];
+                    }
+                    matmul(L.ple_proj, ple_g_.data(), T, tmp_d_.data());
+                    if (!L.post_norm.empty()) {
+                        for (int t = 0; t < T; ++t) {
+                            float* row = tmp_d_.data() + (size_t)t * D;
+                            rms_norm_row(row, L.post_norm.data(), row, D, cfg.rms_eps);
+                        }
+                    }
+                    for (size_t i = 0; i < (size_t)T * D; ++i) x_[i] += tmp_d_[i];
+                }
             }
-            if (L.has_layer_output_scale) {
-                for (size_t i = 0; i < (size_t)T * D; ++i) x_[i] *= L.layer_output_scale;
+            if (L.layer_output_scale != 1.0f) {
+                const float ls = L.layer_output_scale;
+                for (size_t i = 0; i < (size_t)T * D; ++i) x_[i] *= ls;
             }
             auto t4 = clk::now();
             if (profile_stages) {
@@ -3932,6 +7137,16 @@ private:
                 prof_.attn_ms += ms(t1, t2);
                 prof_.ffn_ms += ms(t3, t4);
             }
+        }
+
+        if (hidden_out_bf16) {
+            const size_t total = (size_t)T * (size_t)D;
+            hidden_out_bf16->resize(total);
+            for (size_t i = 0; i < total; ++i) (*hidden_out_bf16)[i] = f32_to_bf16_rn(x_[i]);
+        }
+        if (!do_head || n_logits <= 0 || !logit_rows) {
+            if (profile_stages) prof_.steps += 1;
+            return;
         }
 
         auto th0 = clk::now();

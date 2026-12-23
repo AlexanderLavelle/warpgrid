@@ -17,6 +17,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -26,8 +27,14 @@
 #endif
 #include <vector>
 
-#ifndef WARPGRID_METAL
+#if !defined(WARPGRID_METAL) && !defined(WARPGRID_NO_CUDA)
+#if defined(WARPGRID_ROCM)
+#include <hip/hip_runtime.h>
+using DsGpuStream = hipStream_t;
+#else
 #include <cuda_runtime.h>
+using DsGpuStream = cudaStream_t;
+#endif
 #include <dlfcn.h>
 #ifdef WARPGRID_USE_IBVERBS
 #include <infiniband/verbs.h>
@@ -78,6 +85,16 @@ enum class DsTpOp : int32_t {
     ImportSlotState = 17,
     SampledExtract = 18,
     ForwardBatchVerifyCommitDraft = 19,
+    PrepareSlotVision = 20,
+    ClearSlotVision = 21,
+    SetSlotBlockTable = 22,
+    SaveBoundarySnapshot = 23,
+    RestoreBoundarySnapshot = 24,
+    ForwardVerifyCommitDraftSampled = 25,
+    DsparkDraftTree = 26,
+    ForwardVerifyTree = 27,
+    CommitTreePath = 28,
+    DumpReapProfile = 29,
 };
 
 struct DsTpStepCmd {
@@ -86,6 +103,12 @@ struct DsTpStepCmd {
     int32_t start_pos = 0;
     int32_t slot_id = 0;
     int32_t n_toks = 0;
+    uint8_t encoder_only = 0;
+    int32_t suffix_origin = 0;
+    uint64_t step_seed = 0;
+    float temp = 0.0f;
+    float top_p = 1.0f;
+    int32_t top_k = 0;
 };
 
 inline bool ds_parse_host_port(const std::string& spec, std::string& host, int& port) {
@@ -271,6 +294,18 @@ public:
         recv_all(master_fd_, buf, n);
     }
 
+    void send_to_master(const void* buf, size_t n) {
+        send_all(master_fd_, buf, n);
+    }
+
+    void recv_from_peer(size_t peer_idx, void* buf, size_t n) {
+        recv_all(peer_fds_.at(peer_idx), buf, n);
+    }
+
+    size_t peer_count() const {
+        return peer_fds_.size();
+    }
+
     void exchange_peer(const void* send_buf, void* recv_buf, size_t n, int tp_rank) {
         if (tp_rank == 0) {
             send_all(peer_fds_[0], send_buf, n);
@@ -319,6 +354,34 @@ public:
         }
     }
 
+    uint32_t allreduce_min_u32(uint32_t local_val, int tp_rank) {
+        if (tp_rank == 0) {
+            uint32_t acc = local_val;
+            for (socket_t fd : peer_fds_) {
+                uint32_t v = 0u;
+                recv_all(fd, &v, sizeof(v));
+                if (v < acc) acc = v;
+            }
+            broadcast_bytes(&acc, sizeof(acc));
+            return acc;
+        } else {
+            uint32_t v = local_val;
+            send_all(master_fd_, &v, sizeof(v));
+            uint32_t acc = 0u;
+            recv_all(master_fd_, &acc, sizeof(acc));
+            return acc;
+        }
+    }
+
+    void sync_startup_int_min(int tp_size, int tp_rank, int32_t local_val, int32_t& out_min) {
+        if (tp_size <= 1) {
+            out_min = local_val;
+            return;
+        }
+        uint32_t clamped = (local_val > 0) ? static_cast<uint32_t>(local_val) : 0u;
+        out_min = static_cast<int32_t>(allreduce_min_u32(clamped, tp_rank));
+    }
+
     void broadcast_cmd(const DsTpStepCmd& cmd, const int32_t* toks = nullptr, size_t n_toks = 0) {
         DsTpStepCmd wire = cmd;
         wire.n_toks = (int32_t)n_toks;
@@ -328,14 +391,70 @@ public:
         }
     }
 
-    void recv_cmd(DsTpStepCmd& cmd, std::vector<int32_t>& toks) {
+    static bool recv_all_interruptible(socket_t fd, void* buf, size_t n, const std::atomic<int>* abort_signal) {
+        uint8_t* p = static_cast<uint8_t*>(buf);
+        size_t got = 0;
+        while (got < n) {
+            if (abort_signal && abort_signal->load(std::memory_order_acquire) != 0) {
+                return false;
+            }
+#ifndef _WIN32
+            if (abort_signal) {
+                pollfd pfd{};
+                pfd.fd = fd;
+                pfd.events = POLLIN;
+                int pr = ::poll(&pfd, 1, 200);
+                if (pr == 0) continue;
+                if (pr < 0) {
+                    if (errno == EINTR) continue;
+                    return false;
+                }
+                if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) && !(pfd.revents & POLLIN)) {
+                    return false;
+                }
+            }
+#endif
+            ssize_t r = ::recv(fd, reinterpret_cast<char*>(p + got), static_cast<int>(n - got), 0);
+            if (r == 0) return false;
+            if (r < 0) {
+#ifndef _WIN32
+                if (errno == EINTR) continue;
+#endif
+                return false;
+            }
+            got += static_cast<size_t>(r);
+        }
+        return true;
+    }
+
+    bool recv_cmd(DsTpStepCmd& cmd, std::vector<int32_t>& toks, const std::atomic<int>* abort_signal = nullptr) {
+        if (abort_signal) {
+            if (!recv_all_interruptible(master_fd_, &cmd, sizeof(cmd), abort_signal)) {
+                cmd.op = DsTpOp::Shutdown;
+                toks.clear();
+                return false;
+            }
+            toks.resize((size_t)std::max(0, cmd.n_toks));
+            if (!toks.empty() && !recv_all_interruptible(master_fd_, toks.data(), toks.size() * sizeof(int32_t), abort_signal)) {
+                cmd.op = DsTpOp::Shutdown;
+                toks.clear();
+                return false;
+            }
+            return true;
+        }
         recv_all(master_fd_, &cmd, sizeof(cmd));
         toks.resize((size_t)std::max(0, cmd.n_toks));
         if (!toks.empty()) recv_all(master_fd_, toks.data(), toks.size() * sizeof(int32_t));
+        return true;
+    }
+
+    int primary_peer_fd() const {
+        if (!peer_fds_.empty()) return peer_fds_[0];
+        return master_fd_;
     }
 };
 
-#ifndef WARPGRID_METAL
+#if !defined(WARPGRID_METAL) && !defined(WARPGRID_NO_CUDA)
 #ifdef WARPGRID_USE_IBVERBS
 class DsTpRdmaAllReduce {
 public:
@@ -429,6 +548,7 @@ private:
 
     std::atomic<bool> stop_{false};
     std::atomic<bool> fault_{false};
+    int watch_fd_ = -1;
     std::thread poller_;
 
     static bool is_roce_v2_gid(const char* dev_name, int idx) {
@@ -675,6 +795,29 @@ private:
                 idle_iters = 0;
             } else {
                 ++idle_iters;
+#ifndef _WIN32
+                if ((idle_iters & 4095ull) == 0ull && watch_fd_ >= 0) {
+                    struct pollfd pfd{};
+                    pfd.fd = watch_fd_;
+                    pfd.events = POLLIN | POLLERR | POLLHUP;
+                    if (::poll(&pfd, 1, 0) > 0) {
+                        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                            fprintf(stderr, "[warpgrid-rdma] peer control socket closed/errored; aborting RDMA\n");
+                            set_fault();
+                            return;
+                        }
+                        if (pfd.revents & POLLIN) {
+                            char peek = 0;
+                            ssize_t pr = ::recv(watch_fd_, &peek, 1, MSG_PEEK | MSG_DONTWAIT);
+                            if (pr == 0) {
+                                fprintf(stderr, "[warpgrid-rdma] peer control socket EOF; aborting RDMA\n");
+                                set_fault();
+                                return;
+                            }
+                        }
+                    }
+                }
+#endif
                 if (idle_iters < 2000000) {
 #if defined(__aarch64__)
                     asm volatile("yield" ::: "memory");
@@ -721,6 +864,10 @@ public:
     uint32_t* ctrl_big_doorbell_dev() const { return reinterpret_cast<uint32_t*>(&ctrl_dev_->big_doorbell_seq); }
     uint32_t* ctrl_big_done_dev() const { return reinterpret_cast<uint32_t*>(&ctrl_dev_->big_done_seq); }
     uint32_t* ctrl_big_jobs_dev() const { return ctrl_dev_->big_jobs; }
+
+    void signal_abort() {
+        if (ctrl_host_) ctrl_host_->abort_flag.store(1u, std::memory_order_release);
+    }
 
     void shutdown() {
         if (ctrl_host_) ctrl_host_->abort_flag.store(1u, std::memory_order_release);
@@ -978,6 +1125,7 @@ public:
 
         num_rails_ = active_rails;
         big_active_ = all_big_ok && (big_send_dev_ != nullptr) && (big_recv_dev_ != nullptr) && (d_big_seq_ != nullptr);
+        watch_fd_ = ctrl.primary_peer_fd();
         stop_.store(false, std::memory_order_relaxed);
         fault_.store(false, std::memory_order_relaxed);
         poller_ = std::thread([this]() {
@@ -1018,9 +1166,10 @@ class DsTpNcclComm {
     using FnGetUniqueId = Result (*)(UniqueId*);
     using FnCommInitRank = Result (*)(CommHandle*, int, UniqueId, int);
     using FnCommDestroy = Result (*)(CommHandle);
-    using FnAllReduce = Result (*)(const void*, void*, size_t, int, int, CommHandle, cudaStream_t);
-    using FnBroadcast = Result (*)(const void*, void*, size_t, int, int, CommHandle, cudaStream_t);
-    using FnAllGather = Result (*)(const void*, void*, size_t, int, CommHandle, cudaStream_t);
+    using FnCommAbort = Result (*)(CommHandle);
+    using FnAllReduce = Result (*)(const void*, void*, size_t, int, int, CommHandle, DsGpuStream);
+    using FnBroadcast = Result (*)(const void*, void*, size_t, int, int, CommHandle, DsGpuStream);
+    using FnAllGather = Result (*)(const void*, void*, size_t, int, CommHandle, DsGpuStream);
     using FnGetErrorString = const char* (*)(Result);
 
     void* dl_ = nullptr;
@@ -1028,6 +1177,7 @@ class DsTpNcclComm {
     FnGetUniqueId fn_get_uid_ = nullptr;
     FnCommInitRank fn_init_rank_ = nullptr;
     FnCommDestroy fn_destroy_ = nullptr;
+    FnCommAbort fn_abort_ = nullptr;
     FnAllReduce fn_allreduce_ = nullptr;
     FnBroadcast fn_broadcast_ = nullptr;
     FnAllGather fn_allgather_ = nullptr;
@@ -1050,12 +1200,55 @@ public:
 
     ~DsTpNcclComm() { shutdown(); }
 
-    void shutdown() {
+    bool is_faulted() const {
+#ifdef WARPGRID_USE_IBVERBS
+        return rdma.faulted();
+#else
+        return false;
+#endif
+    }
+
+    void signal_abort() {
+#ifdef WARPGRID_USE_IBVERBS
+        rdma.signal_abort();
+#endif
+        if (comm_ && fn_abort_) {
+            fn_abort_(comm_);
+            comm_ = nullptr;
+        }
+    }
+
+    void abort() {
+        ctrl.close_all();
 #ifdef WARPGRID_USE_IBVERBS
         rdma.shutdown();
 #endif
-        if (comm_ && fn_destroy_) {
-            fn_destroy_(comm_);
+        if (comm_) {
+            if (fn_abort_) {
+                fn_abort_(comm_);
+            } else if (fn_destroy_) {
+                fn_destroy_(comm_);
+            }
+            comm_ = nullptr;
+        }
+        if (dl_) {
+            ::dlclose(dl_);
+            dl_ = nullptr;
+        }
+    }
+
+    void shutdown() {
+        bool rdma_err = false;
+#ifdef WARPGRID_USE_IBVERBS
+        rdma_err = rdma.faulted();
+        rdma.shutdown();
+#endif
+        if (comm_) {
+            if (rdma_err && fn_abort_) {
+                fn_abort_(comm_);
+            } else if (fn_destroy_) {
+                fn_destroy_(comm_);
+            }
             comm_ = nullptr;
         }
         ctrl.close_all();
@@ -1076,8 +1269,14 @@ public:
             throw std::runtime_error("Invalid --tp-master (expected HOST:PORT): " + master_addr);
         }
 
+#if defined(WARPGRID_ROCM)
+        const char* env_rccl = std::getenv("WARPGRID_RCCL_LIB");
+        const char* env_lib = std::getenv("WARPGRID_NCCL_LIB");
+        const char* candidates[] = {env_rccl, env_lib, "librccl.so.1", "librccl.so", "/opt/rocm/lib/librccl.so.1", "/opt/rocm/lib/librccl.so"};
+#else
         const char* env_lib = std::getenv("WARPGRID_NCCL_LIB");
         const char* candidates[] = {env_lib, "libnccl.so.2", "libnccl.so"};
+#endif
         for (const char* path : candidates) {
             if (!path || !path[0]) continue;
             dl_ = ::dlopen(path, RTLD_NOW | RTLD_GLOBAL);
@@ -1090,6 +1289,7 @@ public:
         fn_get_uid_ = reinterpret_cast<FnGetUniqueId>(::dlsym(dl_, "ncclGetUniqueId"));
         fn_init_rank_ = reinterpret_cast<FnCommInitRank>(::dlsym(dl_, "ncclCommInitRank"));
         fn_destroy_ = reinterpret_cast<FnCommDestroy>(::dlsym(dl_, "ncclCommDestroy"));
+        fn_abort_ = reinterpret_cast<FnCommAbort>(::dlsym(dl_, "ncclCommAbort"));
         fn_allreduce_ = reinterpret_cast<FnAllReduce>(::dlsym(dl_, "ncclAllReduce"));
         fn_broadcast_ = reinterpret_cast<FnBroadcast>(::dlsym(dl_, "ncclBroadcast"));
         fn_allgather_ = reinterpret_cast<FnAllGather>(::dlsym(dl_, "ncclAllGather"));
@@ -1132,36 +1332,66 @@ public:
         }
     }
 
-    void allreduce_sum_f32(float* dev_buf, size_t count, cudaStream_t stream) const {
+    void allreduce_sum_f32(float* dev_buf, size_t count, DsGpuStream stream) const {
         if (tp_size <= 1 || count == 0) return;
         check(fn_allreduce_(dev_buf, dev_buf, count, kNcclFloat32, kNcclSum, comm_, stream), "ncclAllReduce");
     }
 
-    void allreduce_sum_bf16(uint16_t* dev_buf, size_t count, cudaStream_t stream) const {
+    void allreduce_sum_bf16(uint16_t* dev_buf, size_t count, DsGpuStream stream) const {
         if (tp_size <= 1 || count == 0) return;
         check(fn_allreduce_(dev_buf, dev_buf, count, kNcclBfloat16, kNcclSum, comm_, stream), "ncclAllReduce_bf16");
     }
 
-    void broadcast_f32(float* dev_buf, size_t count, int root, cudaStream_t stream) const {
+    void broadcast_f32(float* dev_buf, size_t count, int root, DsGpuStream stream) const {
         if (tp_size <= 1 || count == 0) return;
         check(fn_broadcast_(dev_buf, dev_buf, count, kNcclFloat32, root, comm_, stream), "ncclBroadcast(f32)");
     }
 
-    void broadcast_u8(void* dev_buf, size_t bytes, int root, cudaStream_t stream) const {
+    void broadcast_u8(void* dev_buf, size_t bytes, int root, DsGpuStream stream) const {
         if (tp_size <= 1 || bytes == 0) return;
         check(fn_broadcast_(dev_buf, dev_buf, bytes, kNcclUint8, root, comm_, stream), "ncclBroadcast(u8)");
     }
 
-    void allgather_f32(const float* send_buf, float* recv_buf, size_t send_count, cudaStream_t stream) const {
+    void allgather_f32(const float* send_buf, float* recv_buf, size_t send_count, DsGpuStream stream) const {
         if (tp_size <= 1 || send_count == 0) return;
         check(fn_allgather_(send_buf, recv_buf, send_count, kNcclFloat32, comm_, stream), "ncclAllGather(f32)");
     }
 
-    void allgather_u8(const void* send_buf, void* recv_buf, size_t send_bytes, cudaStream_t stream) const {
+    void allgather_u8(const void* send_buf, void* recv_buf, size_t send_bytes, DsGpuStream stream) const {
         if (tp_size <= 1 || send_bytes == 0) return;
         check(fn_allgather_(send_buf, recv_buf, send_bytes, kNcclUint8, comm_, stream), "ncclAllGather(u8)");
     }
 };
 #endif
+
+template <typename BroadcastFn, typename SignalAbortFn, typename SyncFn, typename DestroyGraphsFn, typename ShutdownFn, typename AbortFn>
+inline void teardown_tp_resources(
+    bool should_broadcast,
+    bool force_abort,
+    BroadcastFn&& broadcast_shutdown,
+    SignalAbortFn&& signal_abort,
+    SyncFn&& sync_streams,
+    DestroyGraphsFn&& destroy_graphs,
+    ShutdownFn&& comm_shutdown,
+    AbortFn&& comm_abort) {
+    bool peer_gone = force_abort;
+    if (should_broadcast) {
+        try {
+            broadcast_shutdown();
+        } catch (...) {
+            peer_gone = true;
+        }
+    }
+    if (peer_gone) {
+        signal_abort();
+    }
+    sync_streams();
+    destroy_graphs();
+    if (peer_gone) {
+        comm_abort();
+    } else {
+        comm_shutdown();
+    }
+}
 
 }

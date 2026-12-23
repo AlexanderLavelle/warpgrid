@@ -2,6 +2,7 @@
 #include <hip/hip_bf16.h>
 #include <hip/hip_runtime.h>
 #include <cstdint>
+#include <span>
 
 namespace ink {
 
@@ -107,6 +108,26 @@ void launch_qwen4_ple_ngram_lookup(
     __hip_bfloat16* d_out,
     hipStream_t stream);
 
+// PLE NVMe staging: dequant FP8 rows staged on the host into BF16 embeddings.
+// d_staged holds T*16*128 FP8 bytes gathered by the host (layout [t][h][128]);
+// d_out is T*2048 BF16. Replaces the shard-pointer read of launch_qwen4_ple_ngram_lookup
+// when the PLE table lives outside VRAM (WARPGRID_Q4_NVME_PLE=1).
+void launch_qwen4_ple_dequant_staged(
+    const uint8_t* d_staged, int n_rows, float weight_scale,
+    __hip_bfloat16* d_out, hipStream_t stream);
+
+// Standalone token-history update (same kernel launch_qwen4_ple_ngram_lookup runs
+// internally); exposed for the NVMe staged path which splits lookup into
+// host-stage -> dequant -> update.
+void launch_qwen4_ple_update_hist(
+    const int32_t* d_tokens, int T, int64_t* d_slot_tok_hist, hipStream_t stream);
+
+// Standalone batch token-history update (same kernel launch_qwen4_ple_ngram_lookup_batch
+// runs internally); exposed for the NVMe staged batch path.
+void launch_qwen4_ple_update_hist_batch(
+    const int32_t* d_tokens, int B, int L,
+    int64_t* const* d_slot_tok_hist_ptrs, hipStream_t stream);
+
 // PLE gate: gated_value[t, s, d] = sigmoid(sign(g)*sqrt(max(|g|,1e-6))) * value[t, d]
 // where g[t, s] = sum_d(key_norm[t, s, d] * query_norm[t, s, d]) / sqrt(D)
 void launch_qwen4_ple_gate(
@@ -130,6 +151,13 @@ void launch_qwen4_causal_conv1d_silu(
     __hip_bfloat16* out, int T, int C, int K, hipStream_t stream,
     __hip_bfloat16* snap_states = nullptr);
 
+// Packed BF16 [T, 8192 + 4096 + 32 + 32], four-tap convolution, no verification snapshots.
+bool try_qwen4_projected_conv_gfx1100(
+    const __hip_bfloat16* packed, const __hip_bfloat16* weights, __hip_bfloat16* state,
+    __hip_bfloat16* out, __hip_bfloat16* z, __hip_bfloat16* a, __hip_bfloat16* b,
+    int T, hipStream_t stream);
+
+// Optional scratch reuses the consumed packed input projection on gfx1100.
 // Linear Attention: Gated DeltaNet recurrent step (handles both T=1 decode and T>1 prefill)
 // Optional snap_states [T-1, 32, 128, 128] FP32 saves per-token post-step state for t < T-1
 void launch_qwen4_gated_delta_rule(
@@ -137,10 +165,11 @@ void launch_qwen4_gated_delta_rule(
     const __hip_bfloat16* A_log, const __hip_bfloat16* dt_bias,
     float* state, __hip_bfloat16* out,
     int T, int num_k_heads, int num_v_heads, int head_dim, hipStream_t stream,
-    float* snap_states = nullptr);
+    float* snap_states = nullptr, std::span<__hip_bfloat16> scratch = {});
 
 // Chunked WY-representation Gated DeltaNet Prefill (C=64, head_dim=128, CDNA 4 gfx950 MFMA)
 bool qwen4_rocm_supports_chunked_deltanet();
+bool qwen4_rocm_supports_chunked_deltanet_prefill();
 
 void launch_qwen4_deltanet_chunk_prep(
     const __hip_bfloat16* qkv_conv, const __hip_bfloat16* a, const __hip_bfloat16* b,
@@ -205,17 +234,27 @@ void launch_qwen4_qsa_prep_and_compress(
     int compress_ratio, float rope_theta, float eps, hipStream_t stream,
     __hip_bfloat16* snap_tail = nullptr);
 
+// Device aliases of the pinned, authoritative BF16 history for one layer.
+struct Qwen4MappedKV {
+    const __hip_bfloat16* k = nullptr;
+    const __hip_bfloat16* v = nullptr;
+};
+
 // Full Attention + QSA sparse attention + sigmoid(gate)
 // Attends causally to all tokens when total_len <= budget, or to top-(budget/4) QSA groups + tail when > budget
+// With mapped history, only the new token must already be in the device stage.
+// Single-token decode can reuse the idle split-attention workspace. An empty
+// or undersized span keeps the original attention kernel.
 void launch_qwen4_sparse_attn(
     const __hip_bfloat16* q, const __hip_bfloat16* gate,
-    const __hip_bfloat16* k_cache, const __hip_bfloat16* v_cache,
+    __hip_bfloat16* k_cache, __hip_bfloat16* v_cache,
     const __hip_bfloat16* idx_q, const __hip_bfloat16* comp_k_cache,
     float* d_group_scores, int32_t* d_selected_groups,
     __hip_bfloat16* out,
     int T, int start_pos, int Hq, int Hkv, int head_dim,
     int idx_heads, int idx_dim, int compress_ratio, int budget,
-    hipStream_t stream);
+    hipStream_t stream, const Qwen4MappedKV* history = nullptr,
+    std::span<float> decode_scratch = {});
 
 // HIP-Graph-safe T>=1 variants reading start_pos from device pointer d_pos
 void launch_qwen4_attn_qk_prep_dpos(
@@ -284,6 +323,22 @@ void launch_dequantize_nvfp4_to_bf16(
     const uint8_t* W_fp4, const uint8_t* W_sc, float global_scale,
     __hip_bfloat16* dst_bf16, int N, int K, hipStream_t stream);
 
+// The source records have the same layout as the disk staging buffer:
+// (weights, block scales) x (gate, up, down), then three FP32 scales.
+// Pass descriptors by value so the host can reuse them immediately.
+struct Qwen4ExpertBatch {
+    static constexpr int capacity = 8;
+    struct Entry { const uint8_t* src; int slot; };
+    Entry entries[capacity];
+};
+struct Qwen4ExpertPool {
+    uint8_t* weights[3];
+    uint8_t* scales[3];
+    float* globals[3];
+};
+void launch_qwen4_expert_gather(Qwen4ExpertBatch batch, int count, Qwen4ExpertPool pool,
+                                size_t weight_bytes, size_t scale_bytes, hipStream_t stream);
+
 // MoE Router: softmax(logits) -> top-K (K=8, E=256), norm_topk_prob=true
 void launch_qwen4_moe_router(
     const __hip_bfloat16* logits, int32_t* topk_ids, float* topk_weights,
@@ -302,6 +357,7 @@ void launch_qwen4_moe_nvfp4(
     int e_start = 0, int e_count = 256);
 
 // Grouped NVFP4 MoE for prefill (T >= 16): sorts tokens by expert and reuses expert weights across tiles
+// For cold pools, active_experts is the number of distinct valid routed slots.
 void launch_qwen4_moe_nvfp4_prefill(
     const __hip_bfloat16* x,
     const int32_t* topk_ids, const float* topk_weights,
@@ -319,7 +375,54 @@ void launch_qwen4_moe_nvfp4_prefill(
     __hip_bfloat16* out,
     int T, int E, int D, int inter, int K, hipStream_t stream,
     int e_start = 0, int e_count = -1,
+    int32_t* d_tile_buf = nullptr, int active_experts = 0);
+
+void launch_qwen4_moe_fp8(
+    const __hip_bfloat16* x,
+    const int32_t* topk_ids, const float* topk_weights,
+    const uint8_t* w_gate, const float* w_gate_sc,
+    const uint8_t* w_up,   const float* w_up_sc,
+    const uint8_t* w_down, const float* w_down_sc,
+    __hip_bfloat16* act_buf,
+    __hip_bfloat16* out,
+    int T, int D, int inter, int K, hipStream_t stream,
+    int e_start = 0, int e_count = 256);
+
+void launch_qwen4_moe_fp8_prefill(
+    const __hip_bfloat16* x,
+    const int32_t* topk_ids, const float* topk_weights,
+    const uint8_t* w_gate, const float* w_gate_sc,
+    const uint8_t* w_up,   const float* w_up_sc,
+    const uint8_t* w_down, const float* w_down_sc,
+    int32_t* d_exp_counts,
+    int32_t* d_exp_offsets,
+    int32_t* d_exp_cursors,
+    int32_t* d_sorted_tk,
+    int32_t* d_tk_to_sorted,
+    __hip_bfloat16* d_x_sorted,
+    __hip_bfloat16* act_buf,
+    __hip_bfloat16* d_down_sorted,
+    __hip_bfloat16* out,
+    int T, int E, int D, int inter, int K, hipStream_t stream,
+    int e_start = 0, int e_count = -1,
     int32_t* d_tile_buf = nullptr);
+
+void launch_qwen4_moe_shared_fp8(
+    const __hip_bfloat16* x,
+    const int32_t* topk_ids, const float* topk_weights,
+    const uint8_t* w_gate, const float* w_gate_sc,
+    const uint8_t* w_up,   const float* w_up_sc,
+    const uint8_t* w_down, const float* w_down_sc,
+    const __hip_bfloat16* sh_w_gate, const __hip_bfloat16* sh_w_up,
+    const __hip_bfloat16* sh_w_down, const __hip_bfloat16* sh_w_glogit,
+    __hip_bfloat16* act_buf, __hip_bfloat16* sh_act_buf, __hip_bfloat16* sh_glogit_buf,
+    __hip_bfloat16* out_or_null,
+    __hip_bfloat16* hyper_inout, const __hip_bfloat16* hc_inj_logits, int hc_count,
+    int T, int D, int inter, int sh_inter, int K, hipStream_t stream,
+    int e_start = 0, int e_count = 256,
+    const uint8_t* sh_w_gate_fp4 = nullptr, const uint8_t* sh_w_gate_sc = nullptr, float sh_w_gate_gs = 1.0f,
+    const uint8_t* sh_w_up_fp4 = nullptr, const uint8_t* sh_w_up_sc = nullptr, float sh_w_up_gs = 1.0f,
+    const uint8_t* sh_w_down_fp4 = nullptr, const uint8_t* sh_w_down_sc = nullptr, float sh_w_down_gs = 1.0f);
 
 // Pre-swizzle NVFP4 weights & scales into 100%-coalesced wave64 16x16x32 MFMA layout
 void launch_qwen4_swizzle_nvfp4_mfma(
@@ -491,7 +594,10 @@ void launch_qwen4_moe_shared_nvfp4(
     __hip_bfloat16* out_or_null,
     __hip_bfloat16* hyper_inout, const __hip_bfloat16* hc_inj_logits, int hc_count,
     int T, int D, int inter, int sh_inter, int K, hipStream_t stream,
-    int e_start = 0, int e_count = 256);
+    int e_start = 0, int e_count = 256,
+    const uint8_t* sh_w_gate_fp4 = nullptr, const uint8_t* sh_w_gate_sc = nullptr, float sh_w_gate_gs = 1.0f,
+    const uint8_t* sh_w_up_fp4 = nullptr, const uint8_t* sh_w_up_sc = nullptr, float sh_w_up_gs = 1.0f,
+    const uint8_t* sh_w_down_fp4 = nullptr, const uint8_t* sh_w_down_sc = nullptr, float sh_w_down_gs = 1.0f);
 
 void launch_qwen4_hc_down_silu(
     const __hip_bfloat16* x, const __hip_bfloat16* w, __hip_bfloat16* out,
@@ -666,5 +772,64 @@ void launch_qwen4_df2_store_ring_kv(
     const __hip_bfloat16* k_in, const __hip_bfloat16* v_in,
     __hip_bfloat16* k_cache, __hip_bfloat16* v_cache,
     int T, int start_pos, int cap, int kv_dim, hipStream_t stream);
+
+void launch_qwen4_attn_qk_prep_and_cache_fp8(
+    const __hip_bfloat16* q_proj_out, const __hip_bfloat16* k_in, const __hip_bfloat16* v_in,
+    const __hip_bfloat16* q_norm_w, const __hip_bfloat16* k_norm_w,
+    __hip_bfloat16* q_out, __hip_bfloat16* gate_out,
+    uint8_t* k_cache_fp8, uint8_t* v_cache_fp8,
+    float* k_scale, float* v_scale,
+    int T, int start_pos, int Hq, int Hkv, int head_dim, int rotary_dim,
+    float rope_theta, float eps, hipStream_t stream);
+
+void launch_qwen4_attn_qk_prep_dpos_fp8(
+    const __hip_bfloat16* q_proj_out, const __hip_bfloat16* k_in, const __hip_bfloat16* v_in,
+    const __hip_bfloat16* q_norm_w, const __hip_bfloat16* k_norm_w,
+    __hip_bfloat16* q_out, __hip_bfloat16* gate_out,
+    uint8_t* k_cache_fp8, uint8_t* v_cache_fp8,
+    float* k_scale, float* v_scale,
+    int T, const int32_t* d_pos, int Hq, int Hkv, int head_dim, int rotary_dim,
+    float rope_theta, float eps, hipStream_t stream);
+
+void launch_qwen4_attn_qk_prep_batch_fp8(
+    const __hip_bfloat16* q_proj_out, const __hip_bfloat16* k_in, const __hip_bfloat16* v_in,
+    const __hip_bfloat16* q_norm_w, const __hip_bfloat16* k_norm_w,
+    __hip_bfloat16* q_out, __hip_bfloat16* gate_out,
+    uint8_t* const* d_k_caches_fp8, uint8_t* const* d_v_caches_fp8,
+    float* const* d_k_scales, float* const* d_v_scales,
+    int B, int L, const int32_t* d_positions,
+    int Hq, int Hkv, int head_dim, int rotary_dim,
+    float rope_theta, float eps, hipStream_t stream, int qkv_stride = 0);
+
+void launch_qwen4_sparse_attn_fp8(
+    const __hip_bfloat16* q, const __hip_bfloat16* gate,
+    const uint8_t* k_cache_fp8, const uint8_t* v_cache_fp8,
+    const float* k_scale, const float* v_scale,
+    const __hip_bfloat16* idx_q, const __hip_bfloat16* comp_k_cache,
+    float* d_group_scores, int32_t* d_selected_groups,
+    __hip_bfloat16* out,
+    int T, int start_pos, int Hq, int Hkv, int head_dim,
+    int idx_heads, int idx_dim, int compress_ratio, int budget,
+    hipStream_t stream);
+
+void launch_qwen4_sparse_attn_dpos_fp8(
+    const __hip_bfloat16* q, const __hip_bfloat16* gate,
+    const uint8_t* k_cache_fp8, const uint8_t* v_cache_fp8,
+    const float* k_scale, const float* v_scale,
+    const __hip_bfloat16* idx_q, const __hip_bfloat16* comp_k_cache,
+    float* d_group_scores, int32_t* d_selected_groups,
+    __hip_bfloat16* out,
+    int T, const int32_t* d_pos, int max_groups_stride, int Hq, int Hkv, int head_dim,
+    int idx_heads, int idx_dim, int compress_ratio, int budget,
+    hipStream_t stream, float* d_split_buf = nullptr);
+
+void launch_qwen4_dense_attn_batch_fp8(
+    const __hip_bfloat16* q, const __hip_bfloat16* gate,
+    uint8_t* const* d_k_caches_fp8, uint8_t* const* d_v_caches_fp8,
+    float* const* d_k_scales, float* const* d_v_scales,
+    __hip_bfloat16* out, int B, int L, const int32_t* d_positions,
+    int Hq, int Hkv, int head_dim, hipStream_t stream,
+    float* d_split_buf = nullptr, int split_cap_ts = 0,
+    uint8_t* out_fp8 = nullptr);
 
 } // namespace ink

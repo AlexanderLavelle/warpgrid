@@ -5,6 +5,7 @@
 // or a single-file GGUF model, without loading any weights. main.cpp uses this to route:
 //   Inkling2 -> Inkling2Model, Qwen4 -> Qwen4Model (both unchanged),
 //   QwenDense / DeepSeekDistill / LlamaGeneric / DeepSeekV2MLA -> GenericTransformerModel (portable CPU engine).
+#include "fitq_loader.hpp"
 #include "gguf_loader.hpp"
 #include "json.hpp"
 #include <filesystem>
@@ -20,19 +21,23 @@ enum class ModelFamily {
     Inkling2,        // inkling2 / inkling2_loop (first-class CUDA/Metal/ROCm Inkling2Model)
     Qwen4,           // qwen4_moe NVFP4 MoE + Gated DeltaNet (first-class CUDA/Metal/ROCm Qwen4Model)
     Ergo,            // Amazon-FMR/Ergo 1.1T/55B active MoE (first-class CUDA ErgoModel)
+    MuseGlimmer,
+    NemoChonk,
     QwenDense,       // Qwen 3.7+ (qwen3_7 / qwen3_7_moe; Qwen < 3.7 retired)
     DeepSeekDistill, // (retired: DeepSeek < 4.1 Flash blocked at detection time)
     DeepSeekV2MLA,   // DeepSeek 4.1 Flash+ / Kimi-K2 MLA + MoE (DeepSeek < 4.1 Flash retired)
     LlamaGeneric,    // llama / mistral / smollm3 / gemma3+ (Gemma < 3 retired)
 };
 
-enum class ModelSource { None, ConfigJson, Gguf };
+enum class ModelSource { None, ConfigJson, Gguf, Fitq };
 
 inline const char* model_family_name(ModelFamily f) {
     switch (f) {
         case ModelFamily::Inkling2: return "Inkling2";
         case ModelFamily::Qwen4: return "Qwen4";
         case ModelFamily::Ergo: return "Ergo";
+        case ModelFamily::MuseGlimmer: return "MuseGlimmer";
+        case ModelFamily::NemoChonk: return "NemoChonk";
         case ModelFamily::QwenDense: return "QwenDense";
         case ModelFamily::DeepSeekDistill: return "DeepSeekDistill";
         case ModelFamily::DeepSeekV2MLA: return "DeepSeekV2MLA";
@@ -106,6 +111,33 @@ inline bool read_text_file(const std::string& path, std::string& out, size_t max
     out.resize((size_t)n);
     f.read(out.data(), n);
     return (bool)f;
+}
+
+inline bool resolve_safe_child_path(const std::string& dir, const char* filename, std::string& out) {
+    if (dir.empty() || filename == nullptr || filename[0] == '\0') return false;
+    if (dir.find('\0') != std::string::npos || dir.find("..") != std::string::npos) return false;
+    const std::string fn(filename);
+    if (fn == "." || fn == ".." || fn.find('/') != std::string::npos ||
+        fn.find('\\') != std::string::npos || fn.find("..") != std::string::npos) {
+        return false;
+    }
+    std::error_code ec;
+    const std::filesystem::path base = std::filesystem::weakly_canonical(std::filesystem::path(dir), ec);
+    if (ec || base.empty() || !std::filesystem::is_directory(base, ec)) return false;
+    const std::filesystem::path candidate = base / fn;
+    if (candidate.parent_path() != base) return false;
+    const std::string base_s = base.string();
+    const std::string cand_s = candidate.string();
+    if (cand_s.size() <= base_s.size() || cand_s.compare(0, base_s.size(), base_s) != 0) return false;
+    if (!std::filesystem::is_regular_file(candidate, ec) || ec) return false;
+    out = cand_s;
+    return true;
+}
+
+inline bool read_safe_child_text_file(const std::string& dir, const char* filename, std::string& out, size_t max_bytes = (64u << 20)) {
+    std::string safe_path;
+    if (!resolve_safe_child_path(dir, filename, safe_path)) return false;
+    return read_text_file(safe_path, out, max_bytes);
 }
 
 // DeepSeek-R1 chat markers (full-width bars). Present in R1 / R1-Distill tokenizers and chat templates.
@@ -195,6 +227,7 @@ inline ModelFamily classify_arch(const std::string& arch) {
     if (arch == "inkling2" || arch == "inkling2_loop" || arch == "inkling") return ModelFamily::Inkling2;
     if (arch == "qwen4_moe" || arch == "qwen4_moe_text" || arch == "qwen4") return ModelFamily::Qwen4;
     if (arch == "ergo") return ModelFamily::Ergo;
+    if (arch == "muse_glimmer" || arch == "muse_glimmer_text") return ModelFamily::MuseGlimmer;
     if (arch == "qwen3_7" || arch == "qwen37" || arch == "qwen3_7_moe" || arch == "qwen37moe")
         return ModelFamily::QwenDense;
     if (arch == "deepseek4_flash" || arch == "deepseek41_flash" ||
@@ -246,6 +279,7 @@ inline ModelFamilyInfo detect_from_config_json(const json::Value& root, const st
         if (detail::icontains(archs, "Inkling2")) info.family = ModelFamily::Inkling2;
         else if (detail::icontains(archs, "Qwen4Moe")) info.family = ModelFamily::Qwen4;
         else if (detail::icontains(archs, "ErgoForCausalLM")) info.family = ModelFamily::Ergo;
+        else if (detail::icontains(archs, "MuseGlimmer")) info.family = ModelFamily::MuseGlimmer;
         else if (detail::icontains(archs, "DeepseekV4") || detail::icontains(archs, "Deepseek4")) info.family = ModelFamily::DeepSeekV2MLA;
         else if (detail::icontains(archs, "Qwen3_7") || detail::icontains(archs, "Qwen37")) info.family = ModelFamily::QwenDense;
         else if (detail::icontains(archs, "Gemma3") || detail::icontains(archs, "Gemma4") ||
@@ -299,8 +333,11 @@ inline ModelFamilyInfo detect_from_config_json(const json::Value& root, const st
 }
 
 // Tokenizer models (GGUF tokenizer.ggml.model) the generic engine's Tokenizer can run: byte-level BPE
-// ("gpt2": Qwen, Llama-3, DeepSeek, SmolLM3) and SentencePiece ("llama": Gemma 3/4/5, Llama-2, Mistral).
-inline bool gguf_tokenizer_model_supported(const std::string& model) { return model == "gpt2" || model == "llama"; }
+// ("gpt2": Qwen, Llama-3, DeepSeek, SmolLM3), SentencePiece ("llama": Gemma 3/4/5, Llama-2, Mistral),
+// and native "gemma4".
+inline bool gguf_tokenizer_model_supported(const std::string& model) {
+    return model == "gpt2" || model == "llama" || model == "gemma4";
+}
 
 // ---- GGUF ----
 inline ModelFamilyInfo detect_from_gguf(const gguf::GgufFile& g) {
@@ -353,11 +390,8 @@ inline ModelFamilyInfo detect_from_gguf(const gguf::GgufFile& g) {
     std::string tmpl = g.get_str("tokenizer.chat_template");
     info.deepseek_r1_template = detail::has_deepseek_r1_markers(tmpl);
     detail::finalize_runnable(info);
-    if (info.runnable_generic && is_gemma_arch(info.arch)) {
-        if (info.arch == "gemma4" && info.is_moe) {
-            info.runnable_generic = false;
-            info.note = "Gemma 4 parallel dense+MoE layers are not yet executed by the generic CPU engine";
-        } else if (info.ple_dim > 0 || info.ple_vocab_size > 0) {
+    if (info.runnable_generic && is_gemma_arch(info.arch) && info.arch != "gemma4") {
+        if (info.ple_dim > 0 || info.ple_vocab_size > 0) {
             info.runnable_generic = false;
             info.note = "per-layer embeddings (PLE) in " + info.arch + " are not yet executed by the generic CPU engine";
         } else if (info.kv_shared_layers > 0) {
@@ -381,11 +415,10 @@ inline ModelFamilyInfo detect_from_gguf(const gguf::GgufFile& g) {
             }
         }
     }
-    // The weights may be runnable while the tokenizer is not (e.g. Mistral/Llama-2 SentencePiece GGUFs):
-    // refuse at detection time instead of failing later in configure_tokenizer_from_gguf.
     if (info.runnable_generic) {
         const std::string tok_model = g.get_str("tokenizer.ggml.model");
-        const bool tok_ok = (tok_model == "gpt2") || (tok_model == "llama" && is_gemma_arch(info.arch));
+        const bool tok_ok = (tok_model == "gpt2") || (tok_model == "gemma4") ||
+                            (tok_model == "llama" && is_gemma_arch(info.arch));
         if (!tok_ok) {
             info.runnable_generic = false;
             info.note = "tokenizer model '" + tok_model +
@@ -411,7 +444,58 @@ inline ModelFamilyInfo detect_model_family(const std::string& path) {
             g.open(path);
             return detect_from_gguf(g);
         }
+        std::error_code ec;
+        if (std::filesystem::is_directory(path, ec)) {
+            size_t fitq_count = 0u;
+            for (const auto& entry : std::filesystem::directory_iterator(path, ec)) {
+                if (ec) break;
+                std::error_code fec;
+                if (entry.is_regular_file(fec) && entry.path().extension() == ".fitq") {
+                    ++fitq_count;
+                }
+            }
+            if (fitq_count > 1u) {
+                (void)find_fitq_file(path);
+            }
+            if (fitq_count == 1u) {
+                std::string cfg_text;
+                if (detail::read_safe_child_text_file(path, "config.json", cfg_text)) {
+                    auto root = json::parse(cfg_text);
+                    std::string tok_text;
+                    detail::read_safe_child_text_file(path, "tokenizer_config.json", tok_text, 8u << 20);
+                    info = detect_from_config_json(root, tok_text);
+                    info.source = ModelSource::Fitq;
+                    if (info.family == ModelFamily::Unknown && info.note.empty()) {
+                        info.family = ModelFamily::LlamaGeneric;
+                        info.runnable_generic = true;
+                    }
+                    return info;
+                }
+                info.source = ModelSource::Fitq;
+                info.family = ModelFamily::Unknown;
+                info.runnable_generic = false;
+                info.note = "FITQ directory missing config.json at " + path;
+                return info;
+            }
+        }
         std::string cfg_text;
+        if (detail::read_text_file(path + "/params.json", cfg_text)) {
+            auto root = json::parse(cfg_text);
+            if (root.is_object() &&
+                root.contains("hybrid_layer_pattern") && root["hybrid_layer_pattern"].is_string() &&
+                root.contains("gdp") && root["gdp"].is_object()) {
+                info.source = ModelSource::ConfigJson;
+                info.family = ModelFamily::NemoChonk;
+                info.arch = "nemochonk";
+                info.num_layers = root["n_layers"].as_int(0);
+                info.hidden_size = root["dim"].as_int(0);
+                info.context_length = root.contains("max_position_embeddings")
+                    ? root["max_position_embeddings"].as_i64(0) : 0;
+                info.is_moe = root.contains("moe") && root["moe"].is_object();
+                info.hybrid_linear_attention = true;
+                return info;
+            }
+        }
         if (!detail::read_text_file(path + "/config.json", cfg_text)) {
             info.note = "no config.json or GGUF file at " + path;
             return info;
@@ -430,7 +514,10 @@ inline ModelFamilyInfo detect_model_family(const std::string& path) {
 
 // Should main.cpp route this model to the portable GenericTransformerModel?
 inline bool routes_to_generic(const ModelFamilyInfo& info) {
-    return info.source == ModelSource::Gguf ||
+    if (info.source == ModelSource::Fitq && info.family == ModelFamily::Qwen4) {
+        return false;
+    }
+    return info.source == ModelSource::Gguf || info.source == ModelSource::Fitq ||
            info.family == ModelFamily::QwenDense || info.family == ModelFamily::DeepSeekDistill ||
            info.family == ModelFamily::LlamaGeneric || info.family == ModelFamily::DeepSeekV2MLA;
 }

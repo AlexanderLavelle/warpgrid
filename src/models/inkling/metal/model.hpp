@@ -1,6 +1,9 @@
 #pragma once
+#include "elastic_decode.hpp"
 #include "models/inkling/config.hpp"
 #include "prefix_cache.hpp"
+#include "runtime_profile.hpp"
+#include "hicache_policy.hpp"
 #include "safetensors.hpp"
 #include "sampling.hpp"
 #include "ssd_prefix_cache.hpp"
@@ -50,6 +53,7 @@ public:
     bool max_slots_explicit = false;
     bool max_chunk_explicit = false;
     double vram_budget_gb = 0.0;
+    double hicache_ram_gb = -1.0;
     std::string ssd_cache_dir;
     double ssd_cache_gb = 8.0;
     SsdPrefixCacheStore ssd_cache;
@@ -150,6 +154,14 @@ public:
     }
 
     int max_dspark_slots() const;
+    ElasticDecodePolicy elastic_decode_policy() const {
+        return elastic_policy_for(ElasticModelFamily::Inkling2Mini, !dflash2_dir.empty());
+    }
+    int effective_batch_draft_k(int batch_size, int requested_k, bool any_stochastic = false) const {
+        if (max_dspark_slots() <= 0 || draft_k <= 0) return 0;
+        return elastic_batch_draft_k(
+            elastic_decode_policy(), batch_size, requested_k, any_stochastic, max_batch_tokens);
+    }
 
     void draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0,
                       const DFlash2SelectParams* sel_params = nullptr, DraftTokenDist* h_out_q = nullptr);
@@ -170,6 +182,7 @@ public:
     void run_tp_worker_loop() {}
     void shutdown_tp_workers() {}
     bool has_vision() const;
+    void fill_runtime_profile(RuntimeProfile& p) const;
     void prepare_slot_vision(int slot_id, const std::vector<PreprocessedImage>& images,
                              const std::vector<int32_t>& prompt_ids, int32_t image_token_id);
     void clear_slot_vision(int slot_id);

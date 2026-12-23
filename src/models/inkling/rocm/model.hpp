@@ -1,6 +1,8 @@
 #pragma once
+#include "elastic_decode.hpp"
 #include "models/inkling/config.hpp"
 #include "prefix_cache.hpp"
+#include "hicache_policy.hpp"
 #include "safetensors.hpp"
 #include "sampling.hpp"
 #include "vision_preprocess.hpp"
@@ -46,6 +48,7 @@ public:
     bool local_kv_fp8 = true;
     bool kv_int4 = false;
     double kv_budget_gb = 0.0;
+    double hicache_ram_gb = -1.0;
     bool profile_stages = false;
 
     Inkling2Model();
@@ -126,6 +129,14 @@ public:
                                      const int32_t* slot_ids, const int32_t* aux_tok_offsets, int B);
 
     int max_dspark_slots() const;
+    ElasticDecodePolicy elastic_decode_policy() const {
+        return elastic_policy_for(ElasticModelFamily::Inkling2Mini, !dflash2_dir.empty());
+    }
+    int effective_batch_draft_k(int batch_size, int requested_k, bool any_stochastic = false) const {
+        if (max_dspark_slots() <= 0 || draft_k <= 0) return 0;
+        return elastic_batch_draft_k(
+            elastic_decode_policy(), batch_size, requested_k, any_stochastic, max_batch_tokens);
+    }
 
     void draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0,
                       const DFlash2SelectParams* sel_params = nullptr, DraftTokenDist* h_out_q = nullptr);

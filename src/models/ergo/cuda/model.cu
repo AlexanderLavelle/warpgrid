@@ -1,6 +1,8 @@
 #include "telemetry.hpp"
+#include "async_io.hpp"
 #include "models/ergo/cuda/model.hpp"
 #include "cuda/kernels_exl3.cuh"
+#include <cuda_fp8.h>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -14,14 +16,23 @@
 namespace ink {
 
 ErgoModel::~ErgoModel() {
+    bool peer_gone = false;
     if (tp_size > 1 && tp_rank == 0) {
         try {
             TpStepCmd cmd{};
             cmd.op = TpOp::Shutdown;
             tp_comm.ctrl.broadcast_cmd(cmd, {}, {}, {});
-        } catch (...) {}
+        } catch (...) {
+            peer_gone = true;
+        }
     }
-    tp_comm.shutdown();
+    if (stream) cudaStreamSynchronize(stream);
+    cuda_exl3::clear_exl3_fp8_dense_scale_cache();
+    if (peer_gone) {
+        tp_comm.abort();
+    } else {
+        tp_comm.shutdown();
+    }
     if (!hot_log_path.empty() && !hot_profile.empty()) {
         hot_profile.save_json(hot_log_path);
     }
@@ -81,6 +92,20 @@ ErgoModel::~ErgoModel() {
     }
     if (!h_topk_ids.empty()) cudaHostUnregister(h_topk_ids.data());
     if (!h_topk_wts.empty()) cudaHostUnregister(h_topk_wts.data());
+    if (hicache_io_ev) {
+        cudaEventDestroy(hicache_io_ev);
+        hicache_io_ev = nullptr;
+    }
+    for (size_t i = 0; i < hicache_host_allocs.size(); ++i) {
+        if (!hicache_host_allocs[i]) continue;
+        if (i < hicache_host_is_pinned.size() && hicache_host_is_pinned[i]) {
+            cudaFreeHost(hicache_host_allocs[i]);
+        } else {
+            std::free(hicache_host_allocs[i]);
+        }
+    }
+    hicache_host_allocs.clear();
+    hicache_host_is_pinned.clear();
     for (void* p : owned_allocs) {
         if (p) cudaFree(p);
     }
@@ -242,16 +267,179 @@ static uint16_t validate_exl3_triple(const SafetensorsFile& st, const std::strin
     return bpb;
 }
 
+static void pread_exact_slice(int fd, uint64_t offset, uint8_t* dst, size_t len) {
+    size_t done = 0;
+    while (done < len) {
+#ifdef _WIN32
+        const auto n = win32::pread_fd(fd, dst + done, len - done, static_cast<int64_t>(offset + done));
+#else
+        const ssize_t n = ::pread(fd, dst + done, len - done, static_cast<off_t>(offset + done));
+#endif
+        if (n > 0) {
+            done += static_cast<size_t>(n);
+            continue;
+        }
+        if (n == 0) {
+            throw std::runtime_error("Incomplete EXL3 expert read");
+        }
+        const int err = errno;
+        if (err == EINTR) continue;
+        throw std::system_error(err, std::generic_category(), "EXL3 expert pread failed");
+    }
+}
+
 static void read_exl3_expert_blob(const SafetensorsFile& st, const std::string& ep,
                                   const ErgoExpertLayout& layout, uint8_t* dst) {
-    ExpertReadBatch<6> batch(dst, layout.total_bytes);
-    batch.tensor(st, ep + "up_proj.trellis", 0, layout.off_up_a, layout.len_up_a);
-    batch.tensor(st, ep + "up_proj.suh", 0, layout.off_up_sc, layout.len_up_sc);
-    batch.tensor(st, ep + "up_proj.svh", 0, layout.off_up_b, layout.len_up_b);
-    batch.tensor(st, ep + "down_proj.trellis", 0, layout.off_down_a, layout.len_down_a);
-    batch.tensor(st, ep + "down_proj.suh", 0, layout.off_down_sc, layout.len_down_sc);
-    batch.tensor(st, ep + "down_proj.svh", 0, layout.off_down_b, layout.len_down_b);
-    batch.execute();
+    struct SliceSpec {
+        const char* suffix;
+        size_t dest_off;
+        size_t len;
+    };
+    const SliceSpec specs[6] = {
+        {"up_proj.trellis",   layout.off_up_a,    layout.len_up_a},
+        {"up_proj.suh",       layout.off_up_sc,   layout.len_up_sc},
+        {"up_proj.svh",       layout.off_up_b,    layout.len_up_b},
+        {"down_proj.trellis", layout.off_down_a,  layout.len_down_a},
+        {"down_proj.suh",     layout.off_down_sc, layout.len_down_sc},
+        {"down_proj.svh",     layout.off_down_b,  layout.len_down_b},
+    };
+
+    struct ResolvedPart {
+        SafetensorsFile::ResolvedSlice rs;
+        size_t dest_off = 0;
+        size_t len = 0;
+        bool use_direct = false;
+        uint64_t io_off = 0;
+        size_t io_len = 0;
+        size_t bounce_off = 0;
+        size_t rel = 0;
+        bool direct_into_dst = false;
+        size_t chunk_begin = 0;
+        size_t chunk_end = 0;
+    };
+
+    std::array<ResolvedPart, 6> parts{};
+    size_t total_bounce = 0;
+    bool any_large = false;
+    for (size_t i = 0; i < 6; ++i) {
+        auto& p = parts[i];
+        p.dest_off = specs[i].dest_off;
+        p.len = specs[i].len;
+        if (p.len == 0) continue;
+        if (!dst || p.dest_off > layout.total_bytes || p.len > layout.total_bytes - p.dest_off) {
+            throw std::out_of_range("EXL3 expert destination out of bounds");
+        }
+        p.rs = st.resolve(ep + specs[i].suffix);
+        if (p.rs.file_offset < 0 || p.len > p.rs.nbytes) {
+            throw std::out_of_range("EXL3 expert tensor slice out of bounds");
+        }
+        if (p.len >= 512u * 1024u) any_large = true;
+#ifdef __linux__
+        static const bool allow_odirect = []() {
+            const char* ev = std::getenv("WARPGRID_ERGO_ODIRECT");
+            return !(ev && ev[0] == '0');
+        }();
+        if (allow_odirect && p.rs.fd_direct >= 0) {
+            constexpr uint64_t kAlign = 4096ULL;
+            const uint64_t foff = static_cast<uint64_t>(p.rs.file_offset);
+            const uint64_t aoff = foff & ~(kAlign - 1ULL);
+            const size_t rel = static_cast<size_t>(foff - aoff);
+            const size_t alen = static_cast<size_t>((rel + p.len + kAlign - 1ULL) & ~(kAlign - 1ULL));
+            p.use_direct = true;
+            p.io_off = aoff;
+            p.io_len = alen;
+            p.rel = rel;
+            const uintptr_t dst_addr = reinterpret_cast<uintptr_t>(dst + p.dest_off);
+            if (rel == 0 && alen == p.len && (dst_addr & (kAlign - 1ULL)) == 0) {
+                p.direct_into_dst = true;
+            } else {
+                p.direct_into_dst = false;
+                p.bounce_off = total_bounce;
+                total_bounce += alen;
+            }
+            continue;
+        }
+#endif
+        p.use_direct = false;
+        p.io_off = static_cast<uint64_t>(p.rs.file_offset);
+        p.io_len = p.len;
+        p.direct_into_dst = true;
+    }
+
+#ifdef __linux__
+    if (any_large) {
+        struct ErgoIoCtx {
+            AsyncBlockReader reader{64u, true};
+            AlignedPinnedBuffer bounce;
+            std::vector<ExpertFileRange> ranges;
+            std::vector<int64_t> results;
+        };
+        thread_local ErgoIoCtx ctx;
+        if (ctx.reader.has_io_uring()) {
+            if (total_bounce > ctx.bounce.capacity()) {
+                ctx.bounce.allocate(total_bounce, /*pin_if_cuda=*/false);
+            }
+            uint8_t* bounce_base = static_cast<uint8_t*>(ctx.bounce.data());
+            ctx.ranges.clear();
+            constexpr size_t kChunkBytes = 512u * 1024u;
+            for (size_t i = 0; i < 6; ++i) {
+                auto& p = parts[i];
+                if (p.len == 0) continue;
+                p.chunk_begin = ctx.ranges.size();
+                uint8_t* io_dst = p.direct_into_dst ? (dst + p.dest_off) : (bounce_base + p.bounce_off);
+                const int io_fd = p.use_direct ? p.rs.fd_direct : p.rs.fd;
+                const int fb_fd = p.use_direct ? p.rs.fd : -1;
+                size_t pos = 0;
+                while (pos < p.io_len) {
+                    const size_t n = std::min(kChunkBytes, p.io_len - pos);
+                    ctx.ranges.push_back(ExpertFileRange{io_fd, p.io_off + pos, io_dst + pos, n, 0, -1, fb_fd});
+                    pos += n;
+                }
+                p.chunk_end = ctx.ranges.size();
+            }
+            ctx.results.assign(ctx.ranges.size(), -ENOSYS);
+            const bool ran = ctx.reader.submit_expert_ranges(
+                ctx.ranges.data(), ctx.ranges.size(), ctx.results.data());
+            if (ran) {
+                for (size_t i = 0; i < 6; ++i) {
+                    const auto& p = parts[i];
+                    if (p.len == 0) continue;
+                    bool ok = true;
+                    size_t got_total = 0;
+                    for (size_t k = p.chunk_begin; k < p.chunk_end; ++k) {
+                        const int64_t res = ctx.results[k];
+                        const auto& r = ctx.ranges[k];
+                        if (res <= 0 || static_cast<size_t>(res) > r.size) {
+                            ok = false;
+                            break;
+                        }
+                        got_total += static_cast<size_t>(res);
+                        if (static_cast<size_t>(res) < r.size) {
+                            // Short read (e.g. EOF on O_DIRECT aligned tail): only OK if it covers the requested bytes.
+                            if (k + 1 != p.chunk_end || got_total < p.rel + p.len) {
+                                ok = false;
+                            }
+                            break;
+                        }
+                    }
+                    if (!ok || got_total < p.rel + p.len) {
+                        pread_exact_slice(p.rs.fd, static_cast<uint64_t>(p.rs.file_offset),
+                                          dst + p.dest_off, p.len);
+                    } else if (!p.direct_into_dst) {
+                        std::memcpy(dst + p.dest_off, bounce_base + p.bounce_off + p.rel, p.len);
+                    }
+                }
+                return;
+            }
+        }
+    }
+#endif
+
+    for (size_t i = 0; i < 6; ++i) {
+        const auto& p = parts[i];
+        if (p.len == 0) continue;
+        pread_exact_slice(p.rs.fd, static_cast<uint64_t>(p.rs.file_offset), dst + p.dest_off, p.len);
+    }
 }
 
 ErgoLinearWeight ErgoModel::upload_linear(const SafetensorsFile& st, const std::string& name, int rows, int cols, bool need_gemm_scratch) {
@@ -697,15 +885,15 @@ void ErgoModel::gemm_bf16_to_f32_nt(int M, int N, int K, const __nv_bfloat16* A,
 
 void ErgoModel::linear_proj(int M, const __nv_bfloat16* A, const ErgoLinearWeight& W, __nv_bfloat16* C) {
     if (W.is_exl3()) {
-        if (ErgoExl3Spec::is_integer_bpb(W.exl3_bpb)) {
-            const uint32_t bits = (uint32_t)(W.exl3_bpb >> 4);
-            const bool cuda_exl3_ok = (bits == 2u || bits == 3u || bits == 4u || bits == 5u || bits == 6u || bits == 8u);
+        if (ErgoExl3Spec::is_integer_bpb(W.exl3_bpb) || ErgoExl3Spec::is_half_bpb(W.exl3_bpb)) {
+            const uint32_t bits_x2 = (uint32_t)(W.exl3_bpb >> 3);
+            const bool cuda_exl3_ok = (bits_x2 >= 2u && bits_x2 <= 16u);
             if (cuda_exl3_ok) {
                 if (M == 1) {
                     ergo_bf16_to_f32(A, d_exl3_x_f32, W.cols, stream);
                     cuda_exl3::launch_exl3_gemv(
                         d_exl3_x_f32, W.exl3_trellis, W.exl3_suh, W.exl3_svh,
-                        d_exl3_xh, d_exl3_y_f32, 1u, (uint32_t)W.rows, (uint32_t)W.cols, bits, stream);
+                        d_exl3_xh, d_exl3_y_f32, 1u, (uint32_t)W.rows, (uint32_t)W.cols, bits_x2, stream);
                     ergo_f32_to_bf16(d_exl3_y_f32, C, W.rows, stream);
                     return;
                 }
@@ -715,7 +903,7 @@ void ErgoModel::linear_proj(int M, const __nv_bfloat16* A, const ErgoLinearWeigh
                         reinterpret_cast<uint16_t*>(d_exl3_xh), (uint32_t)M, (uint32_t)W.cols, stream);
                     cuda_exl3::launch_exl3_gemv_from_xh_f16(
                         reinterpret_cast<const uint16_t*>(d_exl3_xh), W.exl3_trellis, W.exl3_svh,
-                        d_exl3_y_f32, (uint32_t)M, (uint32_t)W.rows, (uint32_t)W.cols, bits, stream);
+                        d_exl3_y_f32, (uint32_t)M, (uint32_t)W.rows, (uint32_t)W.cols, bits_x2, stream);
                     ergo_f32_to_bf16(d_exl3_y_f32, C, (int64_t)M * W.rows, stream);
                     return;
                 }
@@ -724,7 +912,7 @@ void ErgoModel::linear_proj(int M, const __nv_bfloat16* A, const ErgoLinearWeigh
                     reinterpret_cast<uint16_t*>(d_exl3_xh), (uint32_t)M, (uint32_t)W.cols, stream);
                 cuda_exl3::launch_exl3_prefill_dense_f16_to_bf16(
                     reinterpret_cast<const uint16_t*>(d_exl3_xh), W.exl3_trellis, W.exl3_svh,
-                    reinterpret_cast<uint16_t*>(C), (uint32_t)M, (uint32_t)W.rows, (uint32_t)W.cols, bits, stream);
+                    reinterpret_cast<uint16_t*>(C), (uint32_t)M, (uint32_t)W.rows, (uint32_t)W.cols, bits_x2, stream);
                 return;
             }
         }
@@ -768,6 +956,13 @@ void ErgoModel::run_exl3_expert_single(
     const uint16_t* dn_suh = reinterpret_cast<const uint16_t*>(blob + layout.off_down_sc);
     const uint16_t* dn_svh = reinterpret_cast<const uint16_t*>(blob + layout.off_down_b);
 
+    if (ergo_exl3_expert_fused_mma(
+            x_bf16, nullptr,
+            up_trellis, up_suh, up_svh, layout.up_bpb,
+            dn_trellis, dn_suh, dn_svh, layout.down_bpb,
+            xh_buf, out_f32, 1, layout.moe_inter, layout.hidden_size, st_exec)) {
+        return;
+    }
     ergo_exl3_gemv_bf16_in(
         x_bf16, up_trellis, up_suh, up_svh,
         xh_buf, inter_out, nullptr, 1, layout.moe_inter, layout.hidden_size,
@@ -807,12 +1002,36 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
     num_kv_blocks = max_slots * ((max_seq_len + 63) / 64 + 2);
     num_snapshots = 0;
 
+    if (const char* ev = std::getenv("WARPGRID_ERGO_COLD_TOP_P"); ev && ev[0] != '\0') {
+        float v = std::strtof(ev, nullptr);
+        if (v > 0.0f && v <= 1.0f) router_cold_top_p = v;
+    }
+    if (const char* ev = std::getenv("WARPGRID_ERGO_COLD_DROP_WT"); ev && ev[0] != '\0') {
+        float v = std::strtof(ev, nullptr);
+        if (v >= 0.0f && v < 1.0f) router_cold_drop_wt = v;
+    }
+
     tp_plan = ErgoTpPlan::make(cfg, tp_size, tp_rank);
     if (tp_size > 1) {
         tp_comm.init(tp_size, tp_rank, tp_master);
         ergo_tp_validate_config_agreement(
             tp_comm.ctrl, tp_size, tp_rank,
             ErgoTpLaunchConfig::make(cfg, tp_size, max_seq_len, max_chunk, max_slots));
+        struct ErgoRouterPruneBcast {
+            float top_p;
+            int32_t min_k;
+            float cold_top_p;
+            float cold_drop_wt;
+        } rpb{router_top_p, (int32_t)router_min_k, router_cold_top_p, router_cold_drop_wt};
+        if (tp_rank == 0) {
+            tp_comm.ctrl.broadcast_bytes(&rpb, sizeof(rpb));
+        } else {
+            tp_comm.ctrl.recv_bytes(&rpb, sizeof(rpb));
+            router_top_p = rpb.top_p;
+            router_min_k = (int)rpb.min_k;
+            router_cold_top_p = rpb.cold_top_p;
+            router_cold_drop_wt = rpb.cold_drop_wt;
+        }
         std::fprintf(stderr,
             "[warpgrid-ergo-tp] Rank %d/%d | Q=%d/%d KV=%d/%d | DenseI=%d SharedI=%d | Experts=[%d,%d) (%d/%d) | Vocab=[%d,%d)\n",
             tp_rank, tp_size,
@@ -821,6 +1040,14 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
             tp_plan.dense_inter_local, tp_plan.shared_inter_local,
             tp_plan.expert_start, tp_plan.expert_end, tp_plan.experts_local, cfg.num_experts,
             tp_plan.vocab_start, tp_plan.vocab_start + tp_plan.vocab_local);
+        std::fflush(stderr);
+    }
+
+    if (tp_rank == 0 && (router_top_p < 1.0f || router_cold_top_p < 1.0f || router_cold_drop_wt > 0.0f)) {
+        const int eff_min_k = (router_min_k > 0) ? std::min(router_min_k, cfg.num_experts_per_tok) : 1;
+        std::fprintf(stderr,
+            "[warpgrid-ergo] Router pruning: top_p=%.3f min_k=%d/%d cold_top_p=%.3f cold_drop_wt=%.3f\n",
+            router_top_p, eff_min_k, cfg.num_experts_per_tok, router_cold_top_p, router_cold_drop_wt);
         std::fflush(stderr);
     }
 
@@ -926,6 +1153,15 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
         kv_fp8_global = false;
     }
     slots.resize(max_slots);
+    slot_block_tables.assign(max_slots, {});
+    slot_pos.assign(max_slots, 0);
+    slot_synced_blocks.assign(max_slots, 0);
+    global_layer_ids.clear();
+    local_layer_ids.clear();
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        if (cfg.is_global_attention(l)) global_layer_ids.push_back(l);
+        else local_layer_ids.push_back(l);
+    }
     const int kv_dim = tp_plan.kv_dim_local;
     for (int s = 0; s < max_slots; ++s) {
         slots[s].k_cache.resize(cfg.num_hidden_layers, nullptr);
@@ -1006,18 +1242,144 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
     checked_host_alloc(&h_cpu_out_pinned, (size_t)D * max_batch_cpu_out * sizeof(float), "cpu_out");
 
     if (!dflash2_dir.empty()) {
-        if (tp_size > 1) {
-            std::fprintf(stderr, "[warpgrid-ergo-tp] Note: DSpark speculative decoding is disabled when --tp-size > 1 (sharded lm_head)\n");
-            std::fflush(stderr);
-        } else if (lm_head.is_exl3()) {
-            std::fprintf(stderr, "[warpgrid-ergo] Note: DSpark speculative decoding is disabled for EXL3 lm_head\n");
+        if (tp_size > 1 && tp_rank != 0) {
+            std::fprintf(stderr, "[warpgrid-ergo-tp] Rank %d: skipping DSpark load (Rank 0 owns speculative drafting)\n", tp_rank);
             std::fflush(stderr);
         } else {
+            std::function<void(const std::vector<int32_t>&, const int32_t*, __nv_bfloat16*)> gather_unembed_fn;
+            if (lm_head.is_exl3()) {
+                gather_unembed_fn = [this, &st, V, D](const std::vector<int32_t>& hot_map,
+                                                      const int32_t* d_hot_map,
+                                                      __nv_bfloat16* d_out) {
+                    const std::string exl3_p = resolve_exl3_prefix(st, "output.weight");
+                    if (exl3_p.empty()) {
+                        throw std::runtime_error("EXL3 output.weight prefix missing while building DSpark unembed");
+                    }
+                    const uint16_t bpb = validate_exl3_triple(st, exl3_p, V, D);
+                    const int draft_vocab = static_cast<int>(hot_map.size());
+                    const size_t tk_cnt = static_cast<size_t>(D / 16);
+                    const size_t full_tn = static_cast<size_t>(V / 16);
+                    const size_t tile_bytes = static_cast<size_t>(bpb) * sizeof(uint16_t);
+                    const size_t full_row_bytes = full_tn * tile_bytes;
+
+                    std::vector<uint16_t> h_suh((size_t)D), h_svh((size_t)V);
+                    st.read_into(exl3_p + ".suh", h_suh.data(), h_suh.size() * sizeof(uint16_t));
+                    st.read_into(exl3_p + ".svh", h_svh.data(), h_svh.size() * sizeof(uint16_t));
+                    uint16_t* d_suh = nullptr;
+                    uint16_t* d_svh = nullptr;
+                    if (cudaMalloc(&d_suh, h_suh.size() * sizeof(uint16_t)) != cudaSuccess ||
+                        cudaMalloc(&d_svh, h_svh.size() * sizeof(uint16_t)) != cudaSuccess) {
+                        if (d_suh) cudaFree(d_suh);
+                        if (d_svh) cudaFree(d_svh);
+                        throw std::runtime_error("cudaMalloc failed for EXL3 DSpark suh/svh");
+                    }
+                    cudaMemcpyAsync(d_suh, h_suh.data(), h_suh.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, stream);
+                    cudaMemcpyAsync(d_svh, h_svh.data(), h_svh.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, stream);
+
+                    constexpr int kChunkRows = 4096;
+                    const size_t max_chunk_tn = static_cast<size_t>(kChunkRows / 16);
+                    const size_t max_chunk_trellis_bytes = tk_cnt * max_chunk_tn * tile_bytes;
+                    uint8_t* d_trellis_chunk = nullptr;
+                    __nv_bfloat16* d_w_chunk = nullptr;
+                    __nv_bfloat16* d_w_chunk_t = nullptr;
+                    auto cleanup = [&]() {
+                        if (d_trellis_chunk) cudaFree(d_trellis_chunk);
+                        if (d_w_chunk) cudaFree(d_w_chunk);
+                        if (d_w_chunk_t) cudaFree(d_w_chunk_t);
+                        if (d_suh) cudaFree(d_suh);
+                        if (d_svh) cudaFree(d_svh);
+                    };
+                    if (cudaMalloc(&d_trellis_chunk, max_chunk_trellis_bytes) != cudaSuccess ||
+                        cudaMalloc(&d_w_chunk, (size_t)kChunkRows * (size_t)D * sizeof(__nv_bfloat16)) != cudaSuccess ||
+                        cudaMalloc(&d_w_chunk_t, (size_t)kChunkRows * (size_t)D * sizeof(__nv_bfloat16)) != cudaSuccess) {
+                        cleanup();
+                        throw std::runtime_error("cudaMalloc failed for EXL3 DSpark unembed dequant scratch");
+                    }
+                    try {
+                        std::vector<uint8_t> h_trellis_chunk(max_chunk_trellis_bytes);
+                        const auto rs_t = st.resolve(exl3_p + ".trellis");
+                        for (int r0 = 0; r0 < V; r0 += kChunkRows) {
+                            const int cur_c = std::min(kChunkRows, V - r0);
+                            const size_t local_tn = static_cast<size_t>(cur_c / 16);
+                            const size_t local_row_bytes = local_tn * tile_bytes;
+                            const size_t col_off_bytes = static_cast<size_t>(r0 / 16) * tile_bytes;
+                            const size_t cur_bytes = tk_cnt * local_row_bytes;
+                            for (size_t tk = 0; tk < tk_cnt; ++tk) {
+                                SafetensorsFile::pread_resolved(
+                                    rs_t, tk * full_row_bytes + col_off_bytes,
+                                    h_trellis_chunk.data() + tk * local_row_bytes, local_row_bytes);
+                            }
+                            cudaMemcpyAsync(d_trellis_chunk, h_trellis_chunk.data(), cur_bytes, cudaMemcpyHostToDevice, stream);
+                            ergo_exl3_dequant_inner_bf16(d_trellis_chunk, bpb, cur_c, D, d_w_chunk, stream);
+                            ergo_exl3_hadamard128_post_svh_bf16(d_w_chunk, d_suh, cur_c, D, false, stream);
+                            ergo_transpose_bf16(d_w_chunk, d_w_chunk_t, cur_c, D, stream);
+                            ergo_exl3_hadamard128_post_svh_bf16(d_w_chunk_t, d_svh + r0, D, cur_c, false, stream);
+                            ergo_transpose_bf16(d_w_chunk_t, d_w_chunk, D, cur_c, stream);
+                            ergo_gather_chunk_rows_bf16(d_w_chunk, d_hot_map, draft_vocab, r0, cur_c, d_out, D, stream);
+                            cudaStreamSynchronize(stream);
+                        }
+                    } catch (...) {
+                        cleanup();
+                        throw;
+                    }
+                    cleanup();
+                };
+            } else if (tp_size > 1) {
+                gather_unembed_fn = [this, &st, V, D](const std::vector<int32_t>& hot_map,
+                                                      const int32_t* /*d_hot_map*/,
+                                                      __nv_bfloat16* d_out) {
+                    const std::string fp8_name = "output.weight_fp8";
+                    std::string sc_name = "output.weight_scale";
+                    if (!st.has(sc_name) && st.has("output.weight_fp8_scale")) sc_name = "output.weight_fp8_scale";
+                    std::vector<__nv_bfloat16> h_unembed(hot_map.size() * (size_t)D);
+                    if (st.has(fp8_name) && st.has(sc_name)) {
+                        std::vector<float> scales((size_t)V);
+                        st.read_into(sc_name, scales.data(), scales.size() * sizeof(float));
+                        const auto rs = st.resolve(fp8_name);
+                        std::vector<uint8_t> row_fp8((size_t)D);
+                        for (size_t i = 0; i < hot_map.size(); ++i) {
+                            const int32_t r = hot_map[i];
+                            SafetensorsFile::pread_resolved(rs, (size_t)r * (size_t)D, row_fp8.data(), (size_t)D);
+                            const float sc = scales[(size_t)r];
+                            __nv_bfloat16* dst_row = h_unembed.data() + i * (size_t)D;
+                            for (int d = 0; d < D; ++d) {
+                                __nv_fp8_e4m3 q;
+                                q.__x = row_fp8[(size_t)d];
+                                dst_row[d] = __float2bfloat16(static_cast<float>(q) * sc);
+                            }
+                        }
+                    } else {
+                        const auto& meta = st.info("output.weight");
+                        const auto rs = st.resolve("output.weight");
+                        if (meta.dtype == "F32") {
+                            std::vector<float> row_f32((size_t)D);
+                            const size_t row_bytes = (size_t)D * sizeof(float);
+                            for (size_t i = 0; i < hot_map.size(); ++i) {
+                                SafetensorsFile::pread_resolved(rs, (size_t)hot_map[i] * row_bytes, row_f32.data(), row_bytes);
+                                __nv_bfloat16* dst_row = h_unembed.data() + i * (size_t)D;
+                                for (int d = 0; d < D; ++d) dst_row[d] = __float2bfloat16(row_f32[(size_t)d]);
+                            }
+                        } else if (meta.dtype == "BF16") {
+                            const size_t row_bytes = (size_t)D * sizeof(__nv_bfloat16);
+                            for (size_t i = 0; i < hot_map.size(); ++i) {
+                                SafetensorsFile::pread_resolved(
+                                    rs, (size_t)hot_map[i] * row_bytes, h_unembed.data() + i * (size_t)D, row_bytes);
+                            }
+                        } else {
+                            throw std::runtime_error("Unsupported output.weight dtype for TP DSpark unembed: " + meta.dtype);
+                        }
+                    }
+                    cudaMemcpyAsync(d_out, h_unembed.data(), h_unembed.size() * sizeof(__nv_bfloat16),
+                                    cudaMemcpyHostToDevice, stream);
+                    cudaStreamSynchronize(stream);
+                };
+            }
+
             dspark.load(
                 dflash2_dir, d_tok_embeddings,
                 lm_head.fp8, lm_head.scale, lm_head.bf16,
-                V, cublas, stream, max_seq_len, max_chunk, 1,
-                model_dir + "/tokenizer.json", true);
+                V, cublas, stream, max_seq_len, std::min(max_chunk, 1024), 1,
+                model_dir + "/tokenizer.json", true, gather_unembed_fn);
             int max_dk = std::max(1, std::min(max_verify_t - 1, dspark.block_size - 1));
             draft_k = max_dk;
             if (const char* ev = std::getenv("WARPGRID_ERGO_DRAFT_K"); ev && ev[0] != '\0') {
@@ -1088,8 +1450,7 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
                 (size_t)32u * (size_t)std::max({tp_plan.qkv_dim_local, tp_plan.dense_inter_local, tp_plan.shared_inter_local, D}));
             d_exl3_y_f32 = static_cast<float*>(gpu_alloc(max_y_elems * sizeof(float)));
         } else {
-            // Expert-only EXL3: GEMV runs 1 row at a time; batched prefill transforms exp_x/exp_inter in place.
-            d_exl3_xh = static_cast<float*>(gpu_alloc((size_t)std::max(D, cfg.moe_intermediate_size) * sizeof(float)));
+            d_exl3_xh = static_cast<float*>(gpu_alloc((size_t)max_verify_t * (size_t)std::max(D, cfg.moe_intermediate_size) * sizeof(float)));
         }
     }
 
@@ -1117,8 +1478,15 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
     const bool is_unified_mem = (cudaGetDeviceProperties(&dev_prop0, 0) == cudaSuccess && dev_prop0.integrated != 0);
     size_t vram_free = 0, vram_total = 0;
     cudaMemGetInfo(&vram_free, &vram_total);
+    size_t effective_free = vram_free;
+    if (is_unified_mem && vram_expert_budget_bytes == 0) {
+        const size_t mem_avail = read_linux_mem_available_bytes();
+        if (mem_avail > effective_free) {
+            effective_free = mem_avail;
+        }
+    }
     const size_t auto_reserve = is_unified_mem ? ((size_t)6144u << 20) : ((size_t)2560u << 20);
-    size_t auto_budget = (vram_free > auto_reserve) ? (vram_free - auto_reserve) : (vram_free / 2u);
+    size_t auto_budget = (effective_free > auto_reserve) ? (effective_free - auto_reserve) : (effective_free / 2u);
     size_t pool_budget = (vram_expert_budget_bytes > 0) ? vram_expert_budget_bytes : auto_budget;
 
     size_t phys_ram_bytes = 0;
@@ -1145,10 +1513,6 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
                    ErgoExpertLayout::make(cfg.cold_expert_quant, D, cfg.moe_intermediate_size).total_bytes)
         : mxfp4_layout.total_bytes;
 
-    int dyn_slots = (pinned_ram_budget == 0) ? 0 : 64;
-    if (const char* ev = std::getenv("WARPGRID_ERGO_DYN_SLOTS"); ev && ev[0] != '\0') {
-        dyn_slots = std::max(0, std::atoi(ev));
-    }
     size_t exact_local_expert_bytes = 0;
     std::vector<size_t> layer_local_expert_bytes((size_t)cfg.num_moe_layers(), 0u);
     std::vector<uint16_t> exl3_up_bpb_map;
@@ -1222,9 +1586,21 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
         }
     }
     const int local_experts_total = (tp_size > 1) ? (cfg.num_moe_layers() * tp_plan.experts_local) : 0;
+    const int effective_experts = (local_experts_total > 0)
+        ? local_experts_total
+        : (cfg.num_moe_layers() * cfg.num_experts);
+    int dyn_slots = compute_ergo_default_dyn_slots(
+        pool_budget, max_blob_bytes, exact_local_expert_bytes, effective_experts, pinned_ram_budget);
+    if (const char* ev = std::getenv("WARPGRID_ERGO_DYN_SLOTS"); ev && ev[0] != '\0') {
+        dyn_slots = std::max(0, std::atoi(ev));
+    }
+    bool nvme_uva_zc = is_unified_mem;
+    if (const char* ev = std::getenv("WARPGRID_ERGO_NVME_ZEROCOPY"); ev && ev[0] == '0') {
+        nvme_uva_zc = false;
+    }
     tier_pool.init(cfg.num_moe_layers(), cfg.num_experts, D, cfg.moe_intermediate_size,
                    pool_budget, max_blob_bytes, use_uva_zerocopy, dyn_slots,
-                   local_experts_total, exact_local_expert_bytes);
+                   local_experts_total, exact_local_expert_bytes, nvme_uva_zc);
     const bool all_local_fit_vram =
         (exact_local_expert_bytes > 0 &&
          tier_pool.remaining_pinned_vram_bytes() >= exact_local_expert_bytes);
@@ -1257,7 +1633,7 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
             cudaMalloc(&pg.d_inter, (size_t)max_verify_t * cfg.moe_intermediate_size * sizeof(float));
             cudaMalloc(&pg.d_out, (size_t)D * max_batch_g1_out * sizeof(float));
             if (has_exl3_experts) {
-                cudaMalloc(&pg.d_exl3_xh, (size_t)std::max(D, cfg.moe_intermediate_size) * sizeof(float));
+                cudaMalloc(&pg.d_exl3_xh, (size_t)max_verify_t * (size_t)std::max(D, cfg.moe_intermediate_size) * sizeof(float));
             }
             cudaMalloc(&pg.d_expert_w_bf16, (size_t)cfg.moe_intermediate_size * D * sizeof(__nv_bfloat16));
             cudaMalloc(&pg.d_prefill_exp_x, (size_t)max_chunk * D * sizeof(__nv_bfloat16));
@@ -1336,6 +1712,7 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
 
     std::vector<uint8_t> tmp_expert(max_blob_bytes);
     std::vector<float> h_router_bias(cfg.num_experts, 0.0f);
+    std::vector<uint32_t> h_exl3_bpb_weights(has_exl3_experts ? (size_t)cfg.num_experts : 0u, 0u);
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
         if (layers[l].is_dense) continue;
         const int ml = layers[l].moe_layer_idx;
@@ -1345,8 +1722,18 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
             st.read_into(p + "router_bias", h_router_bias.data(), h_router_bias.size() * sizeof(float));
             rb_ptr = h_router_bias.data();
         }
+        const uint32_t* bpb_ptr = nullptr;
+        if (has_exl3_experts) {
+            std::fill(h_exl3_bpb_weights.begin(), h_exl3_bpb_weights.end(), 0u);
+            for (int e = tp_plan.expert_start; e < tp_plan.expert_end; ++e) {
+                const size_t flat = (size_t)ml * (size_t)cfg.num_experts + (size_t)e;
+                h_exl3_bpb_weights[(size_t)e] =
+                    static_cast<uint32_t>(exl3_up_bpb_map[flat]) + static_cast<uint32_t>(exl3_dn_bpb_map[flat]);
+            }
+            bpb_ptr = h_exl3_bpb_weights.data();
+        }
         auto vram_order = ErgoHotExpertProfile::select_vram_order(
-            ml, cfg.num_experts, has_loaded_hot ? &loaded_hot : nullptr, rb_ptr);
+            ml, cfg.num_experts, has_loaded_hot ? &loaded_hot : nullptr, rb_ptr, bpb_ptr);
         if (has_exl3_experts) {
             std::vector<size_t> exp_lens((size_t)cfg.num_experts, 0u);
             for (int e = tp_plan.expert_start; e < tp_plan.expert_end; ++e) {
@@ -1362,14 +1749,9 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
             for (int ml2 = ml; ml2 < cfg.num_moe_layers(); ++ml2) {
                 rem_needed_bytes += layer_local_expert_bytes[(size_t)ml2];
             }
-            size_t per_layer_vram_bytes = all_local_fit_vram
-                ? layer_local_expert_bytes[(size_t)ml]
-                : ((rem_needed_bytes > 0)
-                    ? std::min(layer_local_expert_bytes[(size_t)ml],
-                               std::min(rem_vram_bytes,
-                                        (size_t)(((__uint128_t)rem_vram_bytes * (__uint128_t)layer_local_expert_bytes[(size_t)ml]) /
-                                                 (__uint128_t)rem_needed_bytes)))
-                    : (rem_vram_bytes / (size_t)std::max(1, cfg.num_moe_layers() - ml)));
+            size_t per_layer_vram_bytes = compute_ergo_per_layer_vram_budget(
+                rem_vram_bytes, layer_local_expert_bytes[(size_t)ml], rem_needed_bytes,
+                cfg.num_moe_layers() - ml, all_local_fit_vram);
             size_t vram_bytes_chosen = 0;
 
             if (num_peer_gpus == 0) {
@@ -1506,14 +1888,9 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
             for (int ml2 = ml; ml2 < cfg.num_moe_layers(); ++ml2) {
                 rem_needed_bytes += layer_local_expert_bytes[(size_t)ml2];
             }
-            size_t per_layer_vram_bytes = all_local_fit_vram
-                ? layer_local_expert_bytes[(size_t)ml]
-                : ((rem_needed_bytes > 0)
-                    ? std::min(layer_local_expert_bytes[(size_t)ml],
-                               std::min(rem_vram_bytes,
-                                        (size_t)(((__uint128_t)rem_vram_bytes * (__uint128_t)layer_local_expert_bytes[(size_t)ml]) /
-                                                 (__uint128_t)rem_needed_bytes)))
-                    : (rem_vram_bytes / (size_t)std::max(1, cfg.num_moe_layers() - ml)));
+            size_t per_layer_vram_bytes = compute_ergo_per_layer_vram_budget(
+                rem_vram_bytes, layer_local_expert_bytes[(size_t)ml], rem_needed_bytes,
+                cfg.num_moe_layers() - ml, all_local_fit_vram);
             size_t vram_bytes_chosen = 0;
 
             if (num_peer_gpus == 0) {
@@ -1690,10 +2067,20 @@ void ErgoModel::load(const std::string& model_dir, int max_seq, int chunk, int n
     }
 
     cudaStreamSynchronize(stream);
-    st_backing.advise_dontneed();
+    st_backing.evict_pages();
+    if (tier_pool.num_nvme_experts() > 0) {
+        const char* od_ev = std::getenv("WARPGRID_ERGO_ODIRECT");
+        if (!od_ev || od_ev[0] != '0') {
+            st_backing.enable_all_shards_direct_io();
+        }
+    }
     if (tp_size > 1) {
         tp_comm.ctrl.sync_startup_bool_or(tp_size, tp_rank, tier_pool.num_nvme_experts() > 0, tp_any_nvme);
+        const char* sync_ev = std::getenv("WARPGRID_ERGO_SYNC_EVERY_LAYER");
+        const bool local_need_sync = (!tp_comm.has_gpu_rdma()) || (sync_ev && sync_ev[0] == '1');
+        tp_comm.ctrl.sync_startup_bool_or(tp_size, tp_rank, local_need_sync, tp_decode_layer_sync);
     }
+    init_hicache_and_ssd(model_dir, is_unified_mem);
     model_load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr,
         "[warpgrid-ergo] Loaded in %.2fs | GPU0_VRAM=%d (dyn=%d) | PeerGPUs=%d(VRAM=%d) | DDR5_pinned=%d (%.1f GiB / %.1f GiB cap) | NVMe_overflow=%d | cpu_thr=%d cpu_exp=%d\n",
@@ -1715,6 +2102,8 @@ void ErgoModel::reset_cache(int slot_id) {
         bcast_tp_cmd(cmd);
     }
     if (slot_id < 0 || slot_id >= max_slots) return;
+    slot_pos[slot_id] = 0;
+    slot_synced_blocks[slot_id] = 0;
     const int kv_dim = tp_plan.kv_dim_local;
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
         if (slots[slot_id].k_cache_fp8[l]) {
@@ -1751,11 +2140,14 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
     const bool do_prof = (prof_limit > 0 && prof_tok_count < prof_limit);
     double prof_attn_ms = 0.0, prof_wqkv_ms = 0.0, prof_kv_ms = 0.0, prof_wo_ms = 0.0;
     double prof_shared_ms = 0.0, prof_moe_ms = 0.0, prof_shmlp_ms = 0.0, prof_g0exp_ms = 0.0, prof_pwait_ms = 0.0;
+    double prof_vram_comp_ms = 0.0, prof_nvme_wait_ms = 0.0, prof_nvme_comp_ms = 0.0, prof_tcp_sync_ms = 0.0, prof_ar_ms = 0.0;
     double prof_cpu_ms = 0.0, prof_lm_ms = 0.0;
     int prof_vram0 = 0, prof_vram1 = 0, prof_dma0 = 0, prof_dma1 = 0, prof_cpu = 0, prof_nvme = 0;
+    int prof_vram_m = 0, prof_nvme_m = 0;
     auto now_ms = []() {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
     };
+    double t_fwd0 = do_prof ? now_ms() : 0.0;
 
     int offset = 0;
     while (offset < T) {
@@ -1899,11 +2291,16 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                 } else {
                     gemm_bf16_to_f32_nt(cur_T, cfg.num_experts, D, d_norm, lw.gate_kernel, d_router_logits);
                 }
+                const bool apply_router_prune = (cur_T <= max_verify_t);
                 ergo_router_sigmoid_topk(
                     d_router_logits, lw.router_bias, d_topk_ids, d_topk_wts,
-                    cur_T, cfg.num_experts, K, cfg.moe_routed_scaling_factor, stream);
+                    cur_T, cfg.num_experts, K, cfg.moe_routed_scaling_factor, stream,
+                    apply_router_prune ? router_top_p : 1.0f,
+                    apply_router_prune ? router_min_k : 0);
 
-                if (cur_T != 1) {
+                const bool defer_shared_for_nvme_overlap =
+                    (cur_T > 1 && cur_T <= max_verify_t && num_peer_gpus == 0 && cpu_drain_max_experts == 0);
+                if (cur_T != 1 && !defer_shared_for_nvme_overlap) {
                     linear_proj(cur_T, d_norm, lw.shared_up, d_shared_inter);
                     ergo_relu2_inplace(d_shared_inter, (int64_t)cur_T * tp_plan.shared_inter_local, stream);
                     linear_proj(cur_T, d_shared_inter, lw.shared_down, d_attn_out);
@@ -1925,6 +2322,18 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                         if ((hot_log_tokens % 64ULL) == 0ULL) {
                             hot_profile.save_json(hot_log_path);
                         }
+                    }
+                }
+                if (apply_router_prune && (router_cold_top_p < 1.0f || router_cold_drop_wt > 0.0f)) {
+                    for (int t = 0; t < cur_T; ++t) {
+                        ergo_prune_cold_tail_experts(
+                            h_topk_ids.data() + t * K,
+                            h_topk_wts.data() + t * K,
+                            K, router_cold_top_p, router_cold_drop_wt, router_min_k,
+                            [&](int eid) {
+                                return tp_plan.owns_expert(eid) &&
+                                       tier_pool.is_nvme_expert(lw.moe_layer_idx, eid);
+                            });
                     }
                 }
                 if (do_prof) prof_shared_ms += now_ms() - t_sh0;
@@ -1949,7 +2358,7 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                     int n_cpu = 0;
                     int n_ram_total = 0;
                     for (int k = 0; k < K; ++k) {
-                        if (!tp_plan.owns_expert(h_topk_ids[k])) continue;
+                        if (h_topk_ids[k] < 0 || !tp_plan.owns_expert(h_topk_ids[k])) continue;
                         const uint8_t* tmp_ptr = nullptr;
                         ErgoExpertQuant tmp_q = ErgoExpertQuant::MXFP4;
                         if (tier_pool.is_ram_only_expert(lw.moe_layer_idx, h_topk_ids[k], tmp_ptr, tmp_q)) {
@@ -1960,7 +2369,7 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                     int ram_dma_rr = l;
                     for (int k = 0; k < K; ++k) {
                         int eid = h_topk_ids[k];
-                        if (!tp_plan.owns_expert(eid)) continue;
+                        if (eid < 0 || !tp_plan.owns_expert(eid)) continue;
                         float wt = h_topk_wts[k];
                         int pdev = 0;
                         const uint8_t* ptr = nullptr;
@@ -2135,10 +2544,6 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                         try {
                             for (int i = first_nvme; i < n_gpu0; ++i) {
                                 auto acq = tier_pool.acquire_prefetched(lw.moe_layer_idx, gpu0_jobs[i].eid, i, stream);
-                                if (i + kDecodeNvmeAhead < n_gpu0) {
-                                    tier_pool.prefetch_nvme_slot(lw.moe_layer_idx, gpu0_jobs[i + kDecodeNvmeAhead].eid,
-                                                                 i + kDecodeNvmeAhead);
-                                }
                                 const auto layout = tier_pool.layout_for_expert(acq.quant, acq.up_bpb, acq.down_bpb);
                                 if (layout.quant == ErgoExpertQuant::EXL3) {
                                     run_exl3_expert_single(d_norm, acq.ptr, layout, d_exl3_xh, d_expert_inter, d_expert_out, stream);
@@ -2149,6 +2554,10 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                                     ergo_moe_expert_down(d_expert_inter, acq.ptr, layout, d_expert_out, stream);
                                 }
                                 tier_pool.release_stage(acq.stage_buf, stream);
+                                if (i + kDecodeNvmeAhead < n_gpu0) {
+                                    tier_pool.prefetch_nvme_slot(lw.moe_layer_idx, gpu0_jobs[i + kDecodeNvmeAhead].eid,
+                                                                 i + kDecodeNvmeAhead);
+                                }
                                 const float* e_norm = lw.expert_out_norm + (int64_t)tp_plan.local_expert_index(gpu0_jobs[i].eid) * D;
                                 ergo_expert_output_rmsnorm_accum(d_expert_out, e_norm, gpu0_jobs[i].wt, d_moe_accum, D, cfg.rms_norm_eps, stream);
                             }
@@ -2157,7 +2566,7 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                         }
                     }
 
-                    if (tp_size > 1 && tp_any_nvme) {
+                    if (tp_size > 1 && tp_any_nvme && tp_decode_layer_sync) {
                         const bool all_ok = tp_comm.ctrl.sync_step_status(tp_size, tp_rank, moe_local_err == nullptr);
                         if (!all_ok) {
                             tp_comm.abort();
@@ -2202,7 +2611,7 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                     for (int t = 0; t < cur_T; ++t) {
                         for (int k = 0; k < K; ++k) {
                             int eid = h_topk_ids[t * K + k];
-                            if (!tp_plan.owns_expert(eid)) continue;
+                            if (eid < 0 || !tp_plan.owns_expert(eid)) continue;
                             float wt = h_topk_wts[t * K + k];
                             if (groups[eid].empty()) active_eids.push_back(eid);
                             groups[eid].push_back({t, wt});
@@ -2458,14 +2867,14 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                                                       const std::vector<std::pair<int, float>>& grp, float* accum_buf) {
                             const int M = (int)grp.size();
                             if (layout.quant == ErgoExpertQuant::EXL3) {
-                                if (M >= 4) {
-                                    const uint8_t* up_trellis = blob_ptr + layout.off_up_a;
-                                    const uint16_t* up_suh = reinterpret_cast<const uint16_t*>(blob_ptr + layout.off_up_sc);
-                                    const uint16_t* up_svh = reinterpret_cast<const uint16_t*>(blob_ptr + layout.off_up_b);
-                                    const uint8_t* dn_trellis = blob_ptr + layout.off_down_a;
-                                    const uint16_t* dn_suh = reinterpret_cast<const uint16_t*>(blob_ptr + layout.off_down_sc);
-                                    const uint16_t* dn_svh = reinterpret_cast<const uint16_t*>(blob_ptr + layout.off_down_b);
-
+                                const uint8_t* up_trellis = blob_ptr + layout.off_up_a;
+                                const uint16_t* up_suh = reinterpret_cast<const uint16_t*>(blob_ptr + layout.off_up_sc);
+                                const uint16_t* up_svh = reinterpret_cast<const uint16_t*>(blob_ptr + layout.off_up_b);
+                                const uint8_t* dn_trellis = blob_ptr + layout.off_down_a;
+                                const uint16_t* dn_suh = reinterpret_cast<const uint16_t*>(blob_ptr + layout.off_down_sc);
+                                const uint16_t* dn_svh = reinterpret_cast<const uint16_t*>(blob_ptr + layout.off_down_b);
+                                const int mma_max_m = std::min(8, max_verify_t);
+                                if (M > mma_max_m) {
                                     ergo_gather_rows_bf16(norm_buf, d_rids, exp_x, M, D, st_exec);
                                     ergo_exl3_hadamard128_pre_bf16_to_bf16(exp_x, up_suh, exp_x, M, D, st_exec);
                                     ergo_exl3_dequant_inner_bf16(up_trellis, layout.up_bpb, I_moe, D, w_scratch, st_exec);
@@ -2498,14 +2907,30 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                                     ergo_exl3_hadamard128_post_svh_f32(exp_out, dn_svh, M, D, st_exec);
                                     ergo_expert_batch_rmsnorm_accum(
                                         exp_out, e_norm, d_rids, d_rwts, accum_buf, M, D, cfg.rms_norm_eps, st_exec);
+                                } else if (M == 1) {
+                                    run_exl3_expert_single(
+                                        norm_buf + (int64_t)grp[0].first * D, blob_ptr, layout,
+                                        exl3_xh_buf, gemv_inter, gemv_out, st_exec);
+                                    ergo_expert_output_rmsnorm_accum(
+                                        gemv_out, e_norm, grp[0].second, accum_buf + (int64_t)grp[0].first * D, D, cfg.rms_norm_eps, st_exec);
                                 } else {
-                                    for (const auto& tw : grp) {
-                                        run_exl3_expert_single(
-                                            norm_buf + (int64_t)tw.first * D, blob_ptr, layout,
-                                            exl3_xh_buf, gemv_inter, gemv_out, st_exec);
-                                        ergo_expert_output_rmsnorm_accum(
-                                            gemv_out, e_norm, tw.second, accum_buf + (int64_t)tw.first * D, D, cfg.rms_norm_eps, st_exec);
+                                    if (!ergo_exl3_expert_fused_mma(
+                                            norm_buf, d_rids,
+                                            up_trellis, up_suh, up_svh, layout.up_bpb,
+                                            dn_trellis, dn_suh, dn_svh, layout.down_bpb,
+                                            exl3_xh_buf, gemv_out, M, I_moe, D, st_exec)) {
+                                        ergo_gather_rows_bf16(norm_buf, d_rids, exp_x, M, D, st_exec);
+                                        ergo_exl3_gemv_bf16_in(
+                                            exp_x, up_trellis, up_suh, up_svh,
+                                            exl3_xh_buf, gemv_inter, nullptr, M, I_moe, D,
+                                            layout.up_bpb, true, st_exec);
+                                        ergo_exl3_gemv_f32_in(
+                                            gemv_inter, dn_trellis, dn_suh, dn_svh,
+                                            exl3_xh_buf, gemv_out, M, D, I_moe,
+                                            layout.down_bpb, false, st_exec);
                                     }
+                                    ergo_expert_batch_rmsnorm_accum(
+                                        gemv_out, e_norm, d_rids, d_rwts, accum_buf, M, D, cfg.rms_norm_eps, st_exec);
                                 }
                                 return;
                             }
@@ -2621,24 +3046,80 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                         }
 
                         const int n_g0 = (int)g0_eids.size();
-                        const int kNvmeAhead = 4;
-                        for (int p = 0; p < std::min(n_g0, kNvmeAhead); ++p) {
-                            tier_pool.prefetch_nvme_slot(lw.moe_layer_idx, g0_eids[p], p);
+                        const int kNvmeSlots = ErgoTierPool::nvme_slot_count();
+                        const bool allow_promote = (cur_T <= 16);
+                        std::vector<int> nvme_eids;
+                        nvme_eids.reserve(g0_eids.size());
+                        for (int eid : g0_eids) {
+                            if (tier_pool.is_nvme_expert(lw.moe_layer_idx, eid)) {
+                                nvme_eids.push_back(eid);
+                            }
                         }
-                        if (n_g0 > 0) tier_pool.prefetch_expert(lw.moe_layer_idx, g0_eids[0], 0);
-                        try {
-                            for (int i = 0; i < n_g0; ++i) {
-                                if (i + kNvmeAhead < n_g0) {
-                                    tier_pool.prefetch_nvme_slot(lw.moe_layer_idx, g0_eids[i + kNvmeAhead], i + kNvmeAhead);
+                        const int n_nvme = (int)nvme_eids.size();
+                        std::vector<int> next_nvme_eids;
+                        if (cur_T >= 512 && lw.moe_layer_idx + 1 < cfg.num_moe_layers() && n_nvme > 0) {
+                            next_nvme_eids.reserve((size_t)kNvmeSlots);
+                            for (int e = 0; e < cfg.num_experts && (int)next_nvme_eids.size() < kNvmeSlots; ++e) {
+                                if (tp_size > 1 && !tp_plan.owns_expert(e)) continue;
+                                if (tier_pool.is_nvme_expert(lw.moe_layer_idx + 1, e)) {
+                                    next_nvme_eids.push_back(e);
                                 }
-                                if (i + 1 < n_g0) {
+                            }
+                        }
+                        // Kick off up to kNvmeSlots cold NVMe reads IMMEDIATELY before running VRAM experts
+                        // so cold NVMe I/O overlaps with all VRAM-resident expert compute in this layer.
+                        for (int p = 0; p < std::min(n_nvme, kNvmeSlots); ++p) {
+                            tier_pool.prefetch_nvme_slot(lw.moe_layer_idx, nvme_eids[p], p);
+                        }
+                        if (defer_shared_for_nvme_overlap) {
+                            double t_sh_ov0 = do_prof ? now_ms() : 0.0;
+                            linear_proj(cur_T, d_norm, lw.shared_up, d_shared_inter);
+                            ergo_relu2_inplace(d_shared_inter, (int64_t)cur_T * tp_plan.shared_inter_local, stream);
+                            linear_proj(cur_T, d_shared_inter, lw.shared_down, d_attn_out);
+                            if (tp_size > 1) {
+                                tp_comm.allreduce_bf16_sum(d_attn_out, (size_t)cur_T * D, stream);
+                            }
+                            if (do_prof) {
+                                cudaStreamSynchronize(stream);
+                                prof_shmlp_ms += now_ms() - t_sh_ov0;
+                            }
+                        }
+                        if (n_g0 > 0 && !tier_pool.is_nvme_expert(lw.moe_layer_idx, g0_eids[0])) {
+                            tier_pool.prefetch_expert(lw.moe_layer_idx, g0_eids[0], 0);
+                        }
+                        try {
+                            int nvme_cursor = 0;
+                            double t_vram0 = do_prof ? now_ms() : 0.0;
+                            bool vram_timer_open = do_prof;
+                            for (int i = 0; i < n_g0; ++i) {
+                                if (i + 1 < n_g0 && !tier_pool.is_nvme_expert(lw.moe_layer_idx, g0_eids[i + 1])) {
                                     tier_pool.prefetch_expert(lw.moe_layer_idx, g0_eids[i + 1], i + 1);
                                 }
                                 int eid = g0_eids[i];
+                                const bool is_nvme = tier_pool.is_nvme_expert(lw.moe_layer_idx, eid);
+                                if (do_prof && is_nvme && vram_timer_open) {
+                                    cudaStreamSynchronize(stream);
+                                    prof_vram_comp_ms += now_ms() - t_vram0;
+                                    vram_timer_open = false;
+                                }
+                                const int my_nvme_idx = is_nvme ? nvme_cursor++ : -1;
+                                const int my_nvme_slot = (my_nvme_idx >= 0) ? (my_nvme_idx & (kNvmeSlots - 1)) : -1;
                                 const float* e_norm = lw.expert_out_norm + (int64_t)tp_plan.local_expert_index(eid) * D;
-                                auto acq = tier_pool.acquire_prefetched(lw.moe_layer_idx, eid, i, stream);
+                                double t_nw0 = (do_prof && is_nvme) ? now_ms() : 0.0;
+                                auto acq = tier_pool.acquire_prefetched(
+                                    lw.moe_layer_idx, eid, i, stream, allow_promote, my_nvme_slot);
+                                if (do_prof && is_nvme) {
+                                    cudaStreamSynchronize(stream);
+                                    prof_nvme_wait_ms += now_ms() - t_nw0;
+                                    ++prof_nvme;
+                                    prof_nvme_m += (int)groups[eid].size();
+                                } else if (do_prof) {
+                                    ++prof_vram0;
+                                    prof_vram_m += (int)groups[eid].size();
+                                }
                                 const auto layout = tier_pool.layout_for_expert(acq.quant, acq.up_bpb, acq.down_bpb);
                                 int poff = exp_pack_off[eid];
+                                double t_nc0 = (do_prof && is_nvme) ? now_ms() : 0.0;
                                 run_expert_batched(
                                     cublas, stream, d_norm, d_norm_h64, acq.ptr, layout,
                                     d_fp8_dequant_scratch, d_prefill_exp_x, d_prefill_exp_inter, d_prefill_exp_out,
@@ -2646,6 +3127,23 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                                     d_prefill_row_ids + poff, d_prefill_row_wts + poff,
                                     groups[eid], d_moe_accum);
                                 tier_pool.release_stage(acq.stage_buf, stream);
+                                if (my_nvme_idx >= 0) {
+                                    if (my_nvme_idx + kNvmeSlots < n_nvme) {
+                                        tier_pool.prefetch_nvme_slot(
+                                            lw.moe_layer_idx, nvme_eids[my_nvme_idx + kNvmeSlots], my_nvme_slot);
+                                    } else if (my_nvme_slot < (int)next_nvme_eids.size()) {
+                                        tier_pool.prefetch_nvme_slot(
+                                            lw.moe_layer_idx + 1, next_nvme_eids[my_nvme_slot], my_nvme_slot);
+                                    }
+                                }
+                                if (do_prof && is_nvme) {
+                                    cudaStreamSynchronize(stream);
+                                    prof_nvme_comp_ms += now_ms() - t_nc0;
+                                }
+                            }
+                            if (do_prof && vram_timer_open) {
+                                cudaStreamSynchronize(stream);
+                                prof_vram_comp_ms += now_ms() - t_vram0;
                             }
                         } catch (...) {
                             prefill_moe_err = std::current_exception();
@@ -2658,7 +3156,8 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                             ergo_add_f32_inplace(d_moe_accum, pg.d_prefill_accum_on_0, (int64_t)cur_T * D, stream);
                         }
                     }
-                    if (tp_size > 1 && tp_any_nvme) {
+                    double t_tcp0 = do_prof ? now_ms() : 0.0;
+                    if (tp_size > 1 && tp_any_nvme && (cur_T > max_verify_t || tp_decode_layer_sync)) {
                         const bool all_ok = tp_comm.ctrl.sync_step_status(tp_size, tp_rank, prefill_moe_err == nullptr);
                         if (!all_ok) {
                             tp_comm.abort();
@@ -2670,8 +3169,14 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
                         if (tp_size > 1) tp_comm.abort();
                         std::rethrow_exception(prefill_moe_err);
                     }
+                    if (do_prof) prof_tcp_sync_ms += now_ms() - t_tcp0;
+                    double t_ar0 = do_prof ? now_ms() : 0.0;
                     if (tp_size > 1) {
                         tp_comm.allreduce_f32_sum(d_moe_accum, (size_t)cur_T * D, stream);
+                        if (do_prof) {
+                            cudaStreamSynchronize(stream);
+                            prof_ar_ms += now_ms() - t_ar0;
+                        }
                     }
                     ergo_bf16_output_rmsnorm_accum(
                         d_attn_out,
@@ -2739,13 +3244,16 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
         prof_lm_ms = now_ms() - t_lm0;
         ++prof_tok_count;
         if (T > 1 || (prof_tok_count % 4) == 1) {
+            double wall = now_ms() - t_fwd0;
             double tot = prof_attn_ms + prof_shared_ms + prof_moe_ms + prof_lm_ms;
             std::fprintf(stderr,
-                         "[ergo-prof tok=%d T=%d] total=%.1fms (%.2f tok/s) | attn=%.1fms(qkv=%.1f kv=%.1f wo=%.1f) shared=%.1fms moe=%.1fms(shmlp=%.1f g0=%.1f pwait=%.1f cpu=%.1f) lm=%.1fms | vram0=%d vram1=%d dma0=%d dma1=%d cpu=%d nvme=%d\n",
-                         prof_tok_count, T, tot, tot > 0.0 ? (1000.0 * T) / tot : 0.0,
+                         "[ergo-prof tok=%d T=%d] wall=%.1fms sum=%.1fms (%.2f tok/s) | attn=%.1fms(qkv=%.1f kv=%.1f wo=%.1f) shared=%.1fms moe=%.1fms(vram=%.1f nvme_wait=%.1f nvme_comp=%.1f tcp=%.1f ar=%.1f g0=%.1f pwait=%.1f) lm=%.1fms | vram0=%d(m=%d) nvme=%d(m=%d)\n",
+                         prof_tok_count, T, wall, tot, wall > 0.0 ? (1000.0 * T) / wall : 0.0,
                          prof_attn_ms, prof_wqkv_ms, prof_kv_ms, prof_wo_ms,
-                         prof_shared_ms, prof_moe_ms, prof_shmlp_ms, prof_g0exp_ms, prof_pwait_ms, prof_cpu_ms, prof_lm_ms,
-                         prof_vram0, prof_vram1, prof_dma0, prof_dma1, prof_cpu, prof_nvme);
+                         prof_shared_ms, prof_moe_ms,
+                         prof_vram_comp_ms, prof_nvme_wait_ms, prof_nvme_comp_ms, prof_tcp_sync_ms, prof_ar_ms,
+                         prof_g0exp_ms, prof_pwait_ms, prof_lm_ms,
+                         prof_vram0, prof_vram_m, prof_nvme, prof_nvme_m);
             std::fflush(stderr);
         }
     }
@@ -2754,6 +3262,792 @@ void ErgoModel::forward_hidden(const int32_t* h_tokens, int T, int start_pos, in
         std::fprintf(stderr, "[warpgrid-ergo] CUDA error in forward_hidden: %s\n", cudaGetErrorString(ferr));
         std::fflush(stderr);
     }
+    if (batch_slots && batch_positions) {
+        for (int b = 0; b < T; ++b) {
+            const int sb = batch_slots[b];
+            if (sb >= 0 && sb < max_slots) {
+                slot_pos[sb] = batch_positions[b] + 1;
+            }
+        }
+    } else if (slot_id >= 0 && slot_id < max_slots) {
+        slot_pos[slot_id] = start_pos + T;
+    }
+}
+
+void* ErgoModel::hicache_host_alloc(size_t bytes) {
+    if (bytes == 0) return nullptr;
+    void* ptr = nullptr;
+    bool pinned = false;
+    if (hicache_host_pinned) {
+        if (cudaHostAlloc(&ptr, bytes, cudaHostAllocDefault) == cudaSuccess && ptr) {
+            pinned = true;
+        } else {
+            cudaGetLastError();
+            hicache_host_pinned = false;
+        }
+    }
+    if (!ptr) {
+        ptr = std::malloc(bytes);
+        if (!ptr) {
+            throw std::runtime_error("ErgoModel: host allocation failed for HiCache (" +
+                                     std::to_string(bytes) + " bytes)");
+        }
+    }
+    std::memset(ptr, 0, bytes);
+    hicache_host_allocs.push_back(ptr);
+    hicache_host_is_pinned.push_back(pinned);
+    return ptr;
+}
+
+uint64_t ErgoModel::compute_ssd_fingerprint(const std::string& model_dir) const {
+    Sha256Hasher sha;
+    const char tag[] = "WG-ERGO-CUDA-HICACHE-V1";
+    sha.update(tag, sizeof(tag) - 1);
+    auto hash_i32 = [&](int32_t v) { sha.update(&v, sizeof(v)); };
+    hash_i32(cfg.num_hidden_layers);
+    hash_i32(cfg.hidden_size);
+    hash_i32(cfg.num_attention_heads);
+    hash_i32(cfg.num_key_value_heads);
+    hash_i32(cfg.head_dim);
+    hash_i32(cfg.global_attention_every_n_layers);
+    hash_i32(cfg.local_attention_window);
+    hash_i32(kv_fp8_global ? 1 : 0);
+    hash_i32(tp_size);
+    hash_i32(tp_rank);
+    hash_i32(kKvBlockSize);
+    hicache_hash_checkpoint_files(sha, model_dir);
+    return sha.finalize_u64();
+}
+
+void ErgoModel::init_hicache_and_ssd(const std::string& model_dir, bool is_unified_mem) {
+    hicache_unified_mem = is_unified_mem;
+    size_t vram_free = 0, vram_total = 0;
+    cudaMemGetInfo(&vram_free, &vram_total);
+    constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+
+    int prefix_cache_env = -1;
+    if (const char* ev = std::getenv("WARPGRID_ERGO_PREFIX_CACHE")) {
+        prefix_cache_env = std::atoi(ev);
+    } else if (const char* ev = std::getenv("WARPGRID_PREFIX_CACHE")) {
+        prefix_cache_env = std::atoi(ev);
+    }
+    bool prefix_gb_env_set = false;
+    double prefix_gb_env = 0.0;
+    if (const char* ev = std::getenv("WARPGRID_ERGO_PREFIX_GB")) {
+        if (hicache_parse_nonneg_double(ev, prefix_gb_env)) prefix_gb_env_set = true;
+    }
+    int snapshots_env = -1;
+    if (const char* ev = std::getenv("WARPGRID_ERGO_SNAPSHOTS")) {
+        snapshots_env = std::max(0, std::atoi(ev));
+    }
+
+    const double eff_hicache_ram_gb = resolve_hicache_ram_gb_from_env(hicache_ram_gb, "WARPGRID_ERGO_HICACHE_RAM_GB");
+    const double hicache_headroom_gb = resolve_hicache_headroom_gb_from_env("WARPGRID_ERGO_PRELOAD_HEADROOM_GB");
+    bool mem_ok = false;
+    const double host_avail_gib = read_host_mem_available_gib(&mem_ok);
+
+    ErgoHiCacheRequest req{};
+    req.cfg = cfg;
+    req.tp_size = tp_size;
+    req.tp_rank = tp_rank;
+    req.max_slots = max_slots;
+    req.max_seq_len = max_seq_len;
+    req.kv_fp8_global = kv_fp8_global;
+    req.unified_memory = is_unified_mem;
+    req.vram_total_gib = static_cast<double>(vram_total) / kGiB;
+    req.vram_free_gib = static_cast<double>(vram_free) / kGiB;
+    req.host_mem_avail_gib = host_avail_gib;
+    req.host_mem_known = mem_ok;
+    req.requested_ram_gb = eff_hicache_ram_gb;
+    req.os_headroom_gb = hicache_headroom_gb;
+    req.ssd_cache_dir = ssd_cache_dir;
+    req.ssd_cache_gb = ssd_cache_gb;
+    req.prefix_cache_env = prefix_cache_env;
+    req.prefix_gb_env_set = prefix_gb_env_set;
+    req.prefix_gb_env = prefix_gb_env;
+    req.snapshots_env = snapshots_env;
+
+    hicache_plan = resolve_ergo_hicache_plan(req);
+
+    bool local_ssd_ok = false;
+    if (hicache_plan.ssd_enabled && !ssd_cache_dir.empty()) {
+        const std::string rank_ssd_dir = ergo_namespace_ssd_cache_dir(ssd_cache_dir, tp_size, tp_rank);
+        const uint64_t fp = compute_ssd_fingerprint(model_dir);
+        ssd_cache.init(rank_ssd_dir, fp, ssd_cache_gb);
+        local_ssd_ok = ssd_cache.enabled();
+        if (!local_ssd_ok) {
+            std::fprintf(stderr, "[warpgrid-ergo] NVMe SSD prefix cache failed to initialize at '%s'\n",
+                         rank_ssd_dir.c_str());
+        }
+    }
+
+    int32_t agreed_blocks = static_cast<int32_t>(hicache_plan.num_kv_blocks);
+    int32_t agreed_snaps = static_cast<int32_t>(hicache_plan.num_snapshots);
+    int32_t agreed_ssd = local_ssd_ok ? 1 : 0;
+    if (tp_size > 1) {
+        tp_comm.ctrl.sync_startup_int_min(tp_size, tp_rank, agreed_blocks, agreed_blocks);
+        tp_comm.ctrl.sync_startup_int_min(tp_size, tp_rank, agreed_snaps, agreed_snaps);
+        tp_comm.ctrl.sync_startup_int_min(tp_size, tp_rank, agreed_ssd, agreed_ssd);
+    }
+    ergo_apply_tp_hicache_agreement(hicache_plan, agreed_blocks, agreed_snaps, agreed_ssd != 0);
+
+    num_kv_blocks = hicache_plan.num_kv_blocks;
+    num_snapshots = hicache_plan.num_snapshots;
+    hicache_host_backed = (hicache_plan.mode == ErgoHiCacheMode::Tier2HostRam);
+    hicache_host_pinned = hicache_host_backed;
+
+    snap_pos.assign(std::max(0, num_snapshots), 0);
+    snap_ssd_tokens.assign(std::max(0, num_snapshots), {});
+    snap_ssd_blocks.assign(std::max(0, num_snapshots), 0);
+    snap_staged_payload.assign(std::max(0, num_snapshots), SsdKvPayload{});
+
+    if (hicache_plan.mode == ErgoHiCacheMode::Tier1Vram ||
+        hicache_plan.mode == ErgoHiCacheMode::Tier2HostRam) {
+        const auto& g = hicache_plan.geom;
+        const size_t g_pool_bytes = static_cast<size_t>(num_kv_blocks) * static_cast<size_t>(kKvBlockSize) *
+                                    static_cast<size_t>(g.kv_dim_local) * g.global_elem_bytes;
+        const size_t l_pool_bytes = static_cast<size_t>(num_snapshots) * static_cast<size_t>(g.local_window) *
+                                    static_cast<size_t>(g.kv_dim_local) * 2u;
+        auto alloc_pool = [&](size_t sz) -> uint8_t* {
+            if (hicache_host_backed) {
+                return static_cast<uint8_t*>(hicache_host_alloc(sz));
+            }
+            void* p = gpu_alloc(sz);
+            cudaMemsetAsync(p, 0, sz, stream);
+            return static_cast<uint8_t*>(p);
+        };
+        kv_pool_k.resize(global_layer_ids.size(), nullptr);
+        kv_pool_v.resize(global_layer_ids.size(), nullptr);
+        for (size_t gi = 0; gi < global_layer_ids.size(); ++gi) {
+            kv_pool_k[gi] = alloc_pool(g_pool_bytes);
+            kv_pool_v[gi] = alloc_pool(g_pool_bytes);
+        }
+        local_snap_k.resize(local_layer_ids.size(), nullptr);
+        local_snap_v.resize(local_layer_ids.size(), nullptr);
+        for (size_t li = 0; li < local_layer_ids.size(); ++li) {
+            local_snap_k[li] = alloc_pool(l_pool_bytes);
+            local_snap_v[li] = alloc_pool(l_pool_bytes);
+        }
+        if (hicache_host_backed && !hicache_io_ev) {
+            cudaEventCreateWithFlags(&hicache_io_ev, cudaEventDisableTiming);
+        }
+    }
+
+    if (tp_rank == 0) {
+        if (hicache_plan.mode == ErgoHiCacheMode::Tier3SsdOnly) {
+            std::fprintf(stderr,
+                         "[warpgrid-ergo] HiCache Tier-3 SSD-only enabled (0 B VRAM, 0 B RAM pool): "
+                         "%d logical blocks + %d SSD snapshots | dir=%s quota=%.1f GiB fp=%016llx (%s)\n",
+                         num_kv_blocks, num_snapshots, ssd_cache_dir.c_str(), ssd_cache_gb,
+                         static_cast<unsigned long long>(ssd_cache.model_fingerprint()),
+                         hicache_plan.reason.c_str());
+        } else if (hicache_plan.mode == ErgoHiCacheMode::Tier2HostRam) {
+            std::fprintf(stderr,
+                         "[warpgrid-ergo] HiCache Tier-2 Host RAM enabled (0 B VRAM, %s): "
+                         "%d KV blocks + %d snapshots (%.2f GiB RAM) | SSD=%s (%s)\n",
+                         hicache_host_pinned ? "pinned" : "pageable",
+                         num_kv_blocks, num_snapshots,
+                         static_cast<double>(hicache_plan.ram_pool_bytes) / kGiB,
+                         ssd_cache_enabled() ? "ON" : "OFF",
+                         hicache_plan.reason.c_str());
+        } else if (hicache_plan.mode == ErgoHiCacheMode::Tier1Vram) {
+            std::fprintf(stderr,
+                         "[warpgrid-ergo] HiCache Tier-1 VRAM enabled: "
+                         "%d KV blocks + %d snapshots (%.2f GiB VRAM) | SSD=%s (%s)\n",
+                         num_kv_blocks, num_snapshots,
+                         static_cast<double>(hicache_plan.vram_pool_bytes) / kGiB,
+                         ssd_cache_enabled() ? "ON" : "OFF",
+                         hicache_plan.reason.c_str());
+        } else {
+            std::fprintf(stderr, "[warpgrid-ergo] RadixPrefixCache disabled (in-place mode): %s\n",
+                         hicache_plan.reason.c_str());
+        }
+        std::fflush(stderr);
+    }
+}
+
+void ErgoModel::set_slot_block_table(int slot_id, const int32_t* blocks, int num_blocks) {
+    if (tp_size > 1 && tp_rank == 0) {
+        TpStepCmd cmd{};
+        cmd.op = TpOp::SetBlockTable;
+        cmd.slot_id = slot_id;
+        cmd.extra = num_blocks;
+        std::vector<int32_t> blk_vec;
+        if (blocks && num_blocks > 0) blk_vec.assign(blocks, blocks + num_blocks);
+        bcast_tp_cmd(cmd, blk_vec);
+    }
+    if (slot_id < 0 || slot_id >= max_slots) return;
+    if (!blocks || num_blocks <= 0) {
+        slot_block_tables[slot_id].clear();
+    } else {
+        slot_block_tables[slot_id].assign(blocks, blocks + num_blocks);
+    }
+}
+
+void ErgoModel::save_boundary_snapshot(int slot_id, int snap_id) {
+    if (tp_size > 1 && tp_rank == 0) {
+        TpStepCmd cmd{};
+        cmd.op = TpOp::SaveSnapshot;
+        cmd.slot_id = slot_id;
+        cmd.extra = snap_id;
+        bcast_tp_cmd(cmd);
+    }
+    if (slot_id < 0 || slot_id >= max_slots || snap_id < 0 || snap_id >= num_snapshots) return;
+
+    const int pos = slot_pos[slot_id];
+    snap_pos[snap_id] = pos;
+    if (hicache_plan.mode == ErgoHiCacheMode::Tier3SsdOnly) {
+        snap_staged_payload[snap_id] = SsdKvPayload{};
+        return;
+    }
+    if (kv_pool_k.empty() || local_snap_k.empty() || pos <= 0) return;
+
+    const auto& g = hicache_plan.geom;
+    const int num_blocks = pos / kKvBlockSize;
+    const auto& tbl = slot_block_tables[slot_id];
+    const cudaMemcpyKind copy_kind = hicache_host_backed ? cudaMemcpyDeviceToHost : cudaMemcpyDeviceToDevice;
+    const size_t blk_bytes = static_cast<size_t>(kKvBlockSize) * static_cast<size_t>(g.kv_dim_local) * g.global_elem_bytes;
+    const size_t l_row_bytes = static_cast<size_t>(g.kv_dim_local) * 2u;
+    const size_t l_snap_stride = static_cast<size_t>(g.local_window) * l_row_bytes;
+
+    size_t saved_bytes = 0;
+    const int start_b = std::clamp(slot_synced_blocks[slot_id], 0, num_blocks);
+    if (num_blocks <= static_cast<int>(tbl.size())) {
+        for (size_t gi = 0; gi < global_layer_ids.size(); ++gi) {
+            const int l = global_layer_ids[gi];
+            const uint8_t* src_k = kv_fp8_global
+                ? slots[slot_id].k_cache_fp8[l]
+                : reinterpret_cast<const uint8_t*>(slots[slot_id].k_cache[l]);
+            const uint8_t* src_v = kv_fp8_global
+                ? slots[slot_id].v_cache_fp8[l]
+                : reinterpret_cast<const uint8_t*>(slots[slot_id].v_cache[l]);
+            for (int b = start_b; b < num_blocks; ++b) {
+                const int32_t pb = tbl[b];
+                if (pb < 0 || pb >= num_kv_blocks) continue;
+                cudaMemcpyAsync(kv_pool_k[gi] + static_cast<size_t>(pb) * blk_bytes,
+                                src_k + static_cast<size_t>(b) * blk_bytes,
+                                blk_bytes, copy_kind, stream);
+                cudaMemcpyAsync(kv_pool_v[gi] + static_cast<size_t>(pb) * blk_bytes,
+                                src_v + static_cast<size_t>(b) * blk_bytes,
+                                blk_bytes, copy_kind, stream);
+                saved_bytes += 2u * blk_bytes;
+            }
+        }
+        slot_synced_blocks[slot_id] = num_blocks;
+    }
+
+    const int win = std::min(pos, g.local_window);
+    const int live_start = pos - win;
+    for (size_t li = 0; li < local_layer_ids.size(); ++li) {
+        const int l = local_layer_ids[li];
+        const int cap = slots[slot_id].kv_capacity[l];
+        const uint8_t* src_k = reinterpret_cast<const uint8_t*>(slots[slot_id].k_cache[l]);
+        const uint8_t* src_v = reinterpret_cast<const uint8_t*>(slots[slot_id].v_cache[l]);
+        uint8_t* dst_k = local_snap_k[li] + static_cast<size_t>(snap_id) * l_snap_stride;
+        uint8_t* dst_v = local_snap_v[li] + static_cast<size_t>(snap_id) * l_snap_stride;
+        const int first_idx = live_start % cap;
+        const int first_rows = std::min(win, cap - first_idx);
+        const int second_rows = win - first_rows;
+        cudaMemcpyAsync(dst_k, src_k + static_cast<size_t>(first_idx) * l_row_bytes,
+                        static_cast<size_t>(first_rows) * l_row_bytes, copy_kind, stream);
+        cudaMemcpyAsync(dst_v, src_v + static_cast<size_t>(first_idx) * l_row_bytes,
+                        static_cast<size_t>(first_rows) * l_row_bytes, copy_kind, stream);
+        if (second_rows > 0) {
+            cudaMemcpyAsync(dst_k + static_cast<size_t>(first_rows) * l_row_bytes, src_k,
+                            static_cast<size_t>(second_rows) * l_row_bytes, copy_kind, stream);
+            cudaMemcpyAsync(dst_v + static_cast<size_t>(first_rows) * l_row_bytes, src_v,
+                            static_cast<size_t>(second_rows) * l_row_bytes, copy_kind, stream);
+        }
+        saved_bytes += 2u * static_cast<size_t>(win) * l_row_bytes;
+    }
+
+    if (hicache_host_backed && hicache_io_ev) {
+        cudaEventRecord(hicache_io_ev, stream);
+    }
+    ++hicache_saves;
+    hicache_bytes_saved += saved_bytes;
+}
+
+bool ErgoModel::validate_ssd_payload(const SsdKvPayload& payload, int& out_num_blocks, int32_t& out_pos) const {
+    const auto& g = hicache_plan.geom;
+    const int num_blocks = static_cast<int>(payload.hdr.num_blocks);
+    if (num_blocks <= 0) return false;
+    const uint32_t want_flag = g.kv_fp8_global ? kSsdKvFlagErgoCudaFp8 : kSsdKvFlagErgoCudaBf16;
+    if (payload.hdr.flags != want_flag) return false;
+    if (static_cast<int>(payload.hdr.num_global_visits) != g.num_global_layers ||
+        static_cast<int>(payload.hdr.num_local_visits) != g.num_local_layers ||
+        static_cast<int>(payload.hdr.kv_dim) != g.kv_dim_local ||
+        static_cast<int>(payload.hdr.num_kv_heads) != g.kv_heads_local ||
+        static_cast<int>(payload.hdr.hidden_size) != cfg.hidden_size ||
+        static_cast<int>(payload.hdr.local_cap) != g.local_window) {
+        return false;
+    }
+    const uint64_t pos_u64 = static_cast<uint64_t>(num_blocks) * static_cast<uint64_t>(kKvBlockSize);
+    if (pos_u64 > static_cast<uint64_t>(max_seq_len) || payload.tokens.size() != pos_u64) return false;
+    const int32_t pos = static_cast<int32_t>(pos_u64);
+    const size_t g_layer_bytes = static_cast<size_t>(pos) * static_cast<size_t>(g.kv_dim_local) * g.global_elem_bytes;
+    const size_t l_layer_bytes = static_cast<size_t>(g.local_window) * static_cast<size_t>(g.kv_dim_local) * 2u;
+    const size_t want_g = static_cast<size_t>(g.num_global_layers) * 2u * g_layer_bytes;
+    const size_t want_l = sizeof(int32_t) + static_cast<size_t>(g.num_local_layers) * 2u * l_layer_bytes;
+    if (payload.global_kv_raw.size() != want_g || payload.local_snap_raw.size() != want_l) return false;
+    int32_t hdr_pos = 0;
+    std::memcpy(&hdr_pos, payload.local_snap_raw.data(), sizeof(int32_t));
+    if (hdr_pos != pos) return false;
+    out_num_blocks = num_blocks;
+    out_pos = pos;
+    return true;
+}
+
+bool ErgoModel::restore_ssd_payload_to_slot(int slot_id, const SsdKvPayload& payload) {
+    int num_blocks = 0;
+    int32_t pos = 0;
+    if (!validate_ssd_payload(payload, num_blocks, pos)) return false;
+
+    const auto& g = hicache_plan.geom;
+    const size_t g_layer_bytes = static_cast<size_t>(pos) * static_cast<size_t>(g.kv_dim_local) * g.global_elem_bytes;
+    const size_t l_row_bytes = static_cast<size_t>(g.kv_dim_local) * 2u;
+    const size_t l_layer_bytes = static_cast<size_t>(g.local_window) * l_row_bytes;
+
+    size_t g_off = 0;
+    for (size_t gi = 0; gi < global_layer_ids.size(); ++gi) {
+        const int l = global_layer_ids[gi];
+        uint8_t* dst_k = kv_fp8_global
+            ? slots[slot_id].k_cache_fp8[l]
+            : reinterpret_cast<uint8_t*>(slots[slot_id].k_cache[l]);
+        uint8_t* dst_v = kv_fp8_global
+            ? slots[slot_id].v_cache_fp8[l]
+            : reinterpret_cast<uint8_t*>(slots[slot_id].v_cache[l]);
+        cudaMemcpyAsync(dst_k, payload.global_kv_raw.data() + g_off, g_layer_bytes, cudaMemcpyHostToDevice, stream);
+        g_off += g_layer_bytes;
+        cudaMemcpyAsync(dst_v, payload.global_kv_raw.data() + g_off, g_layer_bytes, cudaMemcpyHostToDevice, stream);
+        g_off += g_layer_bytes;
+    }
+
+    size_t l_off = sizeof(int32_t);
+    const int win = std::min(pos, g.local_window);
+    const int live_start = pos - win;
+    for (size_t li = 0; li < local_layer_ids.size(); ++li) {
+        const int l = local_layer_ids[li];
+        const int cap = slots[slot_id].kv_capacity[l];
+        uint8_t* dst_k = reinterpret_cast<uint8_t*>(slots[slot_id].k_cache[l]);
+        uint8_t* dst_v = reinterpret_cast<uint8_t*>(slots[slot_id].v_cache[l]);
+        const int first_idx = live_start % cap;
+        const int first_rows = std::min(win, cap - first_idx);
+        const int second_rows = win - first_rows;
+
+        const uint8_t* src_k = payload.local_snap_raw.data() + l_off;
+        cudaMemcpyAsync(dst_k + static_cast<size_t>(first_idx) * l_row_bytes, src_k,
+                        static_cast<size_t>(first_rows) * l_row_bytes, cudaMemcpyHostToDevice, stream);
+        if (second_rows > 0) {
+            cudaMemcpyAsync(dst_k, src_k + static_cast<size_t>(first_rows) * l_row_bytes,
+                            static_cast<size_t>(second_rows) * l_row_bytes, cudaMemcpyHostToDevice, stream);
+        }
+        l_off += l_layer_bytes;
+
+        const uint8_t* src_v = payload.local_snap_raw.data() + l_off;
+        cudaMemcpyAsync(dst_v + static_cast<size_t>(first_idx) * l_row_bytes, src_v,
+                        static_cast<size_t>(first_rows) * l_row_bytes, cudaMemcpyHostToDevice, stream);
+        if (second_rows > 0) {
+            cudaMemcpyAsync(dst_v, src_v + static_cast<size_t>(first_rows) * l_row_bytes,
+                            static_cast<size_t>(second_rows) * l_row_bytes, cudaMemcpyHostToDevice, stream);
+        }
+        l_off += l_layer_bytes;
+    }
+
+    cudaStreamSynchronize(stream);
+    slot_pos[slot_id] = pos;
+    slot_synced_blocks[slot_id] = num_blocks;
+    ++hicache_restores;
+    hicache_bytes_restored += payload.global_kv_raw.size() + payload.local_snap_raw.size();
+    return true;
+}
+
+bool ErgoModel::restore_boundary_snapshot(int slot_id, int snap_id) {
+    if (tp_size > 1 && tp_rank == 0) {
+        TpStepCmd cmd{};
+        cmd.op = TpOp::RestoreSnapshot;
+        cmd.slot_id = slot_id;
+        cmd.extra = snap_id;
+        bcast_tp_cmd(cmd);
+    }
+    bool local_ok = false;
+    if (slot_id >= 0 && slot_id < max_slots && snap_id >= 0 && snap_id < num_snapshots) {
+        if (hicache_plan.mode == ErgoHiCacheMode::Tier3SsdOnly) {
+            SsdKvPayload payload;
+            bool loaded = false;
+            if (!snap_staged_payload[snap_id].global_kv_raw.empty()) {
+                payload = std::move(snap_staged_payload[snap_id]);
+                snap_staged_payload[snap_id] = SsdKvPayload{};
+                loaded = true;
+            } else if (ssd_cache_enabled() && snap_ssd_blocks[snap_id] > 0) {
+                loaded = ssd_cache.load_exact_prefix(snap_ssd_tokens[snap_id], snap_ssd_blocks[snap_id], payload);
+                if (!loaded) {
+                    std::fprintf(stderr, "[warpgrid-ergo] Tier-3 SSD restore miss for snap_id=%d; falling back to prefill\n", snap_id);
+                }
+            }
+            if (loaded) {
+                local_ok = restore_ssd_payload_to_slot(slot_id, payload);
+            }
+        } else {
+            const int pos = snap_pos[snap_id];
+            if (!kv_pool_k.empty() && !local_snap_k.empty() && pos > 0) {
+                const auto& g = hicache_plan.geom;
+                const int num_blocks = pos / kKvBlockSize;
+                const auto& tbl = slot_block_tables[slot_id];
+                const cudaMemcpyKind copy_kind = hicache_host_backed ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
+                const size_t blk_bytes = static_cast<size_t>(kKvBlockSize) * static_cast<size_t>(g.kv_dim_local) * g.global_elem_bytes;
+                const size_t l_row_bytes = static_cast<size_t>(g.kv_dim_local) * 2u;
+                const size_t l_snap_stride = static_cast<size_t>(g.local_window) * l_row_bytes;
+
+                size_t restored_bytes = 0;
+                if (num_blocks <= static_cast<int>(tbl.size())) {
+                    for (size_t gi = 0; gi < global_layer_ids.size(); ++gi) {
+                        const int l = global_layer_ids[gi];
+                        uint8_t* dst_k = kv_fp8_global
+                            ? slots[slot_id].k_cache_fp8[l]
+                            : reinterpret_cast<uint8_t*>(slots[slot_id].k_cache[l]);
+                        uint8_t* dst_v = kv_fp8_global
+                            ? slots[slot_id].v_cache_fp8[l]
+                            : reinterpret_cast<uint8_t*>(slots[slot_id].v_cache[l]);
+                        for (int b = 0; b < num_blocks; ++b) {
+                            const int32_t pb = tbl[b];
+                            if (pb < 0 || pb >= num_kv_blocks) continue;
+                            cudaMemcpyAsync(dst_k + static_cast<size_t>(b) * blk_bytes,
+                                            kv_pool_k[gi] + static_cast<size_t>(pb) * blk_bytes,
+                                            blk_bytes, copy_kind, stream);
+                            cudaMemcpyAsync(dst_v + static_cast<size_t>(b) * blk_bytes,
+                                            kv_pool_v[gi] + static_cast<size_t>(pb) * blk_bytes,
+                                            blk_bytes, copy_kind, stream);
+                            restored_bytes += 2u * blk_bytes;
+                        }
+                    }
+
+                    const int win = std::min(pos, g.local_window);
+                    const int live_start = pos - win;
+                    for (size_t li = 0; li < local_layer_ids.size(); ++li) {
+                        const int l = local_layer_ids[li];
+                        const int cap = slots[slot_id].kv_capacity[l];
+                        uint8_t* dst_k = reinterpret_cast<uint8_t*>(slots[slot_id].k_cache[l]);
+                        uint8_t* dst_v = reinterpret_cast<uint8_t*>(slots[slot_id].v_cache[l]);
+                        const uint8_t* src_k = local_snap_k[li] + static_cast<size_t>(snap_id) * l_snap_stride;
+                        const uint8_t* src_v = local_snap_v[li] + static_cast<size_t>(snap_id) * l_snap_stride;
+                        const int first_idx = live_start % cap;
+                        const int first_rows = std::min(win, cap - first_idx);
+                        const int second_rows = win - first_rows;
+                        cudaMemcpyAsync(dst_k + static_cast<size_t>(first_idx) * l_row_bytes, src_k,
+                                        static_cast<size_t>(first_rows) * l_row_bytes, copy_kind, stream);
+                        cudaMemcpyAsync(dst_v + static_cast<size_t>(first_idx) * l_row_bytes, src_v,
+                                        static_cast<size_t>(first_rows) * l_row_bytes, copy_kind, stream);
+                        if (second_rows > 0) {
+                            cudaMemcpyAsync(dst_k, src_k + static_cast<size_t>(first_rows) * l_row_bytes,
+                                            static_cast<size_t>(second_rows) * l_row_bytes, copy_kind, stream);
+                            cudaMemcpyAsync(dst_v, src_v + static_cast<size_t>(first_rows) * l_row_bytes,
+                                            static_cast<size_t>(second_rows) * l_row_bytes, copy_kind, stream);
+                        }
+                        restored_bytes += 2u * static_cast<size_t>(win) * l_row_bytes;
+                    }
+
+                    if (hicache_host_backed && hicache_io_ev) {
+                        cudaEventRecord(hicache_io_ev, stream);
+                    }
+                    slot_pos[slot_id] = pos;
+                    slot_synced_blocks[slot_id] = num_blocks;
+                    ++hicache_restores;
+                    hicache_bytes_restored += restored_bytes;
+                    local_ok = true;
+                }
+            }
+        }
+    }
+    if (tp_size > 1) {
+        bool all_ok = false;
+        tp_comm.ctrl.sync_bool_and(tp_size, tp_rank, local_ok, all_ok);
+        return all_ok;
+    }
+    return local_ok;
+}
+
+bool ErgoModel::export_prefix_to_ssd_local(
+    int slot_id, const std::vector<int64_t>& tokens,
+    int num_blocks, const std::vector<int32_t>& phys_blocks, int snap_id)
+{
+    if (!ssd_cache_enabled() || num_blocks <= 0 || snap_id < 0 || snap_id >= num_snapshots) return false;
+    const uint64_t pos_u64 = static_cast<uint64_t>(num_blocks) * static_cast<uint64_t>(kKvBlockSize);
+    if (pos_u64 > static_cast<uint64_t>(max_seq_len) || tokens.size() < pos_u64) return false;
+    const int32_t pos = static_cast<int32_t>(pos_u64);
+
+    if (hicache_host_backed && hicache_io_ev) {
+        cudaEventSynchronize(hicache_io_ev);
+    } else {
+        cudaStreamSynchronize(stream);
+    }
+
+    const auto& g = hicache_plan.geom;
+    const size_t blk_bytes = static_cast<size_t>(kKvBlockSize) * static_cast<size_t>(g.kv_dim_local) * g.global_elem_bytes;
+    const size_t g_layer_bytes = static_cast<size_t>(pos) * static_cast<size_t>(g.kv_dim_local) * g.global_elem_bytes;
+    const size_t l_row_bytes = static_cast<size_t>(g.kv_dim_local) * 2u;
+    const size_t l_layer_bytes = static_cast<size_t>(g.local_window) * l_row_bytes;
+
+    SsdKvPayload payload;
+    payload.hdr.num_blocks = static_cast<uint32_t>(num_blocks);
+    payload.hdr.num_global_visits = static_cast<uint32_t>(g.num_global_layers);
+    payload.hdr.num_local_visits = static_cast<uint32_t>(g.num_local_layers);
+    payload.hdr.kv_dim = static_cast<uint32_t>(g.kv_dim_local);
+    payload.hdr.num_kv_heads = static_cast<uint32_t>(g.kv_heads_local);
+    payload.hdr.hidden_size = static_cast<uint32_t>(cfg.hidden_size);
+    payload.hdr.local_cap = static_cast<uint32_t>(g.local_window);
+    payload.hdr.flags = g.kv_fp8_global ? kSsdKvFlagErgoCudaFp8 : kSsdKvFlagErgoCudaBf16;
+    payload.tokens.assign(tokens.begin(), tokens.begin() + static_cast<size_t>(pos));
+
+    payload.global_kv_raw.resize(static_cast<size_t>(g.num_global_layers) * 2u * g_layer_bytes);
+    payload.local_snap_raw.assign(sizeof(int32_t) + static_cast<size_t>(g.num_local_layers) * 2u * l_layer_bytes, 0);
+    std::memcpy(payload.local_snap_raw.data(), &pos, sizeof(int32_t));
+
+    if (hicache_plan.mode == ErgoHiCacheMode::Tier3SsdOnly) {
+        if (slot_id < 0 || slot_id >= max_slots) return false;
+        size_t g_off = 0;
+        for (size_t gi = 0; gi < global_layer_ids.size(); ++gi) {
+            const int l = global_layer_ids[gi];
+            const uint8_t* src_k = kv_fp8_global
+                ? slots[slot_id].k_cache_fp8[l]
+                : reinterpret_cast<const uint8_t*>(slots[slot_id].k_cache[l]);
+            const uint8_t* src_v = kv_fp8_global
+                ? slots[slot_id].v_cache_fp8[l]
+                : reinterpret_cast<const uint8_t*>(slots[slot_id].v_cache[l]);
+            cudaMemcpy(payload.global_kv_raw.data() + g_off, src_k, g_layer_bytes, cudaMemcpyDeviceToHost);
+            g_off += g_layer_bytes;
+            cudaMemcpy(payload.global_kv_raw.data() + g_off, src_v, g_layer_bytes, cudaMemcpyDeviceToHost);
+            g_off += g_layer_bytes;
+        }
+        size_t l_off = sizeof(int32_t);
+        const int win = std::min(pos, g.local_window);
+        const int live_start = pos - win;
+        for (size_t li = 0; li < local_layer_ids.size(); ++li) {
+            const int l = local_layer_ids[li];
+            const int cap = slots[slot_id].kv_capacity[l];
+            const uint8_t* src_k = reinterpret_cast<const uint8_t*>(slots[slot_id].k_cache[l]);
+            const uint8_t* src_v = reinterpret_cast<const uint8_t*>(slots[slot_id].v_cache[l]);
+            const int first_idx = live_start % cap;
+            const int first_rows = std::min(win, cap - first_idx);
+            const int second_rows = win - first_rows;
+
+            cudaMemcpy(payload.local_snap_raw.data() + l_off,
+                       src_k + static_cast<size_t>(first_idx) * l_row_bytes,
+                       static_cast<size_t>(first_rows) * l_row_bytes, cudaMemcpyDeviceToHost);
+            if (second_rows > 0) {
+                cudaMemcpy(payload.local_snap_raw.data() + l_off + static_cast<size_t>(first_rows) * l_row_bytes,
+                           src_k, static_cast<size_t>(second_rows) * l_row_bytes, cudaMemcpyDeviceToHost);
+            }
+            l_off += l_layer_bytes;
+
+            cudaMemcpy(payload.local_snap_raw.data() + l_off,
+                       src_v + static_cast<size_t>(first_idx) * l_row_bytes,
+                       static_cast<size_t>(first_rows) * l_row_bytes, cudaMemcpyDeviceToHost);
+            if (second_rows > 0) {
+                cudaMemcpy(payload.local_snap_raw.data() + l_off + static_cast<size_t>(first_rows) * l_row_bytes,
+                           src_v, static_cast<size_t>(second_rows) * l_row_bytes, cudaMemcpyDeviceToHost);
+            }
+            l_off += l_layer_bytes;
+        }
+    } else {
+        if (static_cast<int>(phys_blocks.size()) < num_blocks || kv_pool_k.empty() || local_snap_k.empty()) {
+            return false;
+        }
+        size_t g_off = 0;
+        for (size_t gi = 0; gi < global_layer_ids.size(); ++gi) {
+            for (int b = 0; b < num_blocks; ++b) {
+                const int32_t pb = phys_blocks[b];
+                if (pb < 0 || pb >= num_kv_blocks) return false;
+                cudaMemcpy(payload.global_kv_raw.data() + g_off,
+                           kv_pool_k[gi] + static_cast<size_t>(pb) * blk_bytes,
+                           blk_bytes, cudaMemcpyDefault);
+                g_off += blk_bytes;
+            }
+            for (int b = 0; b < num_blocks; ++b) {
+                const int32_t pb = phys_blocks[b];
+                cudaMemcpy(payload.global_kv_raw.data() + g_off,
+                           kv_pool_v[gi] + static_cast<size_t>(pb) * blk_bytes,
+                           blk_bytes, cudaMemcpyDefault);
+                g_off += blk_bytes;
+            }
+        }
+        size_t l_off = sizeof(int32_t);
+        for (size_t li = 0; li < local_layer_ids.size(); ++li) {
+            cudaMemcpy(payload.local_snap_raw.data() + l_off,
+                       local_snap_k[li] + static_cast<size_t>(snap_id) * l_layer_bytes,
+                       l_layer_bytes, cudaMemcpyDefault);
+            l_off += l_layer_bytes;
+            cudaMemcpy(payload.local_snap_raw.data() + l_off,
+                       local_snap_v[li] + static_cast<size_t>(snap_id) * l_layer_bytes,
+                       l_layer_bytes, cudaMemcpyDefault);
+            l_off += l_layer_bytes;
+        }
+    }
+
+    const size_t total_bytes = payload.global_kv_raw.size() + payload.local_snap_raw.size();
+    const bool ok = ssd_cache.save(std::move(payload));
+    if (ok) {
+        snap_pos[snap_id] = pos;
+        snap_ssd_blocks[snap_id] = num_blocks;
+        snap_ssd_tokens[snap_id].assign(tokens.begin(), tokens.begin() + static_cast<size_t>(pos));
+        if (hicache_plan.mode == ErgoHiCacheMode::Tier3SsdOnly) {
+            ++hicache_saves;
+            hicache_bytes_saved += total_bytes;
+        }
+    }
+    return ok;
+}
+
+bool ErgoModel::export_prefix_to_ssd(
+    int slot_id, const std::vector<int64_t>& tokens,
+    int num_blocks, const std::vector<int32_t>& phys_blocks, int snap_id)
+{
+    if (!ssd_cache_enabled() || num_blocks <= 0 || snap_id < 0 || snap_id >= num_snapshots) return false;
+    const size_t n_tok = static_cast<size_t>(num_blocks) * static_cast<size_t>(kKvBlockSize);
+    if (tokens.size() < n_tok) return false;
+
+    if (tp_size > 1 && tp_rank == 0) {
+        TpStepCmd cmd{};
+        cmd.op = TpOp::ExportPrefixSsd;
+        cmd.slot_id = slot_id;
+        cmd.T = num_blocks;
+        cmd.extra = snap_id;
+        std::vector<int32_t> packed_toks(n_tok * 2u);
+        for (size_t i = 0; i < n_tok; ++i) {
+            const uint64_t u = static_cast<uint64_t>(tokens[i]);
+            packed_toks[i * 2u] = static_cast<int32_t>(u & 0xFFFFFFFFu);
+            packed_toks[i * 2u + 1u] = static_cast<int32_t>((u >> 32) & 0xFFFFFFFFu);
+        }
+        std::vector<int32_t> blks;
+        if (static_cast<int>(phys_blocks.size()) >= num_blocks) {
+            blks.assign(phys_blocks.begin(), phys_blocks.begin() + num_blocks);
+        }
+        bcast_tp_cmd(cmd, packed_toks, {}, blks);
+    }
+
+    const bool local_ok = export_prefix_to_ssd_local(slot_id, tokens, num_blocks, phys_blocks, snap_id);
+    if (tp_size > 1) {
+        bool all_ok = false;
+        tp_comm.ctrl.sync_bool_and(tp_size, tp_rank, local_ok, all_ok);
+        return all_ok;
+    }
+    return local_ok;
+}
+
+bool ErgoModel::import_ssd_payload_local(const SsdKvPayload& payload, const std::vector<int32_t>& blocks, int snap_id) {
+    int num_blocks = 0;
+    int32_t pos = 0;
+    if (snap_id < 0 || snap_id >= num_snapshots) return false;
+    if (!validate_ssd_payload(payload, num_blocks, pos)) return false;
+
+    snap_pos[snap_id] = pos;
+    snap_ssd_blocks[snap_id] = num_blocks;
+    snap_ssd_tokens[snap_id] = payload.tokens;
+
+    if (hicache_plan.mode == ErgoHiCacheMode::Tier3SsdOnly) {
+        snap_staged_payload[snap_id] = payload;
+        return true;
+    }
+
+    if (static_cast<int>(blocks.size()) < num_blocks || kv_pool_k.empty() || local_snap_k.empty()) return false;
+    const auto& g = hicache_plan.geom;
+    const size_t blk_bytes = static_cast<size_t>(kKvBlockSize) * static_cast<size_t>(g.kv_dim_local) * g.global_elem_bytes;
+    const size_t l_layer_bytes = static_cast<size_t>(g.local_window) * static_cast<size_t>(g.kv_dim_local) * 2u;
+
+    size_t g_off = 0;
+    for (size_t gi = 0; gi < global_layer_ids.size(); ++gi) {
+        for (int b = 0; b < num_blocks; ++b) {
+            const int32_t pb = blocks[b];
+            if (pb < 0 || pb >= num_kv_blocks) return false;
+            cudaMemcpy(kv_pool_k[gi] + static_cast<size_t>(pb) * blk_bytes,
+                       payload.global_kv_raw.data() + g_off, blk_bytes, cudaMemcpyDefault);
+            g_off += blk_bytes;
+        }
+        for (int b = 0; b < num_blocks; ++b) {
+            const int32_t pb = blocks[b];
+            cudaMemcpy(kv_pool_v[gi] + static_cast<size_t>(pb) * blk_bytes,
+                       payload.global_kv_raw.data() + g_off, blk_bytes, cudaMemcpyDefault);
+            g_off += blk_bytes;
+        }
+    }
+
+    size_t l_off = sizeof(int32_t);
+    for (size_t li = 0; li < local_layer_ids.size(); ++li) {
+        cudaMemcpy(local_snap_k[li] + static_cast<size_t>(snap_id) * l_layer_bytes,
+                   payload.local_snap_raw.data() + l_off, l_layer_bytes, cudaMemcpyDefault);
+        l_off += l_layer_bytes;
+        cudaMemcpy(local_snap_v[li] + static_cast<size_t>(snap_id) * l_layer_bytes,
+                   payload.local_snap_raw.data() + l_off, l_layer_bytes, cudaMemcpyDefault);
+        l_off += l_layer_bytes;
+    }
+    return true;
+}
+
+bool ErgoModel::import_prefix_from_ssd(
+    const std::vector<int64_t>& prompt_tokens,
+    RadixPrefixCache& pcache, PrefixMatch& out_match)
+{
+    if (!ssd_cache_enabled() || num_snapshots <= 0) return false;
+    SsdKvPayload payload;
+    if (!ssd_cache.load_longest_match(prompt_tokens, payload)) return false;
+
+    int num_blocks = 0;
+    int32_t pos = 0;
+    if (!validate_ssd_payload(payload, num_blocks, pos)) return false;
+
+    std::vector<int32_t> blocks;
+    blocks.reserve(static_cast<size_t>(num_blocks));
+    for (int b = 0; b < num_blocks; ++b) {
+        const int32_t blk = pcache.alloc_block();
+        if (blk < 0) {
+            pcache.release_slot_blocks(blocks);
+            return false;
+        }
+        blocks.push_back(blk);
+    }
+    const int32_t sid = pcache.alloc_snapshot();
+    if (sid < 0) {
+        pcache.release_slot_blocks(blocks);
+        return false;
+    }
+
+    if (tp_size > 1 && tp_rank == 0) {
+        TpStepCmd cmd{};
+        cmd.op = TpOp::ImportPrefixSsd;
+        cmd.T = num_blocks;
+        cmd.extra = sid;
+        const size_t n_tok = payload.tokens.size();
+        std::vector<int32_t> packed_toks(n_tok * 2u);
+        for (size_t i = 0; i < n_tok; ++i) {
+            const uint64_t u = static_cast<uint64_t>(payload.tokens[i]);
+            packed_toks[i * 2u] = static_cast<int32_t>(u & 0xFFFFFFFFu);
+            packed_toks[i * 2u + 1u] = static_cast<int32_t>((u >> 32) & 0xFFFFFFFFu);
+        }
+        bcast_tp_cmd(cmd, packed_toks, {}, blocks);
+    }
+
+    bool ok = import_ssd_payload_local(payload, blocks, sid);
+    if (tp_size > 1) {
+        bool all_ok = false;
+        tp_comm.ctrl.sync_bool_and(tp_size, tp_rank, ok, all_ok);
+        ok = all_ok;
+    }
+    if (!ok) {
+        if (sid >= 0 && sid < static_cast<int>(snap_staged_payload.size())) {
+            snap_staged_payload[sid] = SsdKvPayload{};
+        }
+        pcache.recycle_unused_snapshot(sid);
+        pcache.release_slot_blocks(blocks);
+        return false;
+    }
+
+    const int32_t attached_sid = pcache.publish_prefix(payload.tokens, num_blocks, blocks, sid);
+    if (attached_sid != sid && sid >= 0 && sid < static_cast<int>(snap_staged_payload.size())) {
+        snap_staged_payload[sid] = SsdKvPayload{};
+    }
+    pcache.release_slot_blocks(blocks);
+    out_match = pcache.acquire_prefix(prompt_tokens);
+    return out_match.hit_tokens > 0;
 }
 
 int32_t ErgoModel::forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id) {
@@ -2909,7 +4203,17 @@ void ErgoModel::draft_tokens(
     int32_t anchor_tok, int anchor_pos, int k, int32_t* h_out_drafts,
     int slot_id, const DFlash2SelectParams* sel_params, DraftTokenDist* h_out_q) {
     if (!dspark.loaded || k <= 0) return;
+    static const bool prof_draft = []() {
+        const char* ev = std::getenv("WARPGRID_ERGO_PROFILE");
+        return ev && ev[0] != '\0' && ev[0] != '0';
+    }();
+    auto t0 = prof_draft ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     dspark.draft_tokens(anchor_tok, anchor_pos, k, h_out_drafts, slot_id, sel_params, h_out_q);
+    if (prof_draft) {
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "[ergo-prof-draft] k=%d draft_ms=%.2f\n", k, ms);
+        std::fflush(stderr);
+    }
 }
 
 void ErgoModel::forward_verify_greedy(
@@ -2991,6 +4295,47 @@ void ErgoModel::run_tp_worker_loop() {
                 case TpOp::ResetCache:
                     reset_cache(cmd.slot_id);
                     break;
+                case TpOp::SetBlockTable:
+                    set_slot_block_table(cmd.slot_id, toks.data(), cmd.extra);
+                    break;
+                case TpOp::SaveSnapshot:
+                    save_boundary_snapshot(cmd.slot_id, cmd.extra);
+                    break;
+                case TpOp::RestoreSnapshot:
+                    (void)restore_boundary_snapshot(cmd.slot_id, cmd.extra);
+                    break;
+                case TpOp::ExportPrefixSsd: {
+                    const size_t n_tok = toks.size() / 2u;
+                    std::vector<int64_t> wide_toks(n_tok);
+                    for (size_t i = 0; i < n_tok; ++i) {
+                        const uint64_t lo = static_cast<uint32_t>(toks[i * 2u]);
+                        const uint64_t hi = static_cast<uint32_t>(toks[i * 2u + 1u]);
+                        wide_toks[i] = static_cast<int64_t>((hi << 32) | lo);
+                    }
+                    const bool local_ok = export_prefix_to_ssd_local(cmd.slot_id, wide_toks, cmd.T, pos, cmd.extra);
+                    bool all_ok = false;
+                    tp_comm.ctrl.sync_bool_and(tp_size, tp_rank, local_ok, all_ok);
+                    break;
+                }
+                case TpOp::ImportPrefixSsd: {
+                    const size_t n_tok = toks.size() / 2u;
+                    std::vector<int64_t> wide_toks(n_tok);
+                    for (size_t i = 0; i < n_tok; ++i) {
+                        const uint64_t lo = static_cast<uint32_t>(toks[i * 2u]);
+                        const uint64_t hi = static_cast<uint32_t>(toks[i * 2u + 1u]);
+                        wide_toks[i] = static_cast<int64_t>((hi << 32) | lo);
+                    }
+                    SsdKvPayload r_payload;
+                    bool local_ok = ssd_cache_enabled() &&
+                                    ssd_cache.load_exact_prefix(wide_toks, cmd.T, r_payload) &&
+                                    import_ssd_payload_local(r_payload, pos, cmd.extra);
+                    bool all_ok = false;
+                    tp_comm.ctrl.sync_bool_and(tp_size, tp_rank, local_ok, all_ok);
+                    if (!all_ok && cmd.extra >= 0 && cmd.extra < static_cast<int>(snap_staged_payload.size())) {
+                        snap_staged_payload[cmd.extra] = SsdKvPayload{};
+                    }
+                    break;
+                }
                 case TpOp::ForwardGreedy:
                     (void)forward_and_greedy(toks.data(), cmd.T, cmd.start_pos, cmd.slot_id);
                     break;
@@ -3046,6 +4391,10 @@ void ErgoModel::fill_runtime_profile(RuntimeProfile& p) const {
     p.vram_expert_slots = (tier_pool.num_vram_slots() + tier_pool.total_peer_vram_experts()) * std::max(1, tp_size);
     p.total_experts = cfg.num_moe_layers() * cfg.num_experts;
     p.cpu_threads = cpu_pool.num_threads();
+    p.unified_memory = hicache_unified_mem;
+    p.prefix_snapshots = num_snapshots;
+    p.ssd_cache_enabled = ssd_cache_enabled();
+    p.ssd_cache_dirs = ssd_cache_enabled() ? ssd_cache.num_stripes() : 0;
     cudaDeviceProp prop0{};
     if (cudaGetDeviceProperties(&prop0, 0) == cudaSuccess) {
         int active_gpus = (tp_size > 1) ? tp_size : (1 + num_peer_gpus);

@@ -48,6 +48,14 @@ void launch_exl3_gemv(const float* x, const uint8_t* trellis,
                       uint32_t M, uint32_t N, uint32_t K, uint32_t bits,
                       cudaStream_t stream, bool n_major = false);
 
+void launch_exl3_gemv_from_bf16(const uint16_t* x_bf16, const uint8_t* trellis,
+                                const uint16_t* suh_f16, const uint16_t* svh_f16,
+                                float* xh_scratch, float* y,
+                                uint32_t M, uint32_t N, uint32_t K, uint32_t bits,
+                                cudaStream_t stream, bool n_major = false);
+
+void preallocate_exl3_scratch(size_t splitk_elems, size_t moe_meta_elems, cudaStream_t stream);
+
 void launch_exl3_gemv_from_xh_f16(const uint16_t* xh_f16, const uint8_t* trellis,
                                   const uint16_t* svh_f16, float* y,
                                   uint32_t M, uint32_t N, uint32_t K, uint32_t bits,
@@ -68,6 +76,7 @@ void launch_exl3_prefill_dense_f16_to_bf16(const uint16_t* xh_f16, const uint8_t
                                            const uint16_t* svh_f16, uint16_t* y_bf16,
                                            uint32_t M, uint32_t N, uint32_t K, uint32_t bits,
                                            cudaStream_t stream, bool beta_add = false, bool n_major = false);
+void clear_exl3_fp8_dense_scale_cache();
 
 void launch_exl3_swiglu(const float* gate, const float* up, float* out,
                         uint32_t n, float clamp, cudaStream_t stream);
@@ -183,6 +192,19 @@ void launch_exl3_moe_gate_up_swiglu(const float* x,
                                     const Exl3FoldedShexp* folded_shexp = nullptr,
                                     const Exl3ParitySplit* parity = nullptr);
 
+void launch_exl3_moe_w1_clamped_relu2(
+    const uint16_t* x_bf16,
+    const uint8_t* w1_trellis, const uint16_t* w1_suh, const uint16_t* w1_svh,
+    uint32_t w1_bits, uint32_t w1_stride_bytes,
+    const int32_t* topk_ids,
+    float* xh_scratch, uint16_t* out_xh_f16,
+    const uint16_t* w2_suh,
+    uint32_t T, uint32_t top_k, uint32_t N, uint32_t K,
+    uint32_t e_start, uint32_t e_count, float clamp_scale,
+    cudaStream_t stream,
+    const uint8_t* d_exp_bits_x2 = nullptr, const uint64_t* d_exp_offsets = nullptr,
+    const uint32_t* d_exp_inter = nullptr, const uint64_t* d_exp_inter_offsets = nullptr);
+
 void launch_exl3_moe_down_accum(const float* act,
                                 const uint8_t* down_trellis, const uint16_t* down_suh, const uint16_t* down_svh,
                                 uint32_t down_bits, uint32_t down_stride_bytes,
@@ -194,7 +216,10 @@ void launch_exl3_moe_down_accum(const float* act,
                                 bool reuse_group_meta = false,
                                 bool act_is_f16_xh = false,
                                 const Exl3FoldedShexp* folded_shexp = nullptr,
-                                const Exl3ParitySplit* parity = nullptr);
+                                const Exl3ParitySplit* parity = nullptr,
+                                bool unreduced_slots = false,
+                                const uint8_t* d_exp_bits_x2 = nullptr, const uint64_t* d_exp_offsets = nullptr,
+                                const uint32_t* d_exp_inter = nullptr, const uint64_t* d_exp_inter_offsets = nullptr);
 
 // Prefill fast path (T > 32, e_count <= 512): accumulates weighted MoE down directly into BF16 out_hidden via BF16x2 atomicAdd.
 void launch_exl3_moe_down_accum_bf16(const float* act,
@@ -223,6 +248,8 @@ void launch_exl3_hadamard128_pre_i8(const float* x, const uint16_t* suh_f16,
 void launch_exl3_q4_128_dp4a_gemv(const int32_t* x_i8_eo, const float* x_sc, const int32_t* x_sum,
                                   const uint8_t* w_q4, const uint16_t* w_sc_f16, const uint16_t* svh_f16,
                                   float* out, uint32_t M, uint32_t N, uint32_t K, cudaStream_t stream);
+
+int set_exl3_moe_fp8_override(int mode);
 
 }
 }

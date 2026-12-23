@@ -41,11 +41,13 @@
 namespace warpgrid::vulkan::spirv {
 
 inline constexpr uint32_t kLocalSize = 128;
-inline constexpr uint32_t kAttnMaxHeadDim = 2 * kLocalSize;
+inline constexpr uint32_t kAttnMaxHeadDim = 4 * kLocalSize;
 inline constexpr uint32_t kRopeMaxPos = 1u << 21;     // k = pos / 2pi < 2^19 keeps the reduction exact
 inline constexpr uint32_t kQ4_0BlockElems = 32;
 inline constexpr uint32_t kQ4_0BlockWords = 5;        // repacked Q4_0: f32 scale + 4 words of 8 nibbles
 inline constexpr uint32_t kQ4_0RowsPerGroup = 8;      // Q4 GEMV output rows per workgroup (power of two)
+inline constexpr uint32_t kQ4KRowsPerGroup = 2;
+inline constexpr uint32_t kQ6KRowsPerGroup = 4;
 inline constexpr uint32_t kQ4LanesPerBlock = 2;       // Q4 GEMV lanes per block (1, 2 or 4)
 inline constexpr uint32_t kPrefillRowsPerGroup = 64;  // 2D tiled prefill GEMM: output rows per workgroup (BM)
 inline constexpr uint32_t kPrefillTileT = 64;         // 2D tiled prefill GEMM: tokens per workgroup (BN)
@@ -115,8 +117,8 @@ enum : uint32_t {
 }
 namespace glsl {  // GLSL.std.450 extended instruction numbers
 enum : uint32_t {
-    FAbs = 4, Floor = 8, Sin = 13, Cos = 14, Exp = 27, InverseSqrt = 32, FMin = 37, UMin = 38, FMax = 40, UMax = 41,
-    Fma = 50, UnpackHalf2x16 = 62,
+    FAbs = 4, Floor = 8, Sin = 13, Cos = 14, Tanh = 21, Exp = 27, InverseSqrt = 32, FMin = 37, UMin = 38, FMax = 40, UMax = 41,
+    Fma = 50, PackHalf2x16 = 58, UnpackHalf2x16 = 62,
 };
 }
 inline constexpr uint32_t kExecModelGLCompute = 5;
@@ -496,6 +498,7 @@ public:
     Val dot(Val a, Val b) { return op(op::Dot, Ty::F32, {a, b}); }
     Val vec(Ty t, std::initializer_list<Val> comps) { return op(op::CompositeConstruct, t, comps); }
     Val udiv(Val a, Val b) { return op(op::UDiv, a.t, {a, b}); }
+    Val eq(Val a, Val b) { return op(op::IEqual, Ty::Bool, {a, b}); }
     Val eq(Val a, double b) {
         const Val bv = lit(a.t, b);
         return op(op::IEqual, Ty::Bool, {a, bv});
@@ -827,6 +830,69 @@ inline std::vector<uint32_t> k_silu_mul_f32(uint32_t* nb = nullptr, uint32_t* pb
         const Ptr dst = out[idx];
         const Val u = m.load(up[idx]);
         m.store(dst, s * u);
+    });
+    if (nb) *nb = m.num_bindings(), *pb = m.push_bytes();
+    return m.finish();
+}
+
+inline std::vector<uint32_t> k_gelu_mul_f32(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    Module m("gelu_mul_f32");
+    const Buffer gate = m.buffer(0, Ty::F32, "gate", true);
+    const Buffer up = m.buffer(1, Ty::F32, "up", true);
+    const Buffer out = m.buffer(2, Ty::F32, "out");
+    const auto pc = m.push_constants({{"n", Ty::U32}});
+    const Val idx = linear_invocation(m);
+    m.if_(idx < pc[0], [&] {
+        const Val g = m.load(gate[idx]);
+        const Val g2 = g * g;
+        const Val g3 = g2 * g;
+        const Val inner_raw = (g + (g3 * 0.044715)) * 0.7978845608028654;
+        const Val inner = m.ext(glsl::FMin, Ty::F32, {m.ext(glsl::FMax, Ty::F32, {inner_raw, m.cf(-10.0f)}), m.cf(10.0f)});
+        const Val th = m.ext(glsl::Tanh, Ty::F32, {inner});
+        const Val gelu = (g * 0.5) * (th + 1.0);
+        const Ptr dst = out[idx];
+        const Val u = m.load(up[idx]);
+        m.store(dst, gelu * u);
+    });
+    if (nb) *nb = m.num_bindings(), *pb = m.push_bytes();
+    return m.finish();
+}
+
+inline std::vector<uint32_t> k_gemv_f16_gguf(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    Module m("gemv_f16_gguf");
+    const Buffer W = m.buffer(0, Ty::U32, "W", true);
+    const Buffer x = m.buffer(1, Ty::V4F, "x", true);
+    const Buffer y = m.buffer(2, Ty::F32, "y");
+    const auto pc = m.push_constants({{"M", Ty::U32}, {"K", Ty::U32}, {"accumulate", Ty::U32}});
+    const Shared sh = m.shared(Ty::F32, kLocalSize, "red");
+    const Val lid = m.builtin(builtin::LocalInvocationId)[0];
+    const Val wg = m.builtin(builtin::WorkgroupId);
+    const Val nwg = m.builtin(builtin::NumWorkgroups);
+    const Val row = linear_workgroup(m, wg, nwg);
+    const Val tok = wg[2];
+    const Val valid = row < pc[0];
+    const Val rowc = m.select(valid, row, 0.0);
+    const Val k4 = pc[1] >> 2u;
+    const Val row_w = rowc * (k4 << 1u);
+    const Val xoff = tok * k4;
+    const Val yrow = (tok * pc[0]) + row;
+    const Var acc = m.var(Ty::F32, 0.0);
+    m.for_range(lid, k4, kLocalSize, [&](Val j) {
+        const Val wi = row_w + (j << 1u);
+        const Val lo2 = m.ext(glsl::UnpackHalf2x16, Ty::V2F, {m.load(W[wi])});
+        const Val hi2 = m.ext(glsl::UnpackHalf2x16, Ty::V2F, {m.load(W[wi + 1u])});
+        const Val wv = m.vec(Ty::V4F, {lo2[0], lo2[1], hi2[0], hi2[1]});
+        const Val xv = m.load(x[xoff + j]);
+        acc.set(acc.get() + m.dot(wv, xv));
+    });
+    const Val total = m.reduce(sh, lid, acc.get(), true);
+    const Val first = m.eq(lid, 0);
+    m.if_(first & valid, [&] {
+        const Val c = m.ne(pc[2], 0);
+        const Val yv = m.load(y[yrow]);
+        const Val prev = m.select(c, yv, 0.0);
+        const Ptr dst = y[yrow];
+        m.store(dst, total + prev);
     });
     if (nb) *nb = m.num_bindings(), *pb = m.push_bytes();
     return m.finish();
@@ -1209,7 +1275,7 @@ inline std::vector<uint32_t> k_gemv_q4(Q4Fmt fmt, uint32_t* nb_out = nullptr, ui
 // reused from registers for the R rows); row_dot(g, sub, xstate, acc) returns acc + the lane's partial
 // dot of global block g of one row. W is the raw GGUF tensor as a u32 SSBO (size padded to 4 bytes).
 // ---------------------------------------------------------------------------
-template <class LoadX, class RowDot>
+template <uint32_t R = kQ4_0RowsPerGroup, class LoadX, class RowDot>
 inline std::vector<uint32_t> k_gemv_tiled(const char* name, uint32_t block_elems, uint32_t lpb, LoadX&& load_x,
                                           RowDot&& row_dot, uint32_t* nb_out, uint32_t* pb) {
     Module m(name);
@@ -1217,7 +1283,7 @@ inline std::vector<uint32_t> k_gemv_tiled(const char* name, uint32_t block_elems
     const Buffer x = m.buffer(1, Ty::V4F, "x", true);
     const Buffer y = m.buffer(2, Ty::F32, "y");
     const auto pc = m.push_constants({{"M", Ty::U32}, {"K", Ty::U32}, {"accumulate", Ty::U32}});
-    constexpr uint32_t R = kQ4_0RowsPerGroup, T = kLocalSize / R, STRIDE = kLocalSize + T;
+    constexpr uint32_t T = kLocalSize / R, STRIDE = kLocalSize + T;
     constexpr auto log2u = [](uint32_t v) { uint32_t r = 0; while (v > 1) v >>= 1, ++r; return r; };
     if ((lpb & (lpb - 1)) || lpb > kLocalSize || (block_elems & (block_elems - 1)))
         throw std::logic_error(std::string(name) + ": lanes per block and block size must be powers of two");
@@ -1377,82 +1443,711 @@ inline std::vector<uint32_t> k_gemv_q8_0_gguf(uint32_t* nb = nullptr, uint32_t* 
 // element 64j + 32 + l (sub-block 2j + 1); w = d * sc[is] * q - dmin * m[is] with (sc, m) =
 // get_scale_min_k4(is, scales). LPB = 8: lane sub -> j = sub >> 1, half h = sub & 1 owns l = 16h..16h+15.
 inline std::vector<uint32_t> k_gemv_q4_k_gguf(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
-    struct XS { Val lo[4], hi[4], sxlo, sxhi, is0, is1, qoff; };
-    auto load_x = [](Module& m, const Buffer& x, Val xb, Val sub) {
-        XS s;
-        const Val j = sub >> 1u;
-        const Val h = sub & 1u;
-        const Val xl = (xb + (j << 4u)) + (h << 2u);  // element 64j + 16h
-        const Val one = f4c(m, 1.0);
-        Val sl{}, shh{};
-        for (uint32_t i = 0; i < 4; ++i) {
-            s.lo[i] = m.load(x[xl + i]);
-            const Val xh = xl + (8 + i);                // element 64j + 32 + 16h + 4i
-            s.hi[i] = m.load(x[xh]);
-            sl = i == 0 ? s.lo[i] : sl + s.lo[i];
-            shh = i == 0 ? s.hi[i] : shh + s.hi[i];
-        }
-        s.sxlo = m.dot(sl, one);
-        s.sxhi = m.dot(shh, one);
-        s.is0 = j << 1u;
-        s.is1 = s.is0 + 1u;
-        s.qoff = (j << 3u) + (h << 2u) + 4u;  // word offset of this lane's 4 qs words inside the block
-        return s;
-    };
-    auto row_dot = [](Module& m, const Buffer& W, Val g, Val /*sub*/, const XS& xs, Val acc) {
-        const Val bw = g * 36u;
-        const Val w0 = m.load(W[bw]);
-        const Val d = half_to_f32(m, w0);
-        const Val dmin = half_to_f32(m, w0 >> 16u);
-        const Val s0 = m.load(W[bw + 1u]);
-        const Val s1 = m.load(W[bw + 2u]);
-        const Val s2 = m.load(W[bw + 3u]);
-        auto byte = [&](Val k) {  // scales[k], k < 12
+    Module m("gemv_q4_k_gguf");
+    const Buffer W = m.buffer(0, Ty::V4U, "Wq", true);
+    const Buffer x = m.buffer(1, Ty::V4F, "x", true);
+    const Buffer y = m.buffer(2, Ty::F32, "y");
+    const auto pc = m.push_constants({{"M", Ty::U32}, {"K", Ty::U32}, {"accumulate", Ty::U32}});
+    const Shared sh = m.shared(Ty::F32, kLocalSize, "red");
+    const Val lid = m.builtin(builtin::LocalInvocationId)[0];
+    const Val wg = m.builtin(builtin::WorkgroupId);
+    const Val nwg = m.builtin(builtin::NumWorkgroups);
+    const Val row_in_wg = lid >> 6u;
+    const Val lane = lid & 63u;
+    const Val sub = lane & 7u;
+    const Val blk0 = lane >> 3u;
+    const Val row = (linear_workgroup(m, wg, nwg) * kQ4KRowsPerGroup) + row_in_wg;
+    const Val tok = wg[2];
+    const Val valid = row < pc[0];
+    const Val rowc = m.select(valid, row, 0.0);
+    const Val nblk = pc[1] >> 8u;
+    const Val rbase = rowc * nblk;
+    const Val xoff = tok * (pc[1] >> 2u);
+    const Val yoff = tok * pc[0];
+    const Val j = sub >> 1u;
+    const Val h = sub & 1u;
+    const Val is0 = j << 1u;
+    const Val is1 = is0 + 1u;
+    const Val x_sub = (j << 4u) + (h << 2u);
+    const Val shl = m.cvec(Ty::V4U, {0, 8, 16, 24});
+    const Val shh = m.cvec(Ty::V4U, {4, 12, 20, 28});
+    const Val mask = u4c(m, 15);
+    const Val one = f4c(m, 1.0);
+    const Var acc = m.var(Ty::F32, 0.0);
+    m.for_range(blk0, nblk, 8u, [&](Val b) {
+        const Val bw9 = (rbase + b) * 9u;
+        const Val hdr = m.load(W[bw9]);
+        const Val qs4 = m.load(W[(bw9 + 1u) + sub]);
+        const Val d = half_to_f32(m, hdr[0]);
+        const Val dmin = half_to_f32(m, hdr[0] >> 16u);
+        const Val s0 = hdr[1];
+        const Val s1 = hdr[2];
+        const Val s2 = hdr[3];
+        auto byte = [&](Val k) {
             const Val c4 = k < 4.0;
             const Val c8 = k < 8.0;
             const Val w = m.select(c4, s0, m.select(c8, s1, s2));
-            const Val sh = (k & 3u) << 3u;
-            return (w >> sh) & 255.0;
+            const Val shb = (k & 3u) << 3u;
+            return (w >> shb) & 255.0;
         };
-        auto scale_min = [&](Val is) {  // get_scale_min_k4(is, scales), is < 8
+        auto scale_min = [&](Val is) {
             const Val a = byte(is);
-            const Val b = byte(is + 4u);
-            const Val is4 = is + 4u;
-            const Val c = byte(is4 & 7u);  // scales[is - 4] for is >= 4 (unused, in range, for is < 4)
+            const Val b4 = byte(is + 4u);
+            const Val c = byte((is + 4u) & 7u);
             const Val lowj = is < 4.0;
-            const Val sc_hi = (b & 15u) | ((c >> 6u) << 4u);
-            const Val m_hi = (b >> 4u) | ((a >> 6u) << 4u);
+            const Val sc_hi = (b4 & 15u) | ((c >> 6u) << 4u);
+            const Val m_hi = (b4 >> 4u) | ((a >> 6u) << 4u);
             const Val sc = m.select(lowj, a & 63u, sc_hi);
-            const Val mn = m.select(lowj, b & 63u, m_hi);
+            const Val mn = m.select(lowj, b4 & 63u, m_hi);
             return std::pair<Val, Val>{m.to_f32(sc), m.to_f32(mn)};
         };
-        const auto [sc0, m0] = scale_min(xs.is0);
-        const auto [sc1, m1] = scale_min(xs.is1);
-        const Val shl = m.cvec(Ty::V4U, {0, 8, 16, 24});
-        const Val shh = m.cvec(Ty::V4U, {4, 12, 20, 28});
-        const Val mask = u4c(m, 15);
-        const Val qb = bw + xs.qoff;
-        Val dlo{}, dhi{};
+        const auto [sc0, m0] = scale_min(is0);
+        const auto [sc1, m1] = scale_min(is1);
+        const Val xl = (xoff + (b << 6u)) + x_sub;
+        Val dlo{}, dhi{}, sl{}, shh_v{};
         for (uint32_t i = 0; i < 4; ++i) {
-            const Val q = m.load(W[qb + i]);
+            const Val q = qs4[i];
+            const Val qv = m.vec(Ty::V4U, {q, q, q, q});
+            const Val xlo = m.load(x[xl + i]);
+            const Val xhi = m.load(x[xl + (8 + i)]);
+            const Val lo = m.to_f32((qv >> shl) & mask);
+            const Val hi = m.to_f32((qv >> shh) & mask);
+            const Val a = m.dot(lo, xlo);
+            const Val bv = m.dot(hi, xhi);
+            dlo = i == 0 ? a : dlo + a;
+            dhi = i == 0 ? bv : dhi + bv;
+            sl = i == 0 ? xlo : sl + xlo;
+            shh_v = i == 0 ? xhi : shh_v + xhi;
+        }
+        const Val sxlo = m.dot(sl, one);
+        const Val sxhi = m.dot(shh_v, one);
+        const Val tq = (sc0 * dlo) + (sc1 * dhi);
+        const Val tm = (m0 * sxlo) + (m1 * sxhi);
+        const Val a1 = m.ext(glsl::Fma, Ty::F32, {d, tq, acc.get()});
+        const Val nd = -dmin;
+        acc.set(m.ext(glsl::Fma, Ty::F32, {nd, tm, a1}));
+    });
+    if (m.use_subgroups()) {
+        const Val sg_sz = m.builtin_u32(builtin::SubgroupSize);
+        m.if_(sg_sz < 65.0, [&] {
+            const Val sg_sum = m.subgroup_reduce(acc.get(), true);
+            const Val sg_lane = m.builtin_u32(builtin::SubgroupLocalInvocationId);
+            const Val sg_in_row = m.udiv(lane, sg_sz);
+            const Val n_sg_row = m.ext(glsl::UMax, Ty::U32, {m.udiv(m.cu(64u), sg_sz), m.cu(1u)});
+            m.if_(m.eq(sg_lane, 0), [&] {
+                m.store(sh[(row_in_wg * 8u) + sg_in_row], sg_sum);
+            });
+            m.barrier();
+            m.if_(m.eq(lane, 0) & valid, [&] {
+                const Var tot = m.var(Ty::F32, 0.0);
+                const Val base = row_in_wg * 8u;
+                m.for_range(0u, n_sg_row, 1u, [&](Val s) { tot.set(tot.get() + m.load(sh[base + s])); });
+                const Val c = m.ne(pc[2], 0);
+                const Val yrow = yoff + row;
+                const Val prev = m.select(c, m.load(y[yrow]), 0.0);
+                m.store(y[yrow], tot.get() + prev);
+            });
+        });
+        m.if_(sg_sz > 64.0, [&] {
+            m.store(sh[lid], acc.get());
+            m.barrier();
+            for (uint32_t s = 32; s > 0; s >>= 1) {
+                m.if_(lane < static_cast<double>(s), [&] {
+                    m.store(sh[lid], m.load(sh[lid]) + m.load(sh[lid + s]));
+                });
+                m.barrier();
+            }
+            m.if_(m.eq(lane, 0) & valid, [&] {
+                const Val tot = m.load(sh[lid]);
+                const Val c = m.ne(pc[2], 0);
+                const Val yrow = yoff + row;
+                const Val prev = m.select(c, m.load(y[yrow]), 0.0);
+                m.store(y[yrow], tot + prev);
+            });
+        });
+    } else {
+        m.store(sh[lid], acc.get());
+        m.barrier();
+        for (uint32_t s = 32; s > 0; s >>= 1) {
+            m.if_(lane < static_cast<double>(s), [&] {
+                m.store(sh[lid], m.load(sh[lid]) + m.load(sh[lid + s]));
+            });
+            m.barrier();
+        }
+        m.if_(m.eq(lane, 0) & valid, [&] {
+            const Val tot = m.load(sh[lid]);
+            const Val c = m.ne(pc[2], 0);
+            const Val yrow = yoff + row;
+            const Val prev = m.select(c, m.load(y[yrow]), 0.0);
+            m.store(y[yrow], tot + prev);
+        });
+    }
+    if (nb) *nb = m.num_bindings(), *pb = m.push_bytes();
+    return m.finish();
+}
+
+inline constexpr uint32_t mt_shared_bytes(uint32_t t_tile) {
+    return t_tile * kLocalSize * 4u;
+}
+
+inline constexpr uint32_t select_mt_tile(uint32_t T, uint32_t max_shared_bytes = 16384u) {
+    if (T >= 9u && max_shared_bytes >= mt_shared_bytes(16u)) return 16u;
+    if (T >= 5u && max_shared_bytes >= mt_shared_bytes(8u)) return 8u;
+    return 4u;
+}
+
+inline constexpr bool swa_kv_ring_rollback_safe(uint32_t win, uint32_t kv_ring, uint32_t max_verify_t) {
+    return win == 0u || (kv_ring >= win + max_verify_t && (kv_ring & (kv_ring - 1u)) == 0u);
+}
+
+template <uint32_t T_TILE>
+inline std::vector<uint32_t> k_gemv_q4_k_gguf_mt_n(const char* name, uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    static_assert(T_TILE == 4u || T_TILE == 8u || T_TILE == 16u);
+    constexpr uint32_t T_SHIFT = (T_TILE == 16u) ? 4u : ((T_TILE == 8u) ? 3u : 2u);
+    Module m(name);
+    const Buffer W = m.buffer(0, Ty::V4U, "Wq", true);
+    const Buffer x = m.buffer(1, Ty::V4F, "x", true);
+    const Buffer y = m.buffer(2, Ty::F32, "y");
+    const auto pc = m.push_constants({{"M", Ty::U32}, {"K", Ty::U32}, {"T", Ty::U32}, {"accumulate", Ty::U32}, {"y_stride", Ty::U32}, {"y_row0", Ty::U32}});
+    const Shared sh = m.shared(Ty::F32, T_TILE * kLocalSize, "red");
+    const Val lid = m.builtin(builtin::LocalInvocationId)[0];
+    const Val wg = m.builtin(builtin::WorkgroupId);
+    const Val nwg = m.builtin(builtin::NumWorkgroups);
+    const Val row_in_wg = lid >> 6u;
+    const Val lane = lid & 63u;
+    const Val sub = lane & 7u;
+    const Val blk0 = lane >> 3u;
+    const Val row = (linear_workgroup(m, wg, nwg) * kQ4KRowsPerGroup) + row_in_wg;
+    const Val tok0 = wg[2] << T_SHIFT;
+    const Val T = pc[2];
+    const Val valid = row < pc[0];
+    const Val rowc = m.select(valid, row, 0.0);
+    const Val nblk = pc[1] >> 8u;
+    const Val rbase = rowc * nblk;
+    const Val k4 = pc[1] >> 2u;
+    const Val tlast = T - 1u;
+    Val xoffs[T_TILE];
+    for (uint32_t ti = 0; ti < T_TILE; ++ti) {
+        const Val tok_i = m.ext(glsl::UMin, Ty::U32, {tok0 + ti, tlast});
+        xoffs[ti] = tok_i * k4;
+    }
+    const Val j = sub >> 1u;
+    const Val h = sub & 1u;
+    const Val is0 = j << 1u;
+    const Val is1 = is0 + 1u;
+    const Val x_sub = (j << 4u) + (h << 2u);
+    const Val shl = m.cvec(Ty::V4U, {0, 8, 16, 24});
+    const Val shh = m.cvec(Ty::V4U, {4, 12, 20, 28});
+    const Val mask = u4c(m, 15);
+    std::vector<Var> acc;
+    acc.reserve(T_TILE);
+    for (uint32_t ti = 0; ti < T_TILE; ++ti) acc.push_back(m.var(Ty::F32, 0.0));
+    m.for_range(blk0, nblk, 8u, [&](Val b) {
+        const Val bw9 = (rbase + b) * 9u;
+        const Val hdr = m.load(W[bw9]);
+        const Val qs4 = m.load(W[(bw9 + 1u) + sub]);
+        const Val d = half_to_f32(m, hdr[0]);
+        const Val dmin = half_to_f32(m, hdr[0] >> 16u);
+        const Val s0 = hdr[1];
+        const Val s1 = hdr[2];
+        const Val s2 = hdr[3];
+        auto byte = [&](Val k) {
+            const Val c4 = k < 4.0;
+            const Val c8 = k < 8.0;
+            const Val w = m.select(c4, s0, m.select(c8, s1, s2));
+            const Val shb = (k & 3u) << 3u;
+            return (w >> shb) & 255.0;
+        };
+        auto scale_min = [&](Val is) {
+            const Val a = byte(is);
+            const Val b4 = byte(is + 4u);
+            const Val c = byte((is + 4u) & 7u);
+            const Val lowj = is < 4.0;
+            const Val sc_hi = (b4 & 15u) | ((c >> 6u) << 4u);
+            const Val m_hi = (b4 >> 4u) | ((a >> 6u) << 4u);
+            const Val sc = m.select(lowj, a & 63u, sc_hi);
+            const Val mn = m.select(lowj, b4 & 63u, m_hi);
+            return std::pair<Val, Val>{m.to_f32(sc), m.to_f32(mn)};
+        };
+        const auto [sc0, m0] = scale_min(is0);
+        const auto [sc1, m1] = scale_min(is1);
+        const Val ds0 = d * sc0, ds1 = d * sc1;
+        const Val dm0 = (-dmin) * m0, dm1 = (-dmin) * m1;
+        const Val vds0 = m.vec(Ty::V4F, {ds0, ds0, ds0, ds0});
+        const Val vds1 = m.vec(Ty::V4F, {ds1, ds1, ds1, ds1});
+        const Val vdm0 = m.vec(Ty::V4F, {dm0, dm0, dm0, dm0});
+        const Val vdm1 = m.vec(Ty::V4F, {dm1, dm1, dm1, dm1});
+        const Val xrel = (b << 6u) + x_sub;
+        for (uint32_t i = 0; i < 4; ++i) {
+            const Val q = qs4[i];
             const Val qv = m.vec(Ty::V4U, {q, q, q, q});
             const Val lo = m.to_f32((qv >> shl) & mask);
             const Val hi = m.to_f32((qv >> shh) & mask);
-            const Val a = m.dot(lo, xs.lo[i]);
-            const Val b = m.dot(hi, xs.hi[i]);
-            dlo = i == 0 ? a : dlo + a;
-            dhi = i == 0 ? b : dhi + b;
+            const Val wlo = m.ext(glsl::Fma, Ty::V4F, {lo, vds0, vdm0});
+            const Val whi = m.ext(glsl::Fma, Ty::V4F, {hi, vds1, vdm1});
+            const Val xi0 = xrel + i;
+            const Val xi1 = xrel + (8u + i);
+            for (uint32_t ti = 0; ti < T_TILE; ++ti) {
+                const Val xlo = m.load(x[xoffs[ti] + xi0]);
+                const Val xhi = m.load(x[xoffs[ti] + xi1]);
+                acc[ti].set((acc[ti].get() + m.dot(wlo, xlo)) + m.dot(whi, xhi));
+            }
         }
-        const Val tq = (sc0 * dlo) + (sc1 * dhi);
-        const Val tm = (m0 * xs.sxlo) + (m1 * xs.sxhi);
-        const Val a1 = m.ext(glsl::Fma, Ty::F32, {d, tq, acc});
-        const Val nd = -dmin;
-        return m.ext(glsl::Fma, Ty::F32, {nd, tm, a1});
-    };
-    return k_gemv_tiled("gemv_q4_k_gguf", kGgufQK_K, 8, load_x, row_dot, nb, pb);
+    });
+    for (uint32_t ti = 0; ti < T_TILE; ++ti) m.store(sh[(ti * kLocalSize) + lid], acc[ti].get());
+    m.barrier();
+    m.if_(lane < 32.0, [&] {
+        for (uint32_t ti = 0; ti < T_TILE; ++ti) {
+            const Val p = (ti * kLocalSize) + lid;
+            m.store(sh[p], m.load(sh[p]) + m.load(sh[p + 32u]));
+        }
+    });
+    m.barrier();
+    m.if_((lane < double(T_TILE)) & valid, [&] {
+        const Val tok = tok0 + lane;
+        m.if_(tok < T, [&] {
+            const Val base = (lane * kLocalSize) + (row_in_wg << 6u);
+            const Var tot = m.var(Ty::F32, 0.0);
+            m.for_range(0u, 32u, 1u, [&](Val s) { tot.set(tot.get() + m.load(sh[base + s])); });
+            const Val c = m.ne(pc[3], 0);
+            const Val yrow = (tok * pc[4]) + (pc[5] + row);
+            const Val prev = m.select(c, m.load(y[yrow]), 0.0);
+            m.store(y[yrow], tot.get() + prev);
+        });
+    });
+    if (nb) *nb = m.num_bindings(), *pb = m.push_bytes();
+    return m.finish();
 }
 
-// GGUF Q5_K, 176-byte super-blocks of 256 (always word aligned, 44 u32 words):
+inline std::vector<uint32_t> k_gemv_q4_k_gguf_mt(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    return k_gemv_q4_k_gguf_mt_n<4u>("gemv_q4_k_gguf_mt", nb, pb);
+}
+
+inline std::vector<uint32_t> k_gemv_q4_k_gguf_mt8(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    return k_gemv_q4_k_gguf_mt_n<8u>("gemv_q4_k_gguf_mt8", nb, pb);
+}
+
+inline std::vector<uint32_t> k_gemv_q4_k_gguf_mt16(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    return k_gemv_q4_k_gguf_mt_n<16u>("gemv_q4_k_gguf_mt16", nb, pb);
+}
+
+template <uint32_t T_TILE>
+inline std::vector<uint32_t> k_gemv_q6_k_gguf_mt_n(const char* name, uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    static_assert(T_TILE == 4u || T_TILE == 8u || T_TILE == 16u);
+    constexpr uint32_t T_SHIFT = (T_TILE == 16u) ? 4u : ((T_TILE == 8u) ? 3u : 2u);
+    Module m(name);
+    const Buffer W = m.buffer(0, Ty::U32, "Wq", true);
+    const Buffer x = m.buffer(1, Ty::V4F, "x", true);
+    const Buffer y = m.buffer(2, Ty::F32, "y");
+    const auto pc = m.push_constants({{"M", Ty::U32}, {"K", Ty::U32}, {"T", Ty::U32}, {"accumulate", Ty::U32}, {"y_stride", Ty::U32}, {"y_row0", Ty::U32}});
+    const Shared sh = m.shared(Ty::F32, T_TILE * kLocalSize, "red");
+    const Val lid = m.builtin(builtin::LocalInvocationId)[0];
+    const Val wg = m.builtin(builtin::WorkgroupId);
+    const Val nwg = m.builtin(builtin::NumWorkgroups);
+    const Val row_in_wg = lid >> 5u;
+    const Val lane = lid & 31u;
+    const Val row = (linear_workgroup(m, wg, nwg) * kQ6KRowsPerGroup) + row_in_wg;
+    const Val tok0 = wg[2] << T_SHIFT;
+    const Val T = pc[2];
+    const Val valid = row < pc[0];
+    const Val rowc = m.select(valid, row, 0.0);
+    const Val nblk = pc[1] >> 8u;
+    const Val rbase = rowc * nblk;
+    const Val k4 = pc[1] >> 2u;
+    const Val tlast = T - 1u;
+    Val xoffs[T_TILE];
+    for (uint32_t ti = 0; ti < T_TILE; ++ti) {
+        const Val tok_i = m.ext(glsl::UMin, Ty::U32, {tok0 + ti, tlast});
+        xoffs[ti] = tok_i * k4;
+    }
+    const Val sub = lane & 15u;
+    const Val blk0 = lane >> 4u;
+    const Val n = sub >> 3u;
+    const Val lq = sub & 7u;
+    const Val ra = (n << 4u) + lq;
+    const Val rb = ra + 8u;
+    const Val rh = ((n << 3u) + lq) + 32u;
+    const Val rs = (n << 1u) + 48u;
+    const Val is8 = (lq >> 2u) << 3u;
+    const Val is16 = is8 + 16u;
+    const Val x_sub = (n << 5u) + lq;
+    const Val shv = m.cvec(Ty::V4U, {0, 8, 16, 24});
+    const Val m15 = u4c(m, 15), m3 = u4c(m, 3), c2 = u4c(m, 2), c4 = u4c(m, 4), c6 = u4c(m, 6);
+    const Val off = f4c(m, 32.0);
+    std::vector<Var> acc;
+    acc.reserve(T_TILE);
+    for (uint32_t ti = 0; ti < T_TILE; ++ti) acc.push_back(m.var(Ty::F32, 0.0));
+    m.for_range(blk0, nblk, 2u, [&](Val b) {
+        const Val A = (rbase + b) * 210u;
+        const Val wbase = A >> 2u;
+        const Val shb = (A & 2u) << 3u;
+        const Val ns = 16.0 - shb;
+        auto ld = [&](Val rel_word) { return load_u32_half_aligned(m, W, wbase + rel_word, shb); };
+        const Val dw = m.load(W[wbase + 52u]) >> shb;
+        const Val d = half_to_f32(m, dw);
+        const Val sw0 = m.load(W[wbase + rs]);
+        const Val sw1 = m.load(W[(wbase + rs) + 1u]);
+        const Val sw2 = m.load(W[(wbase + rs) + 2u]);
+        const Val S0 = (sw0 >> shb) | ((sw1 << 16u) << ns);
+        const Val S1 = (sw1 >> shb) | ((sw2 << 16u) << ns);
+        const Val ds0 = d * s8_to_f32(m, S0 >> is8);
+        const Val ds2 = d * s8_to_f32(m, S0 >> is16);
+        const Val ds4 = d * s8_to_f32(m, S1 >> is8);
+        const Val ds6 = d * s8_to_f32(m, S1 >> is16);
+        const Val qla = ld(ra);
+        const Val qlb = ld(rb);
+        const Val qh = ld(rh);
+        const Val av = m.vec(Ty::V4U, {qla, qla, qla, qla}) >> shv;
+        const Val bv = m.vec(Ty::V4U, {qlb, qlb, qlb, qlb}) >> shv;
+        const Val hv = m.vec(Ty::V4U, {qh, qh, qh, qh}) >> shv;
+        const Val q1 = (av & m15) | ((hv & m3) << c4);
+        const Val q2 = (bv & m15) | (((hv >> c2) & m3) << c4);
+        const Val q3 = ((av >> c4) & m15) | (((hv >> c4) & m3) << c4);
+        const Val q4 = ((bv >> c4) & m15) | (((hv >> c6) & m3) << c4);
+        const Val w0 = (m.to_f32(q1) - off) * m.vec(Ty::V4F, {ds0, ds0, ds0, ds0});
+        const Val w1 = (m.to_f32(q2) - off) * m.vec(Ty::V4F, {ds2, ds2, ds2, ds2});
+        const Val w2 = (m.to_f32(q3) - off) * m.vec(Ty::V4F, {ds4, ds4, ds4, ds4});
+        const Val w3 = (m.to_f32(q4) - off) * m.vec(Ty::V4F, {ds6, ds6, ds6, ds6});
+        const Val xrel = (b << 6u) + x_sub;
+        for (uint32_t ti = 0; ti < T_TILE; ++ti) {
+            const Val xn = xoffs[ti] + xrel;
+            const Val s01 = m.dot(w0, m.load(x[xn])) + m.dot(w1, m.load(x[xn + 8u]));
+            const Val s23 = m.dot(w2, m.load(x[xn + 16u])) + m.dot(w3, m.load(x[xn + 24u]));
+            acc[ti].set(acc[ti].get() + (s01 + s23));
+        }
+    });
+    for (uint32_t ti = 0; ti < T_TILE; ++ti) m.store(sh[(ti * kLocalSize) + lid], acc[ti].get());
+    m.barrier();
+    m.if_((lane < double(T_TILE)) & valid, [&] {
+        const Val tok = tok0 + lane;
+        m.if_(tok < T, [&] {
+            const Val base = (lane * kLocalSize) + (row_in_wg << 5u);
+            const Var tot = m.var(Ty::F32, 0.0);
+            m.for_range(0u, 32u, 1u, [&](Val s) { tot.set(tot.get() + m.load(sh[base + s])); });
+            const Val c = m.ne(pc[3], 0);
+            const Val yrow = (tok * pc[4]) + (pc[5] + row);
+            const Val prev = m.select(c, m.load(y[yrow]), 0.0);
+            m.store(y[yrow], tot.get() + prev);
+        });
+    });
+    if (nb) *nb = m.num_bindings(), *pb = m.push_bytes();
+    return m.finish();
+}
+
+inline std::vector<uint32_t> k_gemv_q6_k_gguf_mt(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    return k_gemv_q6_k_gguf_mt_n<4u>("gemv_q6_k_gguf_mt", nb, pb);
+}
+
+inline std::vector<uint32_t> k_gemv_q6_k_gguf_mt8(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    return k_gemv_q6_k_gguf_mt_n<8u>("gemv_q6_k_gguf_mt8", nb, pb);
+}
+
+inline std::vector<uint32_t> k_gemv_q6_k_gguf_mt16(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    return k_gemv_q6_k_gguf_mt_n<16u>("gemv_q6_k_gguf_mt16", nb, pb);
+}
+
+template <uint32_t T_TILE>
+inline std::vector<uint32_t> k_gemv_q4_0_gguf_mt_n(const char* name, uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    static_assert(T_TILE == 4u || T_TILE == 8u || T_TILE == 16u);
+    constexpr uint32_t T_SHIFT = (T_TILE == 16u) ? 4u : ((T_TILE == 8u) ? 3u : 2u);
+    Module m(name);
+    const Buffer W = m.buffer(0, Ty::U32, "Wq", true);
+    const Buffer x = m.buffer(1, Ty::V4F, "x", true);
+    const Buffer y = m.buffer(2, Ty::F32, "y");
+    const auto pc = m.push_constants({{"M", Ty::U32}, {"K", Ty::U32}, {"T", Ty::U32}, {"accumulate", Ty::U32}, {"y_stride", Ty::U32}, {"y_row0", Ty::U32}});
+    const Shared sh = m.shared(Ty::F32, T_TILE * kLocalSize, "red");
+    const Val lid = m.builtin(builtin::LocalInvocationId)[0];
+    const Val wg = m.builtin(builtin::WorkgroupId);
+    const Val nwg = m.builtin(builtin::NumWorkgroups);
+    const Val row_in_wg = lid >> 6u;
+    const Val lane = lid & 63u;
+    const Val sub = lane & 1u;
+    const Val blk0 = lane >> 1u;
+    const Val w0 = sub << 1u;
+    const Val row = (linear_workgroup(m, wg, nwg) * 2u) + row_in_wg;
+    const Val tok0 = wg[2] << T_SHIFT;
+    const Val T = pc[2];
+    const Val valid = row < pc[0];
+    const Val rowc = m.select(valid, row, 0.0);
+    const Val nblk = pc[1] >> 5u;
+    const Val rbase = rowc * nblk;
+    const Val k4 = pc[1] >> 2u;
+    const Val tlast = T - 1u;
+    Val xoffs[T_TILE];
+    for (uint32_t ti = 0; ti < T_TILE; ++ti) {
+        const Val tok_i = m.ext(glsl::UMin, Ty::U32, {tok0 + ti, tlast});
+        xoffs[ti] = tok_i * k4;
+    }
+    const Val sh_lo = m.cvec(Ty::V4U, {0, 8, 16, 24});
+    const Val sh_hi = m.cvec(Ty::V4U, {4, 12, 20, 28});
+    const Val mask = u4c(m, 15);
+    const Val eight = f4c(m, 8.0);
+    std::vector<Var> acc;
+    acc.reserve(T_TILE);
+    for (uint32_t ti = 0; ti < T_TILE; ++ti) acc.push_back(m.var(Ty::F32, 0.0));
+    m.for_range(blk0, nblk, 32u, [&](Val b) {
+        const Val g = rbase + b;
+        const Val g9 = g * 9u;
+        const Val wi = g9 >> 1u;
+        const Val odd = g & 1u;
+        const Val s16 = odd << 4u;
+        const Val dw = m.load(W[wi]);
+        const Val d = half_to_f32(m, dw >> s16);
+        const Val vd = m.vec(Ty::V4F, {d, d, d, d});
+        const Val wb = wi + w0;
+        const Val w_a = m.load(W[wb]);
+        const Val w_b = m.load(W[wb + 1u]);
+        const Val w_c = m.load(W[wb + 2u]);
+        const Val q0 = m.select(m.ne(odd, 0u), w_b, (w_a >> 16u) | (w_b << 16u));
+        const Val q1 = m.select(m.ne(odd, 0u), w_c, (w_b >> 16u) | (w_c << 16u));
+        const Val qv0 = m.vec(Ty::V4U, {q0, q0, q0, q0});
+        const Val qv1 = m.vec(Ty::V4U, {q1, q1, q1, q1});
+        const Val wlo0 = (m.to_f32((qv0 >> sh_lo) & mask) - eight) * vd;
+        const Val whi0 = (m.to_f32((qv0 >> sh_hi) & mask) - eight) * vd;
+        const Val wlo1 = (m.to_f32((qv1 >> sh_lo) & mask) - eight) * vd;
+        const Val whi1 = (m.to_f32((qv1 >> sh_hi) & mask) - eight) * vd;
+        const Val xrel = (b << 3u) + w0;
+        for (uint32_t ti = 0; ti < T_TILE; ++ti) {
+            const Val xb = xoffs[ti] + xrel;
+            const Val s0 = m.dot(wlo0, m.load(x[xb])) + m.dot(whi0, m.load(x[xb + 4u]));
+            const Val s1 = m.dot(wlo1, m.load(x[xb + 1u])) + m.dot(whi1, m.load(x[xb + 5u]));
+            acc[ti].set(acc[ti].get() + (s0 + s1));
+        }
+    });
+    for (uint32_t ti = 0; ti < T_TILE; ++ti) m.store(sh[(ti * kLocalSize) + lid], acc[ti].get());
+    m.barrier();
+    m.if_(lane < 32.0, [&] {
+        for (uint32_t ti = 0; ti < T_TILE; ++ti) {
+            const Val p = (ti * kLocalSize) + lid;
+            m.store(sh[p], m.load(sh[p]) + m.load(sh[p + 32u]));
+        }
+    });
+    m.barrier();
+    m.if_((lane < double(T_TILE)) & valid, [&] {
+        const Val tok = tok0 + lane;
+        m.if_(tok < T, [&] {
+            const Val base = (lane * kLocalSize) + (row_in_wg << 6u);
+            const Var tot = m.var(Ty::F32, 0.0);
+            m.for_range(0u, 32u, 1u, [&](Val s) { tot.set(tot.get() + m.load(sh[base + s])); });
+            const Val c = m.ne(pc[3], 0);
+            const Val yrow = (tok * pc[4]) + (pc[5] + row);
+            const Val prev = m.select(c, m.load(y[yrow]), 0.0);
+            m.store(y[yrow], tot.get() + prev);
+        });
+    });
+    if (nb) *nb = m.num_bindings(), *pb = m.push_bytes();
+    return m.finish();
+}
+
+inline std::vector<uint32_t> k_gemv_q4_0_gguf_mt(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    return k_gemv_q4_0_gguf_mt_n<4u>("gemv_q4_0_gguf_mt", nb, pb);
+}
+
+inline std::vector<uint32_t> k_gemv_q4_0_gguf_mt8(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    return k_gemv_q4_0_gguf_mt_n<8u>("gemv_q4_0_gguf_mt8", nb, pb);
+}
+
+inline std::vector<uint32_t> k_gemv_q4_0_gguf_mt16(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    return k_gemv_q4_0_gguf_mt_n<16u>("gemv_q4_0_gguf_mt16", nb, pb);
+}
+
+template <uint32_t T_TILE>
+inline std::vector<uint32_t> k_gemv_q8_0_gguf_mt_n(const char* name, uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    static_assert(T_TILE == 4u || T_TILE == 8u || T_TILE == 16u);
+    constexpr uint32_t T_SHIFT = (T_TILE == 16u) ? 4u : ((T_TILE == 8u) ? 3u : 2u);
+    Module m(name);
+    const Buffer W = m.buffer(0, Ty::U32, "Wq", true);
+    const Buffer x = m.buffer(1, Ty::V4F, "x", true);
+    const Buffer y = m.buffer(2, Ty::F32, "y");
+    const auto pc = m.push_constants({{"M", Ty::U32}, {"K", Ty::U32}, {"T", Ty::U32}, {"accumulate", Ty::U32}, {"y_stride", Ty::U32}, {"y_row0", Ty::U32}});
+    const Shared sh = m.shared(Ty::F32, T_TILE * kLocalSize, "red");
+    const Val lid = m.builtin(builtin::LocalInvocationId)[0];
+    const Val wg = m.builtin(builtin::WorkgroupId);
+    const Val nwg = m.builtin(builtin::NumWorkgroups);
+    const Val row_in_wg = lid >> 6u;
+    const Val lane = lid & 63u;
+    const Val sub = lane & 1u;
+    const Val blk0 = lane >> 1u;
+    const Val row = (linear_workgroup(m, wg, nwg) * 2u) + row_in_wg;
+    const Val tok0 = wg[2] << T_SHIFT;
+    const Val T = pc[2];
+    const Val valid = row < pc[0];
+    const Val rowc = m.select(valid, row, 0.0);
+    const Val nblk = pc[1] >> 5u;
+    const Val rbase = rowc * nblk;
+    const Val k4 = pc[1] >> 2u;
+    const Val tlast = T - 1u;
+    Val xoffs[T_TILE];
+    for (uint32_t ti = 0; ti < T_TILE; ++ti) {
+        const Val tok_i = m.ext(glsl::UMin, Ty::U32, {tok0 + ti, tlast});
+        xoffs[ti] = tok_i * k4;
+    }
+    const Val shv = m.cvec(Ty::V4U, {0, 8, 16, 24});
+    std::vector<Var> acc;
+    acc.reserve(T_TILE);
+    for (uint32_t ti = 0; ti < T_TILE; ++ti) acc.push_back(m.var(Ty::F32, 0.0));
+    m.for_range(blk0, nblk, 32u, [&](Val b) {
+        const Val g = rbase + b;
+        const Val g17 = g * 17u;
+        const Val wi = g17 >> 1u;
+        const Val odd = g & 1u;
+        const Val s16 = odd << 4u;
+        const Val ns = 16.0 - s16;
+        const Val dw = m.load(W[wi]);
+        const Val d = half_to_f32(m, dw >> s16);
+        const Val vd = m.vec(Ty::V4F, {d, d, d, d});
+        const Val wb = wi + (sub << 2u);
+        Val words[5];
+        for (uint32_t k = 0; k <= 4; ++k) words[k] = m.load(W[wb + k]);
+        const Val xrel = (b << 3u) + (sub << 2u);
+        for (uint32_t j = 0; j < 4; ++j) {
+            const Val lo = (words[j] >> 16u) >> s16;
+            const Val hi = words[j + 1] << ns;
+            const Val q = lo | hi;
+            const Val qv = m.vec(Ty::V4U, {q, q, q, q});
+            const Val wj = s8_to_f32(m, qv >> shv) * vd;
+            const Val xj = xrel + j;
+            for (uint32_t ti = 0; ti < T_TILE; ++ti) {
+                acc[ti].set(acc[ti].get() + m.dot(wj, m.load(x[xoffs[ti] + xj])));
+            }
+        }
+    });
+    for (uint32_t ti = 0; ti < T_TILE; ++ti) m.store(sh[(ti * kLocalSize) + lid], acc[ti].get());
+    m.barrier();
+    m.if_(lane < 32.0, [&] {
+        for (uint32_t ti = 0; ti < T_TILE; ++ti) {
+            const Val p = (ti * kLocalSize) + lid;
+            m.store(sh[p], m.load(sh[p]) + m.load(sh[p + 32u]));
+        }
+    });
+    m.barrier();
+    m.if_((lane < double(T_TILE)) & valid, [&] {
+        const Val tok = tok0 + lane;
+        m.if_(tok < T, [&] {
+            const Val base = (lane * kLocalSize) + (row_in_wg << 6u);
+            const Var tot = m.var(Ty::F32, 0.0);
+            m.for_range(0u, 32u, 1u, [&](Val s) { tot.set(tot.get() + m.load(sh[base + s])); });
+            const Val c = m.ne(pc[3], 0);
+            const Val yrow = (tok * pc[4]) + (pc[5] + row);
+            const Val prev = m.select(c, m.load(y[yrow]), 0.0);
+            m.store(y[yrow], tot.get() + prev);
+        });
+    });
+    if (nb) *nb = m.num_bindings(), *pb = m.push_bytes();
+    return m.finish();
+}
+
+inline std::vector<uint32_t> k_gemv_q8_0_gguf_mt(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    return k_gemv_q8_0_gguf_mt_n<4u>("gemv_q8_0_gguf_mt", nb, pb);
+}
+
+inline std::vector<uint32_t> k_gemv_q8_0_gguf_mt8(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    return k_gemv_q8_0_gguf_mt_n<8u>("gemv_q8_0_gguf_mt8", nb, pb);
+}
+
+inline std::vector<uint32_t> k_gemv_q8_0_gguf_mt16(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    return k_gemv_q8_0_gguf_mt_n<16u>("gemv_q8_0_gguf_mt16", nb, pb);
+}
+
+template <uint32_t T_TILE>
+inline std::vector<uint32_t> k_gemv_q2_k_gguf_mt_n(const char* name, uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    static_assert(T_TILE == 4u || T_TILE == 8u || T_TILE == 16u);
+    constexpr uint32_t T_SHIFT = (T_TILE == 16u) ? 4u : ((T_TILE == 8u) ? 3u : 2u);
+    Module m(name);
+    const Buffer W = m.buffer(0, Ty::U32, "Wq", true);
+    const Buffer X = m.buffer(1, Ty::V4F, "x", true);
+    const Buffer Y = m.buffer(2, Ty::F32, "y");
+    const auto pc = m.push_constants({{"M", Ty::U32}, {"K", Ty::U32}, {"T", Ty::U32}, {"accumulate", Ty::U32}, {"y_stride", Ty::U32}, {"y_row0", Ty::U32}});
+    const Shared sh = m.shared(Ty::F32, T_TILE * kLocalSize, "red");
+    const Val lid = m.builtin(builtin::LocalInvocationId)[0];
+    const Val wg = m.builtin(builtin::WorkgroupId);
+    const Val nwg = m.builtin(builtin::NumWorkgroups);
+    const Val row_in_wg = lid >> 5u;
+    const Val lane = lid & 31u;
+    const Val row = (linear_workgroup(m, wg, nwg) << 2u) + row_in_wg;
+    const Val tok0 = wg[2] << T_SHIFT;
+    const Val T = pc[2];
+    const Val valid = row < pc[0];
+    const Val rowc = m.select(valid, row, 0.0);
+    const Val nblk = pc[1] >> 8u;
+    const Val rbase = rowc * nblk;
+    const Val k4 = pc[1] >> 2u;
+    const Val tlast = T - 1u;
+    Val xoffs[T_TILE];
+    for (uint32_t ti = 0; ti < T_TILE; ++ti) {
+        const Val tok_i = m.ext(glsl::UMin, Ty::U32, {tok0 + ti, tlast});
+        xoffs[ti] = tok_i * k4;
+    }
+    const Val sub = lane & 3u;
+    const Val hn = sub >> 1u;
+    const Val hq = sub & 1u;
+    const Val blk0 = lane >> 2u;
+    const Val sc_off = hn << 1u;
+    const Val hq8 = hq << 3u;
+    const Val m3 = u4c(m, 3);
+    std::vector<Var> acc;
+    acc.reserve(T_TILE);
+    for (uint32_t ti = 0; ti < T_TILE; ++ti) acc.push_back(m.var(Ty::F32, 0.0));
+    m.for_range(blk0, nblk, 8u, [&](Val b) {
+        const Val bw = (rbase + b) * 21u;
+        const Val dw = m.load(W[bw + 20u]);
+        const Val d = half_to_f32(m, dw);
+        const Val dmin = half_to_f32(m, dw >> 16u);
+        const Val sc_w0 = m.load(W[bw + sc_off]);
+        const Val sc_w1 = m.load(W[(bw + sc_off) + 1u]);
+        const Val qbase = (bw + 4u) + (sub << 2u);
+        Val qw[4];
+        for (uint32_t i = 0; i < 4; ++i) qw[i] = m.load(W[qbase + i]);
+        const Val xrel = ((b << 6u) + (hn << 5u)) + (hq << 2u);
+        for (uint32_t j = 0; j < 4; ++j) {
+            const Val sc_w = (j < 2) ? sc_w0 : sc_w1;
+            const Val bs = m.cu((j & 1u) * 16u) + hq8;
+            const Val sc = (sc_w >> bs) & 255u;
+            const Val dl = d * m.to_f32(sc & 15u);
+            const Val ml_neg = (-dmin) * m.to_f32(sc >> 4u);
+            const Val vdl = m.vec(Ty::V4F, {dl, dl, dl, dl});
+            const Val vml = m.vec(Ty::V4F, {ml_neg, ml_neg, ml_neg, ml_neg});
+            const uint32_t sh_bits = j * 2u;
+            const Val shv = m.cvec(Ty::V4U, {double(sh_bits), double(8u + sh_bits), double(16u + sh_bits), double(24u + sh_bits)});
+            for (uint32_t i = 0; i < 4; ++i) {
+                const Val q0 = m.to_f32((m.vec(Ty::V4U, {qw[i], qw[i], qw[i], qw[i]}) >> shv) & m3);
+                const Val w0 = m.ext(glsl::Fma, Ty::V4F, {q0, vdl, vml});
+                const Val xi = xrel + (j * 8u + i);
+                for (uint32_t ti = 0; ti < T_TILE; ++ti) {
+                    acc[ti].set(acc[ti].get() + m.dot(w0, m.load(X[xoffs[ti] + xi])));
+                }
+            }
+        }
+    });
+    for (uint32_t ti = 0; ti < T_TILE; ++ti) m.store(sh[(ti * kLocalSize) + lid], acc[ti].get());
+    m.barrier();
+    m.if_((lane < double(T_TILE)) & valid, [&] {
+        const Val tok = tok0 + lane;
+        m.if_(tok < T, [&] {
+            const Val base = (lane * kLocalSize) + (row_in_wg << 5u);
+            const Var tot = m.var(Ty::F32, 0.0);
+            m.for_range(0u, 32u, 1u, [&](Val s) { tot.set(tot.get() + m.load(sh[base + s])); });
+            const Val c = m.ne(pc[3], 0);
+            const Val yrow = (tok * pc[4]) + (pc[5] + row);
+            const Val prev = m.select(c, m.load(Y[yrow]), 0.0);
+            m.store(Y[yrow], tot.get() + prev);
+        });
+    });
+    if (nb) *nb = m.num_bindings(), *pb = m.push_bytes();
+    return m.finish();
+}
+
+inline std::vector<uint32_t> k_gemv_q2_k_gguf_mt(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    return k_gemv_q2_k_gguf_mt_n<4u>("gemv_q2_k_gguf_mt", nb, pb);
+}
+
+inline std::vector<uint32_t> k_gemv_q2_k_gguf_mt8(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    return k_gemv_q2_k_gguf_mt_n<8u>("gemv_q2_k_gguf_mt8", nb, pb);
+}
+
+inline std::vector<uint32_t> k_gemv_q2_k_gguf_mt16(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    return k_gemv_q2_k_gguf_mt_n<16u>("gemv_q2_k_gguf_mt16", nb, pb);
+}
 //   fp16 d (2B) | fp16 dmin (2B) | scales[12] (3w) | qh[32] (8w) | qs[128] (32w).
 // Identical to Q4_K plus 5th bit from qh[l]: bit (2j) for low nibble (element 64j+l), bit (2j+1) for high nibble.
 inline std::vector<uint32_t> k_gemv_q5_k_gguf(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
@@ -1553,73 +2248,95 @@ inline std::vector<uint32_t> k_gemv_q5_k_gguf(uint32_t* nb = nullptr, uint32_t* 
 // inside the block, so each 32-bit value is a half-word funnel shift. LPB = 8: lane sub -> n = sub >> 2,
 // lq = sub & 3 owns l = 8lq..8lq+7 (2 words of ql / ql+32 / qh, 32 outputs).
 inline std::vector<uint32_t> k_gemv_q6_k_gguf(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
-    struct XS { Val v[4][2], ra, rb, rh, rs, is8; };
-    auto load_x = [](Module& m, const Buffer& x, Val xb, Val sub) {
-        XS s;
-        const Val n = sub >> 2u;
-        const Val lq = sub & 3u;
-        const Val xn = (xb + (n << 5u)) + (lq << 1u);  // element 128n + 8lq
-        for (uint32_t grp = 0; grp < 4; ++grp)
-            for (uint32_t k = 0; k < 2; ++k) {
-                const Val xi = xn + (8 * grp + k);
-                s.v[grp][k] = m.load(x[xi]);
-            }
-        const Val lq2 = lq << 1u;
-        const Val n16 = n << 4u;
-        s.ra = n16 + lq2;                   // word of ql[64n + 8lq]
-        s.rb = s.ra + 8u;                   // word of ql[64n + 32 + 8lq]
-        s.rh = ((n << 3u) + lq2) + 32u;     // word of qh[32n + 8lq]  (byte 128 + 32n + 8lq)
-        s.rs = (n << 1u) + 48u;             // word of scales[8n]      (byte 192 + 8n)
-        s.is8 = (lq >> 1u) << 3u;           // bit offset of scales[8n + is] inside that word
-        return s;
-    };
-    auto row_dot = [](Module& m, const Buffer& W, Val g, Val /*sub*/, const XS& xs, Val acc) {
-        const Val A = g * 210u;
+    Module m("gemv_q6_k_gguf");
+    const Buffer W = m.buffer(0, Ty::U32, "Wq", true);
+    const Buffer x = m.buffer(1, Ty::V4F, "x", true);
+    const Buffer y = m.buffer(2, Ty::F32, "y");
+    const auto pc = m.push_constants({{"M", Ty::U32}, {"K", Ty::U32}, {"accumulate", Ty::U32}});
+    const Shared sh = m.shared(Ty::F32, kLocalSize, "red");
+    const Val lid = m.builtin(builtin::LocalInvocationId)[0];
+    const Val wg = m.builtin(builtin::WorkgroupId);
+    const Val nwg = m.builtin(builtin::NumWorkgroups);
+    const Val row_in_wg = lid >> 5u;
+    const Val lane = lid & 31u;
+    const Val row = (linear_workgroup(m, wg, nwg) * kQ6KRowsPerGroup) + row_in_wg;
+    const Val tok = wg[2];
+    const Val valid = row < pc[0];
+    const Val rowc = m.select(valid, row, 0.0);
+    const Val nblk = pc[1] >> 8u;
+    const Val rbase = rowc * nblk;
+    const Val xoff = tok * (pc[1] >> 2u);
+    const Val yoff = tok * pc[0];
+    const Val sub = lane & 15u;
+    const Val blk0 = lane >> 4u;
+    const Val n = sub >> 3u;
+    const Val lq = sub & 7u;
+    const Val ra = (n << 4u) + lq;
+    const Val rb = ra + 8u;
+    const Val rh = ((n << 3u) + lq) + 32u;
+    const Val rs = (n << 1u) + 48u;
+    const Val is8 = (lq >> 2u) << 3u;
+    const Val is16 = is8 + 16u;
+    const Val x_sub = (n << 5u) + lq;
+    const Val shv = m.cvec(Ty::V4U, {0, 8, 16, 24});
+    const Val m15 = u4c(m, 15), m3 = u4c(m, 3), c2 = u4c(m, 2), c4 = u4c(m, 4), c6 = u4c(m, 6);
+    const Val off = f4c(m, 32.0);
+    const Var acc = m.var(Ty::F32, 0.0);
+    m.for_range(blk0, nblk, 2u, [&](Val b) {
+        const Val A = (rbase + b) * 210u;
         const Val wbase = A >> 2u;
-        const Val sh = (A & 2u) << 3u;  // 0 or 16
-        auto ld = [&](Val rel_word) { return load_u32_half_aligned(m, W, wbase + rel_word, sh); };
-        const Val dwi = wbase + 52u;
-        const Val dw = m.load(W[dwi]) >> sh;
+        const Val shb = (A & 2u) << 3u;
+        const Val ns = 16.0 - shb;
+        auto ld = [&](Val rel_word) { return load_u32_half_aligned(m, W, wbase + rel_word, shb); };
+        const Val dw = m.load(W[wbase + 52u]) >> shb;
         const Val d = half_to_f32(m, dw);
-        const Val S0 = ld(xs.rs);
-        const Val rs1 = xs.rs + 1u;
-        const Val S1 = ld(rs1);
-        const Val is16 = xs.is8 + 16u;
-        const Val sc0 = s8_to_f32(m, S0 >> xs.is8);
+        const Val sw0 = m.load(W[wbase + rs]);
+        const Val sw1 = m.load(W[(wbase + rs) + 1u]);
+        const Val sw2 = m.load(W[(wbase + rs) + 2u]);
+        const Val S0 = (sw0 >> shb) | ((sw1 << 16u) << ns);
+        const Val S1 = (sw1 >> shb) | ((sw2 << 16u) << ns);
+        const Val sc0 = s8_to_f32(m, S0 >> is8);
         const Val sc2 = s8_to_f32(m, S0 >> is16);
-        const Val sc4 = s8_to_f32(m, S1 >> xs.is8);
+        const Val sc4 = s8_to_f32(m, S1 >> is8);
         const Val sc6 = s8_to_f32(m, S1 >> is16);
-        const Val shv = m.cvec(Ty::V4U, {0, 8, 16, 24});
-        const Val m15 = u4c(m, 15), m3 = u4c(m, 3), c2 = u4c(m, 2), c4 = u4c(m, 4), c6 = u4c(m, 6);
-        const Val off = f4c(m, 32.0);
-        Val D[4]{};
-        for (uint32_t k = 0; k < 2; ++k) {
-            const Val qla = ld(xs.ra + k);
-            const Val qlb = ld(xs.rb + k);
-            const Val qh = ld(xs.rh + k);
-            const Val av = m.vec(Ty::V4U, {qla, qla, qla, qla}) >> shv;
-            const Val bv = m.vec(Ty::V4U, {qlb, qlb, qlb, qlb}) >> shv;
-            const Val hv = m.vec(Ty::V4U, {qh, qh, qh, qh}) >> shv;
-            const Val h0 = (hv & m3) << c4;
-            const Val h1 = ((hv >> c2) & m3) << c4;
-            const Val h2 = ((hv >> c4) & m3) << c4;
-            const Val h3 = ((hv >> c6) & m3) << c4;
-            const Val q1 = (av & m15) | h0;
-            const Val q2 = (bv & m15) | h1;
-            const Val q3 = ((av >> c4) & m15) | h2;
-            const Val q4 = ((bv >> c4) & m15) | h3;
-            const Val qs[4] = {q1, q2, q3, q4};
-            for (uint32_t grp = 0; grp < 4; ++grp) {
-                const Val f = m.to_f32(qs[grp]) - off;
-                const Val dd = m.dot(f, xs.v[grp][k]);
-                D[grp] = k == 0 ? dd : D[grp] + dd;
-            }
-        }
-        const Val t01 = (sc0 * D[0]) + (sc2 * D[1]);
-        const Val t23 = (sc4 * D[2]) + (sc6 * D[3]);
-        return m.ext(glsl::Fma, Ty::F32, {d, t01 + t23, acc});
-    };
-    return k_gemv_tiled("gemv_q6_k_gguf", kGgufQK_K, 8, load_x, row_dot, nb, pb);
+        const Val qla = ld(ra);
+        const Val qlb = ld(rb);
+        const Val qh = ld(rh);
+        const Val av = m.vec(Ty::V4U, {qla, qla, qla, qla}) >> shv;
+        const Val bv = m.vec(Ty::V4U, {qlb, qlb, qlb, qlb}) >> shv;
+        const Val hv = m.vec(Ty::V4U, {qh, qh, qh, qh}) >> shv;
+        const Val q1 = (av & m15) | ((hv & m3) << c4);
+        const Val q2 = (bv & m15) | (((hv >> c2) & m3) << c4);
+        const Val q3 = ((av >> c4) & m15) | (((hv >> c4) & m3) << c4);
+        const Val q4 = ((bv >> c4) & m15) | (((hv >> c6) & m3) << c4);
+        const Val xn = (xoff + (b << 6u)) + x_sub;
+        const Val d0 = m.dot(m.to_f32(q1) - off, m.load(x[xn]));
+        const Val d1 = m.dot(m.to_f32(q2) - off, m.load(x[xn + 8u]));
+        const Val d2 = m.dot(m.to_f32(q3) - off, m.load(x[xn + 16u]));
+        const Val d3 = m.dot(m.to_f32(q4) - off, m.load(x[xn + 24u]));
+        const Val t01 = (sc0 * d0) + (sc2 * d1);
+        const Val t23 = (sc4 * d2) + (sc6 * d3);
+        acc.set(m.ext(glsl::Fma, Ty::F32, {d, t01 + t23, acc.get()}));
+    });
+    m.store(sh[lid], acc.get());
+    m.barrier();
+    const Val base = row_in_wg << 5u;
+    m.if_(lane < 8.0, [&] {
+        const Val p = base + lane;
+        const Val s = (m.load(sh[p]) + m.load(sh[p + 8u])) + (m.load(sh[p + 16u]) + m.load(sh[p + 24u]));
+        m.store(sh[p], s);
+    });
+    m.barrier();
+    m.if_(m.eq(lane, 0) & valid, [&] {
+        Val tot = m.load(sh[base]);
+        for (uint32_t i = 1; i < 8; ++i) tot = tot + m.load(sh[base + i]);
+        const Val c = m.ne(pc[2], 0);
+        const Val yrow = yoff + row;
+        const Val prev = m.select(c, m.load(y[yrow]), 0.0);
+        m.store(y[yrow], tot + prev);
+    });
+    if (nb) *nb = m.num_bindings(), *pb = m.push_bytes();
+    return m.finish();
 }
 
 // ---------------------------------------------------------------------------
@@ -1751,6 +2468,19 @@ inline std::vector<uint32_t> k_gemm_f32(uint32_t* nb = nullptr, uint32_t* pb = n
     return k_gemm_2d_64x64x16("gemm_f32", kPrefillTileK, load_a, nb, pb, /*f32_weights=*/true);
 }
 
+inline std::vector<uint32_t> k_gemm_f16_gguf(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    auto load_a = [](Module& m, const Buffer& W, Val w_row_base, Val k16, Val p_ld, Val& v0, Val& v1) {
+        const Val wb = ((w_row_base + k16) << 3u) + (p_ld << 2u);
+        const Val a0 = m.ext(glsl::UnpackHalf2x16, Ty::V2F, {m.load(W[wb])});
+        const Val a1 = m.ext(glsl::UnpackHalf2x16, Ty::V2F, {m.load(W[wb + 1u])});
+        const Val b0 = m.ext(glsl::UnpackHalf2x16, Ty::V2F, {m.load(W[wb + 2u])});
+        const Val b1 = m.ext(glsl::UnpackHalf2x16, Ty::V2F, {m.load(W[wb + 3u])});
+        v0 = m.vec(Ty::V4F, {a0[0], a0[1], a1[0], a1[1]});
+        v1 = m.vec(Ty::V4F, {b0[0], b0[1], b1[0], b1[1]});
+    };
+    return k_gemm_2d_64x64x16("gemm_f16_gguf", kPrefillTileK, load_a, nb, pb);
+}
+
 // 2D tiled prefill GEMM: GGUF Q4_0 (18B) and Q4_1 (20B), 32 elems/block
 inline std::vector<uint32_t> k_gemm_q4_gguf(Q4Fmt fmt, uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
     const char* nm = fmt == Q4Fmt::GgufQ4_0 ? "gemm_q4_0_gguf" : "gemm_q4_1_gguf";
@@ -1872,6 +2602,34 @@ inline std::vector<uint32_t> k_gemm_q4_k_gguf(uint32_t* nb = nullptr, uint32_t* 
     return k_gemm_2d_64x64x16("gemm_q4_k_gguf", kGgufQK_K, load_a, nb, pb);
 }
 
+inline std::vector<uint32_t> k_gemm_q2_k_gguf(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    auto load_a = [](Module& m, const Buffer& W, Val w_row_base, Val k16, Val p_ld, Val& v0, Val& v1) {
+        const Val sb = k16 >> 4u;
+        const Val is = k16 & 15u;
+        const Val hn = is >> 3u;
+        const Val j = (is >> 1u) & 3u;
+        const Val hq = is & 1u;
+        const Val bw = (w_row_base + sb) * 21u;
+        const Val dw = m.load(W[bw + 20u]);
+        const Val d = half_to_f32(m, dw);
+        const Val dmin = half_to_f32(m, dw >> 16u);
+        const Val sc_w = m.load(W[bw + (is >> 2u)]);
+        const Val sc = (sc_w >> ((is & 3u) << 3u)) & 255u;
+        const Val dsc = d * m.to_f32(sc & 15u);
+        const Val ndm = -(dmin * m.to_f32(sc >> 4u));
+        const Val v_ndm = m.vec(Ty::V4F, {ndm, ndm, ndm, ndm});
+        const Val sh = j << 1u;
+        const Val shv = m.cvec(Ty::V4U, {0, 8, 16, 24}) + m.vec(Ty::V4U, {sh, sh, sh, sh});
+        const Val m3 = u4c(m, 3);
+        const Val qb = (((bw + 4u) + (hn << 3u)) + (hq << 2u)) + (p_ld << 1u);
+        const Val q0 = m.load(W[qb]);
+        const Val q1 = m.load(W[qb + 1u]);
+        v0 = (m.to_f32((m.vec(Ty::V4U, {q0, q0, q0, q0}) >> shv) & m3) * dsc) + v_ndm;
+        v1 = (m.to_f32((m.vec(Ty::V4U, {q1, q1, q1, q1}) >> shv) & m3) * dsc) + v_ndm;
+    };
+    return k_gemm_2d_64x64x16("gemm_q2_k_gguf", kGgufQK_K, load_a, nb, pb);
+}
+
 // 2D tiled prefill GEMM: GGUF Q5_K (176B, 256 elems/super-block)
 inline std::vector<uint32_t> k_gemm_q5_k_gguf(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
     auto load_a = [](Module& m, const Buffer& W, Val w_row_base, Val k16, Val p_ld, Val& v0, Val& v1) {
@@ -1937,7 +2695,8 @@ inline std::vector<uint32_t> k_gemm_q6_k_gguf(uint32_t* nb = nullptr, uint32_t* 
         const Val sh = (g & 1u) << 4u;      // 0 or 16
         auto ld = [&](Val rel_word) { return load_u32_half_aligned(m, W, wbase + rel_word, sh); };
 
-        const Val d = half_to_f32(m, m.load(W[wbase + 52u]) >> sh);
+        const Val dw = m.load(W[wbase + 52u]) >> sh;
+        const Val d = half_to_f32(m, dw);
         const Val sc_idx = ((n << 3u) + (grp << 1u)) + is;
         const Val sc_w = ld(48u + (sc_idx >> 2u));
         const Val sc = s8_to_f32(m, sc_w >> ((sc_idx & 3u) << 3u));
@@ -2013,7 +2772,7 @@ inline std::vector<uint32_t> k_attn_decode_f32(uint32_t* nb = nullptr, uint32_t*
     const Buffer O = m.buffer(3, Ty::F32, "O");
     const auto pc = m.push_constants({{"seq_len", Ty::U32}, {"n_heads", Ty::U32}, {"n_kv_heads", Ty::U32},
                                       {"head_dim", Ty::U32}, {"scale", Ty::F32}});
-    const Shared qsh = m.shared(Ty::V4F, kAttnMaxHeadDim / 4, "q_sh");
+    const Shared qsh = m.shared(Ty::V4F, 256u / 4u, "q_sh");
     const Shared psh = m.shared(Ty::F32, kLocalSize, "p_sh");
     const Shared red = m.shared(Ty::F32, kLocalSize, "red");
     const Val lid = m.builtin(builtin::LocalInvocationId)[0];
@@ -2238,13 +2997,48 @@ inline std::vector<uint32_t> k_kv_write_f32(uint32_t* nb = nullptr, uint32_t* pb
     return m.finish();
 }
 
+/**
+ * kv_write_f32 into an fp16 cache: each invocation packs one pair of K and one pair of V values
+ * (PackHalf2x16) into word ((start_pos + t) * kv_dim + c) / 2; kv_dim is even.
+ */
+inline std::vector<uint32_t> k_kv_write_f16(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    Module m("kv_write_f16");
+    const Buffer k_in = m.buffer(0, Ty::F32, "k_in", true);
+    const Buffer v_in = m.buffer(1, Ty::F32, "v_in", true);
+    const Buffer k_dst = m.buffer(2, Ty::U32, "k_dst");
+    const Buffer v_dst = m.buffer(3, Ty::U32, "v_dst");
+    const auto pc = m.push_constants({{"start_pos", Ty::U32}, {"kv_dim", Ty::U32}, {"T", Ty::U32}});
+    const Val idx = linear_invocation(m);
+    const Val half_dim = pc[1] >> 1;
+    const Val total = pc[2] * half_dim;
+    m.if_(idx < total, [&] {
+        const Val t = m.udiv(idx, half_dim);
+        const Val c2 = idx % half_dim;
+        const Val src = (t * pc[1]) + (c2 << 1);
+        const Val dst_i = ((pc[0] + t) * half_dim) + c2;
+        const Val k0 = m.load(k_in[src]);
+        const Val k1 = m.load(k_in[src + 1u]);
+        const Val v0 = m.load(v_in[src]);
+        const Val v1 = m.load(v_in[src + 1u]);
+        const Val kp = m.ext(glsl::PackHalf2x16, Ty::U32, {m.vec(Ty::V2F, {k0, k1})});
+        const Val vp = m.ext(glsl::PackHalf2x16, Ty::U32, {m.vec(Ty::V2F, {v0, v1})});
+        const Ptr kd = k_dst[dst_i];
+        const Ptr vd = v_dst[dst_i];
+        m.store(kd, kp);
+        m.store(vd, vp);
+    });
+    if (nb) *nb = m.num_bindings(), *pb = m.push_bytes();
+    return m.finish();
+}
+
 // Batched causal GQA flash-decoding attention (T >= 1 tokens on WorkgroupId.y, head h on WorkgroupId.x).
 // Query token t attends to keys [lo .. start_pos + t] with optional sliding window (window == 0 -> full causal).
-inline std::vector<uint32_t> k_attn_causal_f32(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
-    Module m("attn_causal_f32");
+/** With f16kv, K and V are fp16 caches read as u32 words (two halves each, UnpackHalf2x16). */
+inline std::vector<uint32_t> k_attn_causal(bool f16kv, uint32_t* nb, uint32_t* pb) {
+    Module m(f16kv ? "attn_causal_f16kv" : "attn_causal_f32");
     const Buffer Q = m.buffer(0, Ty::V4F, "Q", true);
-    const Buffer K = m.buffer(1, Ty::V4F, "K", true);
-    const Buffer V = m.buffer(2, Ty::F32, "V", true);
+    const Buffer K = m.buffer(1, f16kv ? Ty::U32 : Ty::V4F, "K", true);
+    const Buffer V = m.buffer(2, f16kv ? Ty::U32 : Ty::F32, "V", true);
     const Buffer O = m.buffer(3, Ty::F32, "O");
     const auto pc = m.push_constants({{"start_pos", Ty::U32}, {"n_heads", Ty::U32}, {"n_kv_heads", Ty::U32},
                                       {"head_dim", Ty::U32}, {"window", Ty::U32}, {"scale", Ty::F32}});
@@ -2291,7 +3085,15 @@ inline std::vector<uint32_t> k_attn_causal_f32(uint32_t* nb = nullptr, uint32_t*
             const Var dsum = m.var(Ty::F32, 0.0);
             m.for_range(0u, d4, 1u, [&](Val j) {
                 const Val a = dsum.get();
-                const Val kv = m.load(K[kb + j]);
+                Val kv;
+                if (f16kv) {
+                    const Val w = (kb + j) << 1;
+                    const Val lo2 = m.ext(glsl::UnpackHalf2x16, Ty::V2F, {m.load(K[w])});
+                    const Val hi2 = m.ext(glsl::UnpackHalf2x16, Ty::V2F, {m.load(K[w + 1u])});
+                    kv = m.vec(Ty::V4F, {lo2[0], lo2[1], hi2[0], hi2[1]});
+                } else {
+                    kv = m.load(K[kb + j]);
+                }
                 const Val qv = m.load(qsh[j]);
                 const Val d = m.dot(kv, qv);
                 dsum.set(a + d);
@@ -2319,13 +3121,19 @@ inline std::vector<uint32_t> k_attn_causal_f32(uint32_t* nb = nullptr, uint32_t*
             const Val tj = lo + (t0 + jj);
             const Val tk = tj * nkv;
             const Val vb = (tk + kvh) * D;
+            auto load_v = [&](Val d) {
+                if (!f16kv) return m.load(V[vb + d]);
+                const Val e = vb + d;
+                const Val pair = m.ext(glsl::UnpackHalf2x16, Ty::V2F, {m.load(V[e >> 1])});
+                return m.select(m.eq(e & 1.0, 0), pair[0], pair[1]);
+            };
             m.if_(d0 < D, [&] {
-                const Val v = m.load(V[vb + d0]);
+                const Val v = load_v(d0);
                 const Val a = acc0.get();
                 acc0.set(m.ext(glsl::Fma, Ty::F32, {pj, v, a}));
             });
             m.if_(d1 < D, [&] {
-                const Val v = m.load(V[vb + d1]);
+                const Val v = load_v(d1);
                 const Val a = acc1.get();
                 acc1.set(m.ext(glsl::Fma, Ty::F32, {pj, v, a}));
             });
@@ -2343,6 +3151,119 @@ inline std::vector<uint32_t> k_attn_causal_f32(uint32_t* nb = nullptr, uint32_t*
         const Ptr dst = O[o_base + d1];
         m.store(dst, acc1.get() * inv_l);
     });
+    if (nb) *nb = m.num_bindings(), *pb = m.push_bytes();
+    return m.finish();
+}
+
+inline std::vector<uint32_t> k_attn_causal_f32(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    return k_attn_causal(false, nb, pb);
+}
+
+inline std::vector<uint32_t> k_attn_causal_f16kv(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    return k_attn_causal(true, nb, pb);
+}
+
+inline std::vector<uint32_t> k_attn_paged_f32(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    Module m("attn_paged_f32");
+    const Buffer Q = m.buffer(0, Ty::V4F, "Q", true);
+    const Buffer K = m.buffer(1, Ty::V4F, "K", true);
+    const Buffer V = m.buffer(2, Ty::F32, "V", true);
+    const Buffer O = m.buffer(3, Ty::F32, "O");
+    const Buffer PT = m.buffer(4, Ty::U32, "page_table", true);
+    const auto pc = m.push_constants({{"start_pos", Ty::U32}, {"n_heads", Ty::U32}, {"n_kv_heads", Ty::U32},
+                                      {"head_dim", Ty::U32}, {"window", Ty::U32}, {"block_size", Ty::U32},
+                                      {"scale", Ty::F32}});
+    const Shared qsh = m.shared(Ty::V4F, kAttnMaxHeadDim / 4, "q_sh");
+    const Shared psh = m.shared(Ty::F32, kLocalSize, "p_sh");
+    const Shared red = m.shared(Ty::F32, kLocalSize, "red");
+    const Val lid = m.builtin(builtin::LocalInvocationId)[0];
+    const Val wg = m.builtin(builtin::WorkgroupId);
+    const Val h = wg[0];
+    const Val tok = wg[1];
+    const Val nh = pc[1];
+    const Val nkv = pc[2];
+    const Val D = pc[3];
+    const Val win = pc[4];
+    const Val blk_sz = pc[5];
+    const Val d4 = D >> 2u;
+    const Val group = m.udiv(nh, nkv);
+    const Val kvh = m.udiv(h, group);
+    const Val q_row = (tok * nh) + h;
+    const Val q_base = q_row * d4;
+    m.for_range(lid, d4, kLocalSize, [&](Val i) {
+        const Ptr dst = qsh[i];
+        const Val q = m.load(Q[q_base + i]);
+        m.store(dst, q * pc[6]);
+    });
+    m.barrier();
+    const Val end_pos = (pc[0] + tok) + 1u;
+    const Val use_win = (win > 0.0) & (end_pos > win);
+    const Val lo = m.select(use_win, end_pos - win, 0.0);
+    const Val span = end_pos - lo;
+    const Var m_run = m.var(Ty::F32, kNegBig);
+    const Var l_run = m.var(Ty::F32, 0.0);
+    const Var acc0 = m.var(Ty::F32, 0.0);
+    const Var acc1 = m.var(Ty::F32, 0.0);
+    const Val d0 = lid;
+    const Val d1 = lid + kLocalSize;
+    m.for_range(0u, span, kLocalSize, [&](Val t0) {
+        const Val rel = t0 + lid;
+        const Val valid = rel < span;
+        const Var sc = m.var(Ty::F32, kNegBig);
+        m.if_(valid, [&] {
+            const Val s = lo + rel;
+            const Val lb = m.udiv(s, blk_sz);
+            const Val off = s - (lb * blk_sz);
+            const Val pb_id = m.load(PT[lb]);
+            const Val ps = (pb_id * blk_sz) + off;
+            const Val kb = ((ps * nkv) + kvh) * d4;
+            const Var dsum = m.var(Ty::F32, 0.0);
+            m.for_range(0u, d4, 1u, [&](Val j) {
+                const Val kv = m.load(K[kb + j]);
+                const Val qv = m.load(qsh[j]);
+                dsum.set(dsum.get() + m.dot(kv, qv));
+            });
+            sc.set(dsum.get());
+        });
+        const Val score = sc.get();
+        const Val tile_max = m.reduce(red, lid, score, false);
+        const Val m_old = m_run.get();
+        const Val m_new = m.ext(glsl::FMax, Ty::F32, {m_old, tile_max});
+        const Val e = m.ext(glsl::Exp, Ty::F32, {score - m_new});
+        const Val p = m.select(valid, e, 0.0);
+        m.store(psh[lid], p);
+        const Val tile_sum = m.reduce(red, lid, p, true);
+        const Val corr = m.ext(glsl::Exp, Ty::F32, {m_old - m_new});
+        l_run.set(m.ext(glsl::Fma, Ty::F32, {l_run.get(), corr, tile_sum}));
+        acc0.set(acc0.get() * corr);
+        acc1.set(acc1.get() * corr);
+        const Val rem = span - t0;
+        const Val loc = m.cu(kLocalSize);
+        const Val cnt = m.ext(glsl::UMin, Ty::U32, {rem, loc});
+        m.for_range(0u, cnt, 1u, [&](Val jj) {
+            const Val pj = m.load(psh[jj]);
+            const Val tj = lo + (t0 + jj);
+            const Val lb = m.udiv(tj, blk_sz);
+            const Val off = tj - (lb * blk_sz);
+            const Val pb_id = m.load(PT[lb]);
+            const Val ps = (pb_id * blk_sz) + off;
+            const Val vb = ((ps * nkv) + kvh) * D;
+            m.if_(d0 < D, [&] {
+                const Val v = m.load(V[vb + d0]);
+                acc0.set(m.ext(glsl::Fma, Ty::F32, {pj, v, acc0.get()}));
+            });
+            m.if_(d1 < D, [&] {
+                const Val v = m.load(V[vb + d1]);
+                acc1.set(m.ext(glsl::Fma, Ty::F32, {pj, v, acc1.get()}));
+            });
+        });
+        m_run.set(m_new);
+        m.barrier();
+    });
+    const Val inv_l = 1.0 / l_run.get();
+    const Val o_base = q_row * D;
+    m.if_(d0 < D, [&] { m.store(O[o_base + d0], acc0.get() * inv_l); });
+    m.if_(d1 < D, [&] { m.store(O[o_base + d1], acc1.get() * inv_l); });
     if (nb) *nb = m.num_bindings(), *pb = m.push_bytes();
     return m.finish();
 }
@@ -2406,15 +3327,20 @@ inline std::vector<uint32_t> k_kv_write_q4(uint32_t* nb = nullptr, uint32_t* pb 
     const Buffer v_in = m.buffer(1, Ty::V4F, "v_in", true);
     const Buffer k_dst = m.buffer(2, Ty::U32, "k_dst");
     const Buffer v_dst = m.buffer(3, Ty::U32, "v_dst");
-    const auto pc = m.push_constants({{"start_pos", Ty::U32}, {"kv_dim", Ty::U32}, {"T", Ty::U32}});
+    const auto pc = m.push_constants({{"start_pos", Ty::U32}, {"kv_dim", Ty::U32}, {"T", Ty::U32}, {"window", Ty::U32}});
     const Val idx = linear_invocation(m);
     const Val bpt = pc[1] >> 5u;
     const Val total = pc[2] * bpt;
+    const Val win = pc[3];
+    const Val has_win = win > 0.0;
+    const Val win_mask = win - 1u;
     m.if_(idx < total, [&] {
         const Val t = m.udiv(idx, bpt);
         const Val b = idx % bpt;
         const Val in_v4 = idx << 3u;
-        const Val dst_w = (((pc[0] + t) * bpt) + b) * kKvQ4BlockWords;
+        const Val pos_raw = pc[0] + t;
+        const Val pos = m.select(has_win, pos_raw & win_mask, pos_raw);
+        const Val dst_w = ((pos * bpt) + b) * kKvQ4BlockWords;
         const Val c0_5 = f4c(m, 0.5), c0 = f4c(m, 0.0), c15 = f4c(m, 15.0);
         const Val eps = m.cf(1e-30);
         auto quant_store = [&](const Buffer& src, const Buffer& dst) {
@@ -2574,7 +3500,8 @@ inline std::vector<uint32_t> k_attn_causal_q4(uint32_t* nb = nullptr, uint32_t* 
     const Buffer V = m.buffer(2, Ty::U32, "V", true);
     const Buffer O = m.buffer(3, Ty::F32, "O");
     const auto pc = m.push_constants({{"start_pos", Ty::U32}, {"n_heads", Ty::U32}, {"n_kv_heads", Ty::U32},
-                                      {"head_dim", Ty::U32}, {"window", Ty::U32}, {"scale", Ty::F32}});
+                                      {"head_dim", Ty::U32}, {"window", Ty::U32}, {"scale", Ty::F32},
+                                      {"kv_ring", Ty::U32}});
     const Shared qsh = m.shared(Ty::V4F, kAttnMaxHeadDim / 4, "q_sh");
     const Shared qsum_sh = m.shared(Ty::F32, kAttnMaxHeadDim / 32, "qsum_sh");
     const Shared psh = m.shared(Ty::F32, kLocalSize, "p_sh");
@@ -2608,12 +3535,23 @@ inline std::vector<uint32_t> k_attn_causal_q4(uint32_t* nb = nullptr, uint32_t* 
     const Var l_run = m.var(Ty::F32, 0.0);
     const Var acc0 = m.var(Ty::F32, 0.0);
     const Var acc1 = m.var(Ty::F32, 0.0);
+    const Var acc2 = m.var(Ty::F32, 0.0);
+    const Var acc3 = m.var(Ty::F32, 0.0);
     const Val d0 = lid;
     const Val d1 = lid + kLocalSize;
+    const Val d2 = lid + (2u * kLocalSize);
+    const Val d3 = lid + (3u * kLocalSize);
     const Val b0 = d0 >> 5u, in_b0 = d0 & 31u;
     const Val w_off0 = 2u + (in_b0 >> 3u), sh0 = (in_b0 & 7u) << 2u;
     const Val b1 = d1 >> 5u, in_b1 = d1 & 31u;
     const Val w_off1 = 2u + (in_b1 >> 3u), sh1 = (in_b1 & 7u) << 2u;
+    const Val b2 = d2 >> 5u, in_b2 = d2 & 31u;
+    const Val w_off2 = 2u + (in_b2 >> 3u), sh2 = (in_b2 & 7u) << 2u;
+    const Val b3 = d3 >> 5u, in_b3 = d3 & 31u;
+    const Val w_off3 = 2u + (in_b3 >> 3u), sh3 = (in_b3 & 7u) << 2u;
+    const Val kv_ring = pc[6];
+    const Val ring_mask = kv_ring - 1u;
+    const Val has_ring = kv_ring > 0.0;
     const Val sh_lo = m.cvec(Ty::V4U, {0, 4, 8, 12});
     const Val sh_hi = m.cvec(Ty::V4U, {16, 20, 24, 28});
     const Val m15 = u4c(m, 15);
@@ -2622,7 +3560,8 @@ inline std::vector<uint32_t> k_attn_causal_q4(uint32_t* nb = nullptr, uint32_t* 
         const Val valid = rel < span;
         const Var sc = m.var(Ty::F32, kNegBig);
         m.if_(valid, [&] {
-            const Val s = lo + rel;
+            const Val s_raw = lo + rel;
+            const Val s = m.select(has_ring, s_raw & ring_mask, s_raw);
             const Val kb_h = ((s * nkv) + kvh) * bph;
             const Var dsum = m.var(Ty::F32, 0.0);
             m.for_range(0u, bph, 1u, [&](Val b) {
@@ -2657,10 +3596,13 @@ inline std::vector<uint32_t> k_attn_causal_q4(uint32_t* nb = nullptr, uint32_t* 
         l_run.set(m.ext(glsl::Fma, Ty::F32, {l_run.get(), corr, tile_sum}));
         acc0.set(acc0.get() * corr);
         acc1.set(acc1.get() * corr);
+        acc2.set(acc2.get() * corr);
+        acc3.set(acc3.get() * corr);
         const Val cnt = m.ext(glsl::UMin, Ty::U32, {span - t0, m.cu(kLocalSize)});
         m.for_range(0u, cnt, 1u, [&](Val jj) {
             const Val pj = m.load(psh[jj]);
-            const Val tj = lo + (t0 + jj);
+            const Val tj_raw = lo + (t0 + jj);
+            const Val tj = m.select(has_ring, tj_raw & ring_mask, tj_raw);
             const Val vb_h = ((tj * nkv) + kvh) * bph;
             m.if_(d0 < D, [&] {
                 const Val bw = (vb_h + b0) * kKvQ4BlockWords;
@@ -2678,6 +3620,22 @@ inline std::vector<uint32_t> k_attn_causal_q4(uint32_t* nb = nullptr, uint32_t* 
                 const Val v = m.ext(glsl::Fma, Ty::F32, {m.to_f32(q), vd, vmn});
                 acc1.set(m.ext(glsl::Fma, Ty::F32, {pj, v, acc1.get()}));
             });
+            m.if_(d2 < D, [&] {
+                const Val bw = (vb_h + b2) * kKvQ4BlockWords;
+                const Val vmn = m.bitcast_f32(m.load(V[bw]));
+                const Val vd = m.bitcast_f32(m.load(V[bw + 1u]));
+                const Val q = (m.load(V[bw + w_off2]) >> sh2) & 15u;
+                const Val v = m.ext(glsl::Fma, Ty::F32, {m.to_f32(q), vd, vmn});
+                acc2.set(m.ext(glsl::Fma, Ty::F32, {pj, v, acc2.get()}));
+            });
+            m.if_(d3 < D, [&] {
+                const Val bw = (vb_h + b3) * kKvQ4BlockWords;
+                const Val vmn = m.bitcast_f32(m.load(V[bw]));
+                const Val vd = m.bitcast_f32(m.load(V[bw + 1u]));
+                const Val q = (m.load(V[bw + w_off3]) >> sh3) & 15u;
+                const Val v = m.ext(glsl::Fma, Ty::F32, {m.to_f32(q), vd, vmn});
+                acc3.set(m.ext(glsl::Fma, Ty::F32, {pj, v, acc3.get()}));
+            });
         });
         m_run.set(m_new);
         m.barrier();
@@ -2686,6 +3644,589 @@ inline std::vector<uint32_t> k_attn_causal_q4(uint32_t* nb = nullptr, uint32_t* 
     const Val o_base = q_row * D;
     m.if_(d0 < D, [&] { m.store(O[o_base + d0], acc0.get() * inv_l); });
     m.if_(d1 < D, [&] { m.store(O[o_base + d1], acc1.get() * inv_l); });
+    m.if_(d2 < D, [&] { m.store(O[o_base + d2], acc2.get() * inv_l); });
+    m.if_(d3 < D, [&] { m.store(O[o_base + d3], acc3.get() * inv_l); });
+    if (nb) *nb = m.num_bindings(), *pb = m.push_bytes();
+    return m.finish();
+}
+
+inline std::vector<uint32_t> k_add_scale_f32(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    Module m("add_scale_f32");
+    const Buffer A = m.buffer(0, Ty::F32, "a", true);
+    const Buffer B = m.buffer(1, Ty::F32, "b", true);
+    const Buffer O = m.buffer(2, Ty::F32, "out");
+    const auto pc = m.push_constants({{"n", Ty::U32}, {"scale", Ty::F32}});
+    const Val idx = linear_invocation(m);
+    m.if_(idx < pc[0], [&] {
+        m.store(O[idx], (m.load(A[idx]) + m.load(B[idx])) * pc[1]);
+    });
+    if (nb) *nb = m.num_bindings(), *pb = m.push_bytes();
+    return m.finish();
+}
+
+inline std::vector<uint32_t> k_softcap_f32(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    Module m("softcap_f32");
+    const Buffer X = m.buffer(0, Ty::F32, "x");
+    const auto pc = m.push_constants({{"n", Ty::U32}, {"cap", Ty::F32}});
+    const Val idx = linear_invocation(m);
+    m.if_(idx < pc[0], [&] {
+        const Val v = m.load(X[idx]) / pc[1];
+        const Val vc = m.ext(glsl::FMin, Ty::F32, {m.ext(glsl::FMax, Ty::F32, {v, m.cf(-10.0f)}), m.cf(10.0f)});
+        m.store(X[idx], m.ext(glsl::Tanh, Ty::F32, {vc}) * pc[1]);
+    });
+    if (nb) *nb = m.num_bindings(), *pb = m.push_bytes();
+    return m.finish();
+}
+
+inline std::vector<uint32_t> k_moe_topk_softmax_f32(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    Module m("moe_topk_softmax_f32");
+    const Buffer Logits = m.buffer(0, Ty::F32, "logits", true);
+    const Buffer DownScale = m.buffer(1, Ty::F32, "down_scale", true);
+    const Buffer OutIds = m.buffer(2, Ty::U32, "out_ids");
+    const Buffer OutW = m.buffer(3, Ty::F32, "out_w");
+    const auto pc = m.push_constants({{"E", Ty::U32}, {"K_top", Ty::U32}});
+    const Shared psh = m.shared(Ty::F32, kLocalSize, "probs");
+    const Shared red = m.shared(Ty::F32, kLocalSize, "red");
+    const Val lid = m.builtin(builtin::LocalInvocationId)[0];
+    const Val tok = m.builtin(builtin::WorkgroupId)[0];
+    const Val E = pc[0];
+    const Val K_top = pc[1];
+    const Val valid = lid < E;
+    const Val raw = m.select(valid, m.load(Logits[(tok * E) + m.ext(glsl::UMin, Ty::U32, {lid, E - 1u})]), m.cf(-1e30f));
+    const Val mx = m.reduce(red, lid, raw, false);
+    const Val ex = m.select(valid, m.ext(glsl::Exp, Ty::F32, {raw - mx}), 0.0);
+    const Val sm = m.reduce(red, lid, ex, true);
+    const Val pr = ex / sm;
+    m.store(psh[lid], m.select(valid, pr, m.cf(-1.0f)));
+    m.barrier();
+    m.if_(m.eq(lid, 0), [&] {
+        const Var wsum = m.var(Ty::F32, 0.0);
+        m.for_range(0u, K_top, 1u, [&](Val k) {
+            const Var best_v = m.var(Ty::F32, -2.0);
+            const Var best_i = m.var(Ty::U32, 0u);
+            m.for_range(0u, E, 1u, [&](Val e) {
+                const Val pv = m.load(psh[e]);
+                m.if_(pv > best_v.get(), [&] {
+                    best_v.set(pv);
+                    best_i.set(e);
+                });
+            });
+            const Val bi = best_i.get();
+            const Val bv = best_v.get();
+            m.store(OutIds[(tok * K_top) + k], bi);
+            m.store(OutW[(tok * K_top) + k], bv);
+            m.store(psh[bi], m.cf(-2.0f));
+            wsum.set(wsum.get() + bv);
+        });
+        const Val denom = m.ext(glsl::FMax, Ty::F32, {wsum.get(), m.cf(6.103515625e-5f)});
+        const Val inv_d = 1.0 / denom;
+        m.for_range(0u, K_top, 1u, [&](Val k) {
+            const Val bi = m.load(OutIds[(tok * K_top) + k]);
+            const Val ds = m.load(DownScale[bi]);
+            const Val nw = (m.load(OutW[(tok * K_top) + k]) * inv_d) * ds;
+            m.store(OutW[(tok * K_top) + k], nw);
+        });
+    });
+    if (nb) *nb = m.num_bindings(), *pb = m.push_bytes();
+    return m.finish();
+}
+
+inline Val q4_0_half_dot(Module& m, const Buffer& W, Val g, Val sub, Val xbase, const Buffer& x,
+                         Val sh_lo, Val sh_hi, Val mask, Val eight) {
+    const Val w0 = (g * 9u) >> 1u;
+    const Val odd = g & 1u;
+    const Val u0 = m.load(W[w0]);
+    const Val is_odd = m.ne(odd, 0);
+    const Val d_half = m.select(is_odd, u0 >> 16u, u0 & 65535u);
+    const Val d = half_to_f32(m, d_half);
+    const Val u1 = m.load(W[w0 + 1u]);
+    const Val u2 = m.load(W[w0 + 2u]);
+    const Val u3 = m.load(W[w0 + 3u]);
+    const Val u4 = m.load(W[w0 + 4u]);
+    const Val qw0 = m.select(is_odd, u1, (u0 >> 16u) | (u1 << 16u));
+    const Val qw1 = m.select(is_odd, u2, (u1 >> 16u) | (u2 << 16u));
+    const Val qw2 = m.select(is_odd, u3, (u2 >> 16u) | (u3 << 16u));
+    const Val qw3 = m.select(is_odd, u4, (u3 >> 16u) | (u4 << 16u));
+    const Val qws[4] = {qw0, qw1, qw2, qw3};
+    const Val is_hi = m.ne(sub, 0);
+    const Val sh = m.select(is_hi, sh_hi, sh_lo);
+    const Val xb = xbase + (sub << 2u);
+    Val sum = m.cf(0.0f);
+    for (uint32_t j = 0; j < 4; ++j) {
+        const Val wv = m.vec(Ty::V4U, {qws[j], qws[j], qws[j], qws[j]});
+        const Val qf = m.to_f32((wv >> sh) & mask) - eight;
+        const Val xv = m.load(x[xb + j]);
+        const Val dj = m.dot(qf, xv);
+        sum = (j == 0) ? dj : (sum + dj);
+    }
+    return sum * d;
+}
+
+inline Val q4_0_block_dot_x(Module& m, const Buffer& W, Val g, const Val xlo[4], const Val xhi[4],
+                            Val sh_lo, Val sh_hi, Val mask, Val eight) {
+    const Val w0 = (g * 9u) >> 1u;
+    const Val odd = g & 1u;
+    const Val u0 = m.load(W[w0]);
+    const Val is_odd = m.ne(odd, 0);
+    const Val d_half = m.select(is_odd, u0 >> 16u, u0 & 65535u);
+    const Val d = half_to_f32(m, d_half);
+    const Val u1 = m.load(W[w0 + 1u]);
+    const Val u2 = m.load(W[w0 + 2u]);
+    const Val u3 = m.load(W[w0 + 3u]);
+    const Val u4 = m.load(W[w0 + 4u]);
+    const Val qw0 = m.select(is_odd, u1, (u0 >> 16u) | (u1 << 16u));
+    const Val qw1 = m.select(is_odd, u2, (u1 >> 16u) | (u2 << 16u));
+    const Val qw2 = m.select(is_odd, u3, (u2 >> 16u) | (u3 << 16u));
+    const Val qw3 = m.select(is_odd, u4, (u3 >> 16u) | (u4 << 16u));
+    const Val qws[4] = {qw0, qw1, qw2, qw3};
+    Val sum = m.cf(0.0f);
+    for (uint32_t j = 0; j < 4; ++j) {
+        const Val wv = m.vec(Ty::V4U, {qws[j], qws[j], qws[j], qws[j]});
+        const Val lo = m.to_f32((wv >> sh_lo) & mask) - eight;
+        const Val hi = m.to_f32((wv >> sh_hi) & mask) - eight;
+        const Val dj = m.dot(lo, xlo[j]) + m.dot(hi, xhi[j]);
+        sum = (j == 0) ? dj : (sum + dj);
+    }
+    return sum * d;
+}
+
+inline Val q4_0_block_dot(Module& m, const Buffer& W, Val g, Val xbase, const Buffer& x,
+                          Val sh_lo, Val sh_hi, Val mask, Val eight) {
+    Val xlo[4], xhi[4];
+    for (uint32_t j = 0; j < 4; ++j) {
+        xlo[j] = m.load(x[xbase + j]);
+        xhi[j] = m.load(x[xbase + (4u + j)]);
+    }
+    return q4_0_block_dot_x(m, W, g, xlo, xhi, sh_lo, sh_hi, mask, eight);
+}
+
+inline std::vector<uint32_t> k_gemv_moe_q4_0_gate_up_gelu(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    Module m("gemv_moe_q4_0_gate_up_gelu");
+    const Buffer W0 = m.buffer(0, Ty::U32, "W0", true);
+    const Buffer W1 = m.buffer(1, Ty::U32, "W1", true);
+    const Buffer W2 = m.buffer(2, Ty::U32, "W2", true);
+    const Buffer W3 = m.buffer(3, Ty::U32, "W3", true);
+    const Buffer X = m.buffer(4, Ty::V4F, "x", true);
+    const Buffer TopIds = m.buffer(5, Ty::U32, "topk_ids", true);
+    const Buffer Out = m.buffer(6, Ty::F32, "out");
+    const auto pc = m.push_constants({{"Ie", Ty::U32}, {"K", Ty::U32}, {"K_top", Ty::U32}, {"exp_per_bank", Ty::U32}});
+    const Shared red_g = m.shared(Ty::F32, kLocalSize, "red_g");
+    const Shared red_u = m.shared(Ty::F32, kLocalSize, "red_u");
+    const Val lid = m.builtin(builtin::LocalInvocationId)[0];
+    const Val wg = m.builtin(builtin::WorkgroupId);
+    const Val row_in_wg = lid >> 5u;
+    const Val lane = lid & 31u;
+    const Val row = (wg[0] << 2u) + row_in_wg;
+    const Val k = wg[1];
+    const Val tok = wg[2];
+    const Val Ie = pc[0], K = pc[1], K_top = pc[2], epb = pc[3];
+    const Val valid = row < Ie;
+    const Val rowc = m.select(valid, row, 0.0);
+    const Val nblk = K >> 5u;
+    const Val e = m.load(TopIds[(tok * K_top) + k]);
+    const Val bank = m.udiv(e, epb);
+    const Val le = e - (bank * epb);
+    const Val g_row_blk = (((le * (Ie * 2u)) + rowc) * nblk);
+    const Val u_row_blk = (((le * (Ie * 2u)) + (Ie + rowc)) * nblk);
+    const Val xoff = tok * (K >> 2u);
+    const Val sh_lo = m.cvec(Ty::V4U, {0, 8, 16, 24});
+    const Val sh_hi = m.cvec(Ty::V4U, {4, 12, 20, 28});
+    const Val mask = m.cvec(Ty::V4U, {15, 15, 15, 15});
+    const Val eight = m.cvec(Ty::V4F, {8.0, 8.0, 8.0, 8.0});
+    const Var g_acc = m.var(Ty::F32, 0.0);
+    const Var u_acc = m.var(Ty::F32, 0.0);
+    auto accum_bank = [&](const Buffer& W) {
+        m.for_range(lane, nblk, 32u, [&](Val b) {
+            const Val xb = xoff + (b << 3u);
+            Val xlo[4], xhi[4];
+            for (uint32_t j = 0; j < 4; ++j) {
+                xlo[j] = m.load(X[xb + j]);
+                xhi[j] = m.load(X[xb + (4u + j)]);
+            }
+            g_acc.set(g_acc.get() + q4_0_block_dot_x(m, W, g_row_blk + b, xlo, xhi, sh_lo, sh_hi, mask, eight));
+            u_acc.set(u_acc.get() + q4_0_block_dot_x(m, W, u_row_blk + b, xlo, xhi, sh_lo, sh_hi, mask, eight));
+        });
+    };
+    m.if_(m.eq(bank, 0), [&] { accum_bank(W0); });
+    m.if_(m.eq(bank, 1), [&] { accum_bank(W1); });
+    m.if_(m.eq(bank, 2), [&] { accum_bank(W2); });
+    m.if_(m.eq(bank, 3), [&] { accum_bank(W3); });
+    if (m.use_subgroups()) {
+        const Val sg_sz = m.builtin_u32(builtin::SubgroupSize);
+        m.if_(m.eq(sg_sz, 32), [&] {
+            const Val gv = m.subgroup_reduce(g_acc.get(), true);
+            const Val uv = m.subgroup_reduce(u_acc.get(), true);
+            m.if_(m.eq(lane, 0) & valid, [&] {
+                const Val g3 = (gv * gv) * gv;
+                const Val ir = (gv + (g3 * 0.044715)) * 0.7978845608028654;
+                const Val ic = m.ext(glsl::FMin, Ty::F32, {m.ext(glsl::FMax, Ty::F32, {ir, m.cf(-10.0f)}), m.cf(10.0f)});
+                const Val gelu = (gv * 0.5) * (m.ext(glsl::Tanh, Ty::F32, {ic}) + 1.0);
+                m.store(Out[(((tok * K_top) + k) * Ie) + row], gelu * uv);
+            });
+        });
+        m.if_(m.ne(sg_sz, 32), [&] {
+            m.store(red_g[lid], g_acc.get());
+            m.store(red_u[lid], u_acc.get());
+            m.barrier();
+            for (uint32_t s = 16; s > 0; s >>= 1) {
+                m.if_(lane < static_cast<double>(s), [&] {
+                    m.store(red_g[lid], m.load(red_g[lid]) + m.load(red_g[lid + s]));
+                    m.store(red_u[lid], m.load(red_u[lid]) + m.load(red_u[lid + s]));
+                });
+                m.barrier();
+            }
+            m.if_(m.eq(lane, 0) & valid, [&] {
+                const Val gv = m.load(red_g[lid]);
+                const Val uv = m.load(red_u[lid]);
+                const Val g3 = (gv * gv) * gv;
+                const Val ir = (gv + (g3 * 0.044715)) * 0.7978845608028654;
+                const Val ic = m.ext(glsl::FMin, Ty::F32, {m.ext(glsl::FMax, Ty::F32, {ir, m.cf(-10.0f)}), m.cf(10.0f)});
+                const Val gelu = (gv * 0.5) * (m.ext(glsl::Tanh, Ty::F32, {ic}) + 1.0);
+                m.store(Out[(((tok * K_top) + k) * Ie) + row], gelu * uv);
+            });
+        });
+    } else {
+        m.store(red_g[lid], g_acc.get());
+        m.store(red_u[lid], u_acc.get());
+        m.barrier();
+        for (uint32_t s = 16; s > 0; s >>= 1) {
+            m.if_(lane < static_cast<double>(s), [&] {
+                m.store(red_g[lid], m.load(red_g[lid]) + m.load(red_g[lid + s]));
+                m.store(red_u[lid], m.load(red_u[lid]) + m.load(red_u[lid + s]));
+            });
+            m.barrier();
+        }
+        m.if_(m.eq(lane, 0) & valid, [&] {
+            const Val gv = m.load(red_g[lid]);
+            const Val uv = m.load(red_u[lid]);
+            const Val g3 = (gv * gv) * gv;
+            const Val ir = (gv + (g3 * 0.044715)) * 0.7978845608028654;
+            const Val ic = m.ext(glsl::FMin, Ty::F32, {m.ext(glsl::FMax, Ty::F32, {ir, m.cf(-10.0f)}), m.cf(10.0f)});
+            const Val gelu = (gv * 0.5) * (m.ext(glsl::Tanh, Ty::F32, {ic}) + 1.0);
+            m.store(Out[(((tok * K_top) + k) * Ie) + row], gelu * uv);
+        });
+    }
+    if (nb) *nb = m.num_bindings(), *pb = m.push_bytes();
+    return m.finish();
+}
+
+inline std::vector<uint32_t> k_gemv_moe_q4_0_down_acc(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    Module m("gemv_moe_q4_0_down_acc");
+    const Buffer W0 = m.buffer(0, Ty::U32, "W0", true);
+    const Buffer W1 = m.buffer(1, Ty::U32, "W1", true);
+    const Buffer Act = m.buffer(2, Ty::V4F, "act", true);
+    const Buffer TopIds = m.buffer(3, Ty::U32, "topk_ids", true);
+    const Buffer TopW = m.buffer(4, Ty::F32, "topk_w", true);
+    const Buffer Out = m.buffer(5, Ty::F32, "out");
+    const auto pc = m.push_constants({{"D", Ty::U32}, {"Ie", Ty::U32}, {"K_top", Ty::U32}, {"exp_per_bank", Ty::U32}});
+    const Shared red = m.shared(Ty::F32, kLocalSize, "red");
+    const Val lid = m.builtin(builtin::LocalInvocationId)[0];
+    const Val wg = m.builtin(builtin::WorkgroupId);
+    const Val row_in_wg = lid >> 5u;
+    const Val lane = lid & 31u;
+    const Val row = (wg[0] << 2u) + row_in_wg;
+    const Val tok = wg[1];
+    const Val D = pc[0], Ie = pc[1], K_top = pc[2], epb = pc[3];
+    const Val valid = row < D;
+    const Val rowc = m.select(valid, row, 0.0);
+    const Val nblk = Ie >> 5u;
+    const Val sh_lo = m.cvec(Ty::V4U, {0, 8, 16, 24});
+    const Val sh_hi = m.cvec(Ty::V4U, {4, 12, 20, 28});
+    const Val mask = m.cvec(Ty::V4U, {15, 15, 15, 15});
+    const Val eight = m.cvec(Ty::V4F, {8.0, 8.0, 8.0, 8.0});
+    const Val sub = lane & 1u;
+    const Val blk0 = lane >> 1u;
+    const Var acc = m.var(Ty::F32, 0.0);
+    m.for_range(0u, K_top, 1u, [&](Val k) {
+        const Val e = m.load(TopIds[(tok * K_top) + k]);
+        const Val w = m.load(TopW[(tok * K_top) + k]);
+        const Val bank = m.udiv(e, epb);
+        const Val le = e - (bank * epb);
+        const Val rblk = ((le * D) + rowc) * nblk;
+        const Val aoff = ((tok * K_top) + k) * (Ie >> 2u);
+        const Var k_acc = m.var(Ty::F32, 0.0);
+        m.if_(m.eq(bank, 0), [&] {
+            m.for_range(blk0, nblk, 16u, [&](Val b) {
+                k_acc.set(k_acc.get() + q4_0_half_dot(m, W0, rblk + b, sub, aoff + (b << 3u), Act, sh_lo, sh_hi, mask, eight));
+            });
+        });
+        m.if_(m.eq(bank, 1), [&] {
+            m.for_range(blk0, nblk, 16u, [&](Val b) {
+                k_acc.set(k_acc.get() + q4_0_half_dot(m, W1, rblk + b, sub, aoff + (b << 3u), Act, sh_lo, sh_hi, mask, eight));
+            });
+        });
+        acc.set(acc.get() + (w * k_acc.get()));
+    });
+    auto reduce_store = [&] {
+        m.store(red[lid], acc.get());
+        m.barrier();
+        const Val base = row_in_wg << 5u;
+        m.if_(lane < 8.0, [&] {
+            const Val p = base + lane;
+            m.store(red[p], (m.load(red[p]) + m.load(red[p + 8u])) + (m.load(red[p + 16u]) + m.load(red[p + 24u])));
+        });
+        m.barrier();
+        m.if_(m.eq(lane, 0) & valid, [&] {
+            Val tot = m.load(red[base]);
+            for (uint32_t i = 1; i < 8; ++i) tot = tot + m.load(red[base + i]);
+            m.store(Out[(tok * D) + row], tot);
+        });
+    };
+    if (m.use_subgroups()) {
+        const Val sg_sz = m.builtin_u32(builtin::SubgroupSize);
+        m.if_(m.eq(sg_sz, 32), [&] {
+            const Val tot = m.subgroup_reduce(acc.get(), true);
+            m.if_(m.eq(lane, 0) & valid, [&] {
+                m.store(Out[(tok * D) + row], tot);
+            });
+        });
+        m.if_(m.ne(sg_sz, 32), reduce_store);
+    } else {
+        reduce_store();
+    }
+    if (nb) *nb = m.num_bindings(), *pb = m.push_bytes();
+    return m.finish();
+}
+
+inline Val q2_k_quarter_dot(Module& m, const Buffer& W, Val g, Val sub, Val xbase, const Buffer& X) {
+    const Val bw = g * 21u;
+    const Val dw = m.load(W[bw + 20u]);
+    const Val d = half_to_f32(m, dw);
+    const Val dmin = half_to_f32(m, dw >> 16u);
+    const Val hn = sub >> 1u;
+    const Val hq = sub & 1u;
+    const Val sc_off = hn << 1u;
+    const Val sc_w0 = m.load(W[bw + sc_off]);
+    const Val sc_w1 = m.load(W[(bw + sc_off) + 1u]);
+    const Val qbase = (bw + 4u) + (sub << 2u);
+    Val qw[4];
+    for (uint32_t i = 0; i < 4; ++i) qw[i] = m.load(W[qbase + i]);
+    const Val m3 = u4c(m, 3);
+    const Val one = f4c(m, 1.0);
+    const Val hq8 = hq << 3u;
+    Val tot = m.cf(0.0f);
+    for (uint32_t j = 0; j < 4; ++j) {
+        const Val sc_w = (j < 2) ? sc_w0 : sc_w1;
+        const Val bs = m.cu((j & 1u) * 16u) + hq8;
+        const Val sc = (sc_w >> bs) & 255u;
+        const Val dl = d * m.to_f32(sc & 15u);
+        const Val ml = dmin * m.to_f32(sc >> 4u);
+        const uint32_t sh = j * 2u;
+        const Val shv = m.cvec(Ty::V4U, {double(sh), double(8u + sh), double(16u + sh), double(24u + sh)});
+        Val s0{}, sx0{};
+        for (uint32_t i = 0; i < 4; ++i) {
+            const Val x0 = m.load(X[xbase + (j * 8u + i)]);
+            const Val q0 = m.to_f32((m.vec(Ty::V4U, {qw[i], qw[i], qw[i], qw[i]}) >> shv) & m3);
+            const Val d0 = m.dot(q0, x0);
+            const Val u0 = m.dot(x0, one);
+            s0 = (i == 0) ? d0 : (s0 + d0);
+            sx0 = (i == 0) ? u0 : (sx0 + u0);
+        }
+        const Val term = (dl * s0) - (ml * sx0);
+        tot = (j == 0) ? term : (tot + term);
+    }
+    return tot;
+}
+
+inline std::pair<Val, Val> q2_k_quarter_dot_gu(Module& m, const Buffer& W, Val g_blk, Val u_blk,
+                                               Val sub, Val xbase, const Buffer& X) {
+    const Val bw_g = g_blk * 21u;
+    const Val bw_u = u_blk * 21u;
+    const Val dw_g = m.load(W[bw_g + 20u]);
+    const Val dg = half_to_f32(m, dw_g), dming = half_to_f32(m, dw_g >> 16u);
+    const Val dw_u = m.load(W[bw_u + 20u]);
+    const Val du = half_to_f32(m, dw_u), dminu = half_to_f32(m, dw_u >> 16u);
+    const Val hn = sub >> 1u;
+    const Val hq = sub & 1u;
+    const Val sc_off = hn << 1u;
+    const Val scg0 = m.load(W[bw_g + sc_off]), scg1 = m.load(W[(bw_g + sc_off) + 1u]);
+    const Val scu0 = m.load(W[bw_u + sc_off]), scu1 = m.load(W[(bw_u + sc_off) + 1u]);
+    const Val qbg = (bw_g + 4u) + (sub << 2u);
+    const Val qbu = (bw_u + 4u) + (sub << 2u);
+    Val qg[4], qu[4];
+    for (uint32_t i = 0; i < 4; ++i) {
+        qg[i] = m.load(W[qbg + i]);
+        qu[i] = m.load(W[qbu + i]);
+    }
+    const Val m3 = u4c(m, 3);
+    const Val one = f4c(m, 1.0);
+    const Val hq8 = hq << 3u;
+    Val tot_g = m.cf(0.0f), tot_u = m.cf(0.0f);
+    for (uint32_t j = 0; j < 4; ++j) {
+        const Val bs = m.cu((j & 1u) * 16u) + hq8;
+        const Val scg = (((j < 2) ? scg0 : scg1) >> bs) & 255u;
+        const Val scu = (((j < 2) ? scu0 : scu1) >> bs) & 255u;
+        const Val dlg = dg * m.to_f32(scg & 15u), mlg = dming * m.to_f32(scg >> 4u);
+        const Val dlu = du * m.to_f32(scu & 15u), mlu = dminu * m.to_f32(scu >> 4u);
+        const uint32_t sh = j * 2u;
+        const Val shv = m.cvec(Ty::V4U, {double(sh), double(8u + sh), double(16u + sh), double(24u + sh)});
+        Val sg{}, su{}, sx{};
+        for (uint32_t i = 0; i < 4; ++i) {
+            const Val x0 = m.load(X[xbase + (j * 8u + i)]);
+            const Val fg = m.to_f32((m.vec(Ty::V4U, {qg[i], qg[i], qg[i], qg[i]}) >> shv) & m3);
+            const Val fu = m.to_f32((m.vec(Ty::V4U, {qu[i], qu[i], qu[i], qu[i]}) >> shv) & m3);
+            const Val d0g = m.dot(fg, x0), d0u = m.dot(fu, x0), u0 = m.dot(x0, one);
+            sg = (i == 0) ? d0g : (sg + d0g);
+            su = (i == 0) ? d0u : (su + d0u);
+            sx = (i == 0) ? u0 : (sx + u0);
+        }
+        const Val tg = (dlg * sg) - (mlg * sx);
+        const Val tu = (dlu * su) - (mlu * sx);
+        tot_g = (j == 0) ? tg : (tot_g + tg);
+        tot_u = (j == 0) ? tu : (tot_u + tu);
+    }
+    return {tot_g, tot_u};
+}
+
+inline std::vector<uint32_t> k_gemv_q2_k_gguf(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    Module m("gemv_q2_k_gguf");
+    const Buffer W = m.buffer(0, Ty::U32, "Wq", true);
+    const Buffer X = m.buffer(1, Ty::V4F, "x", true);
+    const Buffer Y = m.buffer(2, Ty::F32, "y");
+    const auto pc = m.push_constants({{"M", Ty::U32}, {"K", Ty::U32}, {"accumulate", Ty::U32}});
+    const Shared red = m.shared(Ty::F32, kLocalSize, "red");
+    const Val lid = m.builtin(builtin::LocalInvocationId)[0];
+    const Val wg = m.builtin(builtin::WorkgroupId);
+    const Val nwg = m.builtin(builtin::NumWorkgroups);
+    const Val row_in_wg = lid >> 5u;
+    const Val lane = lid & 31u;
+    const Val row = (linear_workgroup(m, wg, nwg) << 2u) + row_in_wg;
+    const Val tok = wg[2];
+    const Val valid = row < pc[0];
+    const Val rowc = m.select(valid, row, 0.0);
+    const Val nblk = pc[1] >> 8u;
+    const Val rbase = rowc * nblk;
+    const Val xoff = tok * (pc[1] >> 2u);
+    const Val yoff = tok * pc[0];
+    const Val sub = lane & 3u;
+    const Val hn = sub >> 1u;
+    const Val hq = sub & 1u;
+    const Val blk0 = lane >> 2u;
+    const Var acc = m.var(Ty::F32, 0.0);
+    m.for_range(blk0, nblk, 8u, [&](Val b) {
+        const Val xb = ((xoff + (b << 6u)) + (hn << 5u)) + (hq << 2u);
+        acc.set(acc.get() + q2_k_quarter_dot(m, W, rbase + b, sub, xb, X));
+    });
+    auto store_y = [&](Val tot) {
+        const Val c = m.ne(pc[2], 0);
+        const Val yrow = yoff + row;
+        const Val prev = m.select(c, m.load(Y[yrow]), 0.0);
+        m.store(Y[yrow], tot + prev);
+    };
+    auto reduce_store_y = [&] {
+        m.store(red[lid], acc.get());
+        m.barrier();
+        const Val base = row_in_wg << 5u;
+        m.if_(lane < 8.0, [&] {
+            const Val p = base + lane;
+            m.store(red[p], (m.load(red[p]) + m.load(red[p + 8u])) + (m.load(red[p + 16u]) + m.load(red[p + 24u])));
+        });
+        m.barrier();
+        m.if_(m.eq(lane, 0) & valid, [&] {
+            Val tot = m.load(red[base]);
+            for (uint32_t i = 1; i < 8; ++i) tot = tot + m.load(red[base + i]);
+            store_y(tot);
+        });
+    };
+    if (m.use_subgroups()) {
+        const Val sg_sz = m.builtin_u32(builtin::SubgroupSize);
+        m.if_(m.eq(sg_sz, 32), [&] {
+            const Val tot = m.subgroup_reduce(acc.get(), true);
+            m.if_(m.eq(lane, 0) & valid, [&] { store_y(tot); });
+        });
+        m.if_(m.ne(sg_sz, 32), reduce_store_y);
+    } else {
+        reduce_store_y();
+    }
+    if (nb) *nb = m.num_bindings(), *pb = m.push_bytes();
+    return m.finish();
+}
+
+inline std::vector<uint32_t> k_gemv_moe_q2_k_gate_up_gelu(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    Module m("gemv_moe_q2_k_gate_up_gelu");
+    const Buffer W0 = m.buffer(0, Ty::U32, "W0", true);
+    const Buffer W1 = m.buffer(1, Ty::U32, "W1", true);
+    const Buffer W2 = m.buffer(2, Ty::U32, "W2", true);
+    const Buffer W3 = m.buffer(3, Ty::U32, "W3", true);
+    const Buffer X = m.buffer(4, Ty::V4F, "x", true);
+    const Buffer TopIds = m.buffer(5, Ty::U32, "topk_ids", true);
+    const Buffer Out = m.buffer(6, Ty::F32, "out");
+    const auto pc = m.push_constants({{"Ie", Ty::U32}, {"K", Ty::U32}, {"K_top", Ty::U32}, {"exp_per_bank", Ty::U32}});
+    const Shared red_g = m.shared(Ty::F32, kLocalSize, "red_g");
+    const Shared red_u = m.shared(Ty::F32, kLocalSize, "red_u");
+    const Val lid = m.builtin(builtin::LocalInvocationId)[0];
+    const Val wg = m.builtin(builtin::WorkgroupId);
+    const Val row_in_wg = lid >> 5u;
+    const Val lane = lid & 31u;
+    const Val row = (wg[0] << 2u) + row_in_wg;
+    const Val k = wg[1];
+    const Val tok = wg[2];
+    const Val Ie = pc[0], K = pc[1], K_top = pc[2], epb = pc[3];
+    const Val valid = row < Ie;
+    const Val rowc = m.select(valid, row, 0.0);
+    const Val nblk = K >> 8u;
+    const Val e = m.load(TopIds[(tok * K_top) + k]);
+    const Val bank = m.udiv(e, epb);
+    const Val le = e - (bank * epb);
+    const Val g_row_blk = (((le * (Ie * 2u)) + rowc) * nblk);
+    const Val u_row_blk = (((le * (Ie * 2u)) + (Ie + rowc)) * nblk);
+    const Val xoff = tok * (K >> 2u);
+    const Val sub = lane & 3u;
+    const Val hn = sub >> 1u;
+    const Val hq = sub & 1u;
+    const Val blk0 = lane >> 2u;
+    const Var g_acc = m.var(Ty::F32, 0.0);
+    const Var u_acc = m.var(Ty::F32, 0.0);
+    auto accum_bank = [&](const Buffer& W) {
+        m.for_range(blk0, nblk, 8u, [&](Val b) {
+            const Val xb = ((xoff + (b << 6u)) + (hn << 5u)) + (hq << 2u);
+            auto [dg, du] = q2_k_quarter_dot_gu(m, W, g_row_blk + b, u_row_blk + b, sub, xb, X);
+            g_acc.set(g_acc.get() + dg);
+            u_acc.set(u_acc.get() + du);
+        });
+    };
+    m.if_(m.eq(bank, 0), [&] { accum_bank(W0); });
+    m.if_(m.eq(bank, 1), [&] { accum_bank(W1); });
+    m.if_(m.eq(bank, 2), [&] { accum_bank(W2); });
+    m.if_(m.eq(bank, 3), [&] { accum_bank(W3); });
+    auto emit_out = [&](Val gv, Val uv) {
+        const Val g3 = (gv * gv) * gv;
+        const Val ir = (gv + (g3 * 0.044715)) * 0.7978845608028654;
+        const Val ic = m.ext(glsl::FMin, Ty::F32, {m.ext(glsl::FMax, Ty::F32, {ir, m.cf(-10.0f)}), m.cf(10.0f)});
+        const Val gelu = (gv * 0.5) * (m.ext(glsl::Tanh, Ty::F32, {ic}) + 1.0);
+        m.store(Out[(((tok * K_top) + k) * Ie) + row], gelu * uv);
+    };
+    auto reduce_emit = [&] {
+        m.store(red_g[lid], g_acc.get());
+        m.store(red_u[lid], u_acc.get());
+        m.barrier();
+        const Val base = row_in_wg << 5u;
+        m.if_(lane < 8.0, [&] {
+            const Val p = base + lane;
+            m.store(red_g[p], (m.load(red_g[p]) + m.load(red_g[p + 8u])) + (m.load(red_g[p + 16u]) + m.load(red_g[p + 24u])));
+            m.store(red_u[p], (m.load(red_u[p]) + m.load(red_u[p + 8u])) + (m.load(red_u[p + 16u]) + m.load(red_u[p + 24u])));
+        });
+        m.barrier();
+        m.if_(m.eq(lane, 0) & valid, [&] {
+            Val gv = m.load(red_g[base]), uv = m.load(red_u[base]);
+            for (uint32_t i = 1; i < 8; ++i) {
+                gv = gv + m.load(red_g[base + i]);
+                uv = uv + m.load(red_u[base + i]);
+            }
+            emit_out(gv, uv);
+        });
+    };
+    if (m.use_subgroups()) {
+        const Val sg_sz = m.builtin_u32(builtin::SubgroupSize);
+        m.if_(m.eq(sg_sz, 32), [&] {
+            const Val gv = m.subgroup_reduce(g_acc.get(), true);
+            const Val uv = m.subgroup_reduce(u_acc.get(), true);
+            m.if_(m.eq(lane, 0) & valid, [&] { emit_out(gv, uv); });
+        });
+        m.if_(m.ne(sg_sz, 32), reduce_emit);
+    } else {
+        reduce_emit();
+    }
     if (nb) *nb = m.num_bindings(), *pb = m.push_bytes();
     return m.finish();
 }
@@ -2722,7 +4263,36 @@ enum class Kernel : uint32_t {
     kv_write_q4 = 25,
     attn_causal_q8 = 26,
     attn_causal_q4 = 27,
-    count = 28,
+    kv_write_f16 = 28,
+    attn_causal_f16kv = 29,
+    gelu_mul_f32 = 30,
+    gemv_f16_gguf = 31,
+    gemm_f16_gguf = 32,
+    attn_paged_f32 = 33,
+    add_scale_f32 = 34,
+    softcap_f32 = 35,
+    moe_topk_softmax_f32 = 36,
+    gemv_moe_q4_0_gate_up_gelu = 37,
+    gemv_moe_q4_0_down_acc = 38,
+    gemv_q2_k_gguf = 39,
+    gemv_moe_q2_k_gate_up_gelu = 40,
+    gemm_q2_k_gguf = 41,
+    gemv_q4_k_gguf_mt = 42,
+    gemv_q6_k_gguf_mt = 43,
+    gemv_q4_0_gguf_mt = 44,
+    gemv_q2_k_gguf_mt = 45,
+    gemv_q8_0_gguf_mt = 46,
+    gemv_q2_k_gguf_mt8 = 47,
+    gemv_q4_0_gguf_mt8 = 48,
+    gemv_q4_k_gguf_mt8 = 49,
+    gemv_q6_k_gguf_mt8 = 50,
+    gemv_q8_0_gguf_mt8 = 51,
+    gemv_q2_k_gguf_mt16 = 52,
+    gemv_q4_0_gguf_mt16 = 53,
+    gemv_q4_k_gguf_mt16 = 54,
+    gemv_q6_k_gguf_mt16 = 55,
+    gemv_q8_0_gguf_mt16 = 56,
+    count = 57,
 };
 
 struct Shader {
@@ -2742,7 +4312,32 @@ inline const char* kernel_name(Kernel k) {
                                             "gemm_q4_0_gguf",  "gemm_q4_1_gguf",  "gemm_q8_0_gguf",
                                             "gemm_q4_k_gguf",  "gemm_q5_k_gguf",  "gemm_q6_k_gguf",
                                             "kv_write_q8",     "kv_write_q4",     "attn_causal_q8",
-                                            "attn_causal_q4"};
+                                            "attn_causal_q4", "kv_write_f16",
+                                            "attn_causal_f16kv", "gelu_mul_f32",
+                                            "gemv_f16_gguf", "gemm_f16_gguf",
+                                            "attn_paged_f32",
+                                            "add_scale_f32", "softcap_f32",
+                                            "moe_topk_softmax_f32",
+                                            "gemv_moe_q4_0_gate_up_gelu",
+                                            "gemv_moe_q4_0_down_acc",
+                                            "gemv_q2_k_gguf",
+                                            "gemv_moe_q2_k_gate_up_gelu",
+                                            "gemm_q2_k_gguf",
+                                            "gemv_q4_k_gguf_mt",
+                                            "gemv_q6_k_gguf_mt",
+                                            "gemv_q4_0_gguf_mt",
+                                            "gemv_q2_k_gguf_mt",
+                                            "gemv_q8_0_gguf_mt",
+                                            "gemv_q2_k_gguf_mt8",
+                                            "gemv_q4_0_gguf_mt8",
+                                            "gemv_q4_k_gguf_mt8",
+                                            "gemv_q6_k_gguf_mt8",
+                                            "gemv_q8_0_gguf_mt8",
+                                            "gemv_q2_k_gguf_mt16",
+                                            "gemv_q4_0_gguf_mt16",
+                                            "gemv_q4_k_gguf_mt16",
+                                            "gemv_q6_k_gguf_mt16",
+                                            "gemv_q8_0_gguf_mt16"};
     return names[static_cast<uint32_t>(k)];
 }
 
@@ -2789,6 +4384,35 @@ inline std::vector<Shader> build_all(bool use_subgroups = false) {
             case Kernel::kv_write_q4: s.code = k_kv_write_q4(nb, pb); break;
             case Kernel::attn_causal_q8: s.code = k_attn_causal_q8(nb, pb); break;
             case Kernel::attn_causal_q4: s.code = k_attn_causal_q4(nb, pb); break;
+            case Kernel::kv_write_f16: s.code = k_kv_write_f16(nb, pb); break;
+            case Kernel::attn_causal_f16kv: s.code = k_attn_causal_f16kv(nb, pb); break;
+            case Kernel::gelu_mul_f32: s.code = k_gelu_mul_f32(nb, pb); break;
+            case Kernel::gemv_f16_gguf: s.code = k_gemv_f16_gguf(nb, pb); break;
+            case Kernel::gemm_f16_gguf: s.code = k_gemm_f16_gguf(nb, pb); break;
+            case Kernel::attn_paged_f32: s.code = k_attn_paged_f32(nb, pb); break;
+            case Kernel::add_scale_f32: s.code = k_add_scale_f32(nb, pb); break;
+            case Kernel::softcap_f32: s.code = k_softcap_f32(nb, pb); break;
+            case Kernel::moe_topk_softmax_f32: s.code = k_moe_topk_softmax_f32(nb, pb); break;
+            case Kernel::gemv_moe_q4_0_gate_up_gelu: s.code = k_gemv_moe_q4_0_gate_up_gelu(nb, pb); break;
+            case Kernel::gemv_moe_q4_0_down_acc: s.code = k_gemv_moe_q4_0_down_acc(nb, pb); break;
+            case Kernel::gemv_q2_k_gguf: s.code = k_gemv_q2_k_gguf(nb, pb); break;
+            case Kernel::gemv_moe_q2_k_gate_up_gelu: s.code = k_gemv_moe_q2_k_gate_up_gelu(nb, pb); break;
+            case Kernel::gemm_q2_k_gguf: s.code = k_gemm_q2_k_gguf(nb, pb); break;
+            case Kernel::gemv_q4_k_gguf_mt: s.code = k_gemv_q4_k_gguf_mt(nb, pb); break;
+            case Kernel::gemv_q6_k_gguf_mt: s.code = k_gemv_q6_k_gguf_mt(nb, pb); break;
+            case Kernel::gemv_q4_0_gguf_mt: s.code = k_gemv_q4_0_gguf_mt(nb, pb); break;
+            case Kernel::gemv_q2_k_gguf_mt: s.code = k_gemv_q2_k_gguf_mt(nb, pb); break;
+            case Kernel::gemv_q8_0_gguf_mt: s.code = k_gemv_q8_0_gguf_mt(nb, pb); break;
+            case Kernel::gemv_q2_k_gguf_mt8: s.code = k_gemv_q2_k_gguf_mt8(nb, pb); break;
+            case Kernel::gemv_q4_0_gguf_mt8: s.code = k_gemv_q4_0_gguf_mt8(nb, pb); break;
+            case Kernel::gemv_q4_k_gguf_mt8: s.code = k_gemv_q4_k_gguf_mt8(nb, pb); break;
+            case Kernel::gemv_q6_k_gguf_mt8: s.code = k_gemv_q6_k_gguf_mt8(nb, pb); break;
+            case Kernel::gemv_q8_0_gguf_mt8: s.code = k_gemv_q8_0_gguf_mt8(nb, pb); break;
+            case Kernel::gemv_q2_k_gguf_mt16: s.code = k_gemv_q2_k_gguf_mt16(nb, pb); break;
+            case Kernel::gemv_q4_0_gguf_mt16: s.code = k_gemv_q4_0_gguf_mt16(nb, pb); break;
+            case Kernel::gemv_q4_k_gguf_mt16: s.code = k_gemv_q4_k_gguf_mt16(nb, pb); break;
+            case Kernel::gemv_q6_k_gguf_mt16: s.code = k_gemv_q6_k_gguf_mt16(nb, pb); break;
+            case Kernel::gemv_q8_0_gguf_mt16: s.code = k_gemv_q8_0_gguf_mt16(nb, pb); break;
             case Kernel::count: break;
         }
     }

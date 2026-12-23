@@ -1,5 +1,7 @@
 #pragma once
+#include "cache_reclaim.hpp"
 #include "json.hpp"
+#include "memory_budget.hpp"
 #include "runtime_profile.hpp"
 #include "win32_compat.hpp"
 #ifndef _WIN32
@@ -15,13 +17,18 @@
 #endif
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
+#include <fstream>
+#include <functional>
 #include <iomanip>
 #include <mutex>
 #include <random>
@@ -34,6 +41,11 @@
 #include <mach/mach.h>
 #include <sys/sysctl.h>
 #endif
+#if defined(WARPGRID_ROCM) && !defined(WARPGRID_NO_CUDA)
+#include <hip/hip_runtime.h>
+#elif !defined(WARPGRID_NO_CUDA) && !defined(WARPGRID_METAL)
+#include <cuda_runtime.h>
+#endif
 
 namespace ink {
 
@@ -45,6 +57,8 @@ struct SlotTelemetry {
     int cached_tokens = 0;
     int generated = 0;
     bool dflash2_active = false;
+    std::string elastic_mode;
+    int elastic_k = 0;
     float temperature = 0.0f;
     std::string parse_mode;
     size_t tool_buf_bytes = 0;
@@ -52,12 +66,58 @@ struct SlotTelemetry {
 };
 
 inline std::string trim_utf8_tail(const std::string& s, size_t max_bytes = 256) {
-    if (s.size() <= max_bytes) return s;
-    size_t start = s.size() - max_bytes;
+    size_t start = (s.size() > max_bytes) ? (s.size() - max_bytes) : 0;
     while (start < s.size() && (static_cast<unsigned char>(s[start]) & 0xC0) == 0x80) {
         ++start;
     }
-    return s.substr(start);
+    std::string out;
+    out.reserve(s.size() - start);
+    for (size_t i = start; i < s.size(); ) {
+        unsigned char b0 = static_cast<unsigned char>(s[i]);
+        if (b0 < 0x80) {
+            out.push_back(static_cast<char>(b0));
+            ++i;
+        } else if (b0 >= 0xC2 && b0 <= 0xDF) {
+            if (i + 1 >= s.size()) break;
+            unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            if ((b1 & 0xC0) == 0x80) {
+                out.append(s, i, 2);
+                i += 2;
+            } else {
+                ++i;
+            }
+        } else if (b0 >= 0xE0 && b0 <= 0xEF) {
+            if (i + 2 >= s.size()) break;
+            unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+            bool valid = ((b1 & 0xC0) == 0x80) && ((b2 & 0xC0) == 0x80) &&
+                         !(b0 == 0xE0 && b1 < 0xA0) &&
+                         !(b0 == 0xED && b1 >= 0xA0);
+            if (valid) {
+                out.append(s, i, 3);
+                i += 3;
+            } else {
+                ++i;
+            }
+        } else if (b0 >= 0xF0 && b0 <= 0xF4) {
+            if (i + 3 >= s.size()) break;
+            unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+            unsigned char b3 = static_cast<unsigned char>(s[i + 3]);
+            bool valid = ((b1 & 0xC0) == 0x80) && ((b2 & 0xC0) == 0x80) && ((b3 & 0xC0) == 0x80) &&
+                         !(b0 == 0xF0 && b1 < 0x90) &&
+                         !(b0 == 0xF4 && b1 >= 0x90);
+            if (valid) {
+                out.append(s, i, 4);
+                i += 4;
+            } else {
+                ++i;
+            }
+        } else {
+            ++i;
+        }
+    }
+    return out;
 }
 
 inline std::string format_log_snippet(const std::string& s, size_t max_bytes = 160) {
@@ -202,47 +262,6 @@ inline std::string detect_cpu_isa() {
 #endif
 }
 
-// Parses "<key> <value> kB" from one meminfo line. False if the key matches but value/unit are invalid.
-inline bool parse_meminfo_kb_line(const char* line, const char* key, bool& matched, double& out_mib) {
-    matched = false;
-    const size_t klen = std::strlen(key);
-    if (std::strncmp(line, key, klen) != 0) return true;
-    matched = true;
-    unsigned long long kb = 0;
-    char unit[8] = {0};
-    if (std::sscanf(line + klen, " %llu %7s", &kb, unit) != 2 || std::strcmp(unit, "kB") != 0) return false;
-    out_mib = (double)kb / 1024.0;
-    return true;
-}
-
-// Parses MemTotal / MemAvailable (kB) from a /proc/meminfo-formatted file. Returns false (and zeroes both
-// outputs) if either is missing or has an invalid value/unit.
-inline bool parse_meminfo_file(const char* path, double& total_mib, double& avail_mib) {
-    total_mib = 0.0;
-    avail_mib = 0.0;
-    FILE* f = std::fopen(path, "r");
-    if (!f) return false;
-    char line[256];
-    double tot = 0.0, avail = 0.0;
-    bool have_total = false, have_avail = false, bad = false;
-    while (!bad && (!have_total || !have_avail) && std::fgets(line, sizeof(line), f)) {
-        bool matched = false;
-        if (!parse_meminfo_kb_line(line, "MemTotal:", matched, tot)) bad = true;
-        else if (matched) have_total = true;
-        else if (!parse_meminfo_kb_line(line, "MemAvailable:", matched, avail)) bad = true;
-        else if (matched) have_avail = true;
-    }
-    std::fclose(f);
-    if (bad || !have_total || !have_avail) {
-        total_mib = 0.0;
-        avail_mib = 0.0;
-        return false;
-    }
-    total_mib = tot;
-    avail_mib = avail;
-    return true;
-}
-
 // Poll-only (called from /status and /metrics, never during inference). 0 on non-Linux hosts.
 inline bool read_host_memory_mib(double& total_mib, double& avail_mib) {
 #if defined(__linux__)
@@ -276,6 +295,291 @@ inline bool read_host_memory_mib(double& total_mib, double& avail_mib) {
     avail_mib = 0.0;
     return false;
 #endif
+}
+
+struct GpuMemoryInfo {
+    bool available = false;
+    bool process_budget = false;
+    uint64_t vram_used_bytes = 0;
+    uint64_t vram_total_bytes = 0;
+    uint64_t gtt_used_bytes = 0;
+    uint64_t gtt_total_bytes = 0;
+};
+
+struct ExpertPoolStatusNode {
+    std::string address;
+    std::string role = "peer";
+    std::string backend = "unknown";
+    std::string status = "offline";
+    int32_t layer_start = 0;
+    int32_t layer_end = -1;
+    uint64_t gpu_mem_used_bytes = 0;
+    uint64_t gpu_mem_total_bytes = 0;
+    double bw_gbps = 0.0;
+    uint64_t remote_hits = 0;
+    uint64_t local_fallbacks = 0;
+    uint64_t timeouts = 0;
+    uint64_t reconnects = 0;
+    uint64_t late_replies_dropped = 0;
+    double exposed_wait_ms_ema = 0.0;
+};
+
+struct ExpertPoolStatusSnapshot {
+    uint32_t online_peers = 0;
+    uint32_t degraded_peers = 0;
+    uint32_t offline_peers = 0;
+    uint32_t total_peers = 0;
+    uint64_t peers_gpu_mem_used_bytes = 0;
+    uint64_t peers_gpu_mem_total_bytes = 0;
+    double cluster_bw_gbps = 0.0;
+    uint64_t remote_hits = 0;
+    uint64_t local_fallbacks = 0;
+    uint64_t timeouts = 0;
+    uint64_t reconnects = 0;
+    uint64_t late_replies_dropped = 0;
+    double exposed_wait_ms_ema = 0.0;
+    std::string wire_quant_mode = "none";
+    uint64_t wire_bytes_raw = 0;
+    uint64_t wire_bytes_sent = 0;
+    uint64_t udp_fec_frames_sent = 0;
+    uint64_t udp_fec_frames_recv = 0;
+    uint64_t udp_fec_recoveries = 0;
+    uint64_t udp_fec_tcp_fallbacks = 0;
+    uint64_t hedge_sends = 0;
+    uint64_t hedge_wins = 0;
+    uint64_t hedge_dedup_drops = 0;
+    double primary_rtt_ema_ms = 0.0;
+    double hedge_rtt_ema_ms = 0.0;
+    std::vector<ExpertPoolStatusNode> peers;
+};
+
+struct PipelineParallelStatusNode {
+    uint32_t rank = 0;
+    std::string role = "head";
+    std::string endpoint = "local";
+    std::string backend = "unknown";
+    int32_t layer_start = 0;
+    int32_t layer_end = -1;
+    int32_t layer_count = 0;
+    uint32_t tp_size = 1;
+    std::string status = "READY";
+    uint64_t gpu_mem_used_bytes = 0;
+    uint64_t gpu_mem_total_bytes = 0;
+    uint64_t handoffs = 0;
+    uint64_t bytes_tx = 0;
+    uint64_t bytes_rx = 0;
+    double rtt_ema_ms = 0.0;
+    uint64_t fallbacks = 0;
+};
+
+struct PipelineParallelStatusSnapshot {
+    std::string split_mode = "dense";
+    uint32_t stage_count = 0;
+    uint32_t ready_stages = 0;
+    uint32_t fallback_stages = 0;
+    uint32_t total_layers = 0;
+    uint64_t cluster_gpu_mem_used_bytes = 0;
+    uint64_t cluster_gpu_mem_total_bytes = 0;
+    uint64_t total_handoffs = 0;
+    uint64_t activations_sent = 0;
+    uint64_t activations_recv = 0;
+    uint64_t total_bytes_tx = 0;
+    uint64_t total_bytes_rx = 0;
+    uint64_t total_fallbacks = 0;
+    double stage_rtt_ema_ms = 0.0;
+    uint64_t pp_spec_rounds = 0;
+    uint64_t pp_spec_drafted = 0;
+    uint64_t pp_spec_accepted = 0;
+    double pp_spec_rtt_amortization = 0.0;
+    uint64_t pp_microbatch_steps = 0;
+    double pp_microbatch_overlap_ms = 0.0;
+    std::string wire_quant_mode = "none";
+    uint64_t wire_bytes_raw = 0;
+    uint64_t wire_bytes_sent = 0;
+    uint64_t hedge_sends = 0;
+    uint64_t hedge_wins = 0;
+    uint64_t hedge_dedup_drops = 0;
+    double primary_rtt_ema_ms = 0.0;
+    double hedge_rtt_ema_ms = 0.0;
+    uint64_t udp_fec_frames_sent = 0;
+    uint64_t udp_fec_frames_recv = 0;
+    uint64_t udp_fec_recoveries = 0;
+    uint64_t udp_fec_tcp_fallbacks = 0;
+    std::vector<PipelineParallelStatusNode> nodes;
+};
+
+using GpuMemoryQueryFn = bool (*)(GpuMemoryInfo&);
+
+inline std::atomic<GpuMemoryQueryFn>& gpu_memory_query_provider() {
+    static std::atomic<GpuMemoryQueryFn> fn{nullptr};
+    return fn;
+}
+
+inline void set_gpu_memory_query_provider(GpuMemoryQueryFn fn) {
+    gpu_memory_query_provider().store(fn, std::memory_order_release);
+}
+
+inline bool parse_sysfs_u64_file(const std::string& path, uint64_t& out) {
+    out = 0;
+    std::FILE* f = std::fopen(path.c_str(), "r");
+    if (!f) return false;
+    char buf[64] = {0};
+    const bool got = (std::fgets(buf, sizeof(buf), f) != nullptr);
+    std::fclose(f);
+    if (!got) return false;
+    char* p = buf;
+    while (*p == ' ' || *p == '\t') ++p;
+    if (*p < '0' || *p > '9') return false;
+    errno = 0;
+    char* end = nullptr;
+    unsigned long long val = std::strtoull(p, &end, 10);
+    if (errno == ERANGE || end == p) return false;
+    while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') ++end;
+    if (*end != '\0') return false;
+    out = static_cast<uint64_t>(val);
+    return true;
+}
+
+inline bool read_drm_gtt_memory_bytes(const std::string& drm_root,
+                                      const std::string& pci_prefix,
+                                      uint64_t& gtt_used_bytes,
+                                      uint64_t& gtt_total_bytes) {
+    gtt_used_bytes = 0;
+    gtt_total_bytes = 0;
+    std::error_code ec;
+    if (!std::filesystem::exists(drm_root, ec) || !std::filesystem::is_directory(drm_root, ec)) {
+        return false;
+    }
+    std::vector<std::string> card_names;
+    for (const auto& entry : std::filesystem::directory_iterator(drm_root, ec)) {
+        if (ec) break;
+        const std::string name = entry.path().filename().string();
+        if (name.rfind("card", 0) != 0 || name.size() <= 4) continue;
+        if (name.find('-') != std::string::npos) continue;
+        bool all_digits = true;
+        for (size_t i = 4; i < name.size(); ++i) {
+            if (name[i] < '0' || name[i] > '9') {
+                all_digits = false;
+                break;
+            }
+        }
+        if (!all_digits) continue;
+        card_names.push_back(name);
+    }
+    std::sort(card_names.begin(), card_names.end());
+    uint64_t fallback_total = 0;
+    uint64_t fallback_used = 0;
+    for (const auto& name : card_names) {
+        const std::filesystem::path dev_dir = std::filesystem::path(drm_root) / name / "device";
+        uint64_t tot = 0, used = 0;
+        if (!parse_sysfs_u64_file((dev_dir / "mem_info_gtt_total").string(), tot) || tot == 0) continue;
+        (void)parse_sysfs_u64_file((dev_dir / "mem_info_gtt_used").string(), used);
+        if (fallback_total == 0) {
+            fallback_total = tot;
+            fallback_used = used;
+        }
+        if (!pci_prefix.empty()) {
+            std::ifstream ue(dev_dir / "uevent");
+            std::string line;
+            while (std::getline(ue, line)) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                if (line.rfind(pci_prefix, 0) == 0) {
+                    gtt_total_bytes = tot;
+                    gtt_used_bytes = used;
+                    return true;
+                }
+            }
+        }
+    }
+    if (pci_prefix.empty() && fallback_total > 0) {
+        gtt_total_bytes = fallback_total;
+        gtt_used_bytes = fallback_used;
+        return true;
+    }
+    return false;
+}
+
+inline bool read_gpu_memory_info(GpuMemoryInfo& out) {
+    out = GpuMemoryInfo{};
+    if (auto fn = gpu_memory_query_provider().load(std::memory_order_acquire)) {
+        if (fn(out) && (out.vram_total_bytes > 0 || out.gtt_total_bytes > 0)) {
+            out.available = true;
+            return true;
+        }
+        out = GpuMemoryInfo{};
+        return false;
+    }
+#if defined(WARPGRID_ROCM) && !defined(WARPGRID_NO_CUDA)
+    size_t free_b = 0, total_b = 0;
+    if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && total_b > 0) {
+        out.vram_total_bytes = static_cast<uint64_t>(total_b);
+        out.vram_used_bytes = (total_b >= free_b) ? static_cast<uint64_t>(total_b - free_b) : 0;
+        out.available = true;
+    } else {
+        (void)hipGetLastError();
+    }
+#if defined(__linux__)
+    std::string pci_prefix;
+    int dev = 0;
+    hipDeviceProp_t prop{};
+    if (hipGetDevice(&dev) == hipSuccess && hipGetDeviceProperties(&prop, dev) == hipSuccess) {
+        char buf[40];
+        std::snprintf(buf, sizeof(buf), "PCI_SLOT_NAME=%04x:%02x:%02x.",
+                      prop.pciDomainID, prop.pciBusID, prop.pciDeviceID);
+        pci_prefix = buf;
+    } else {
+        (void)hipGetLastError();
+    }
+    if (read_drm_gtt_memory_bytes("/sys/class/drm", pci_prefix, out.gtt_used_bytes, out.gtt_total_bytes) &&
+        out.gtt_total_bytes > 0) {
+        out.available = true;
+    }
+#endif
+    return out.available;
+#elif !defined(WARPGRID_NO_CUDA) && !defined(WARPGRID_METAL)
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b > 0) {
+        out.vram_total_bytes = static_cast<uint64_t>(total_b);
+        out.vram_used_bytes = (total_b >= free_b) ? static_cast<uint64_t>(total_b - free_b) : 0;
+        out.available = true;
+        return true;
+    }
+    (void)cudaGetLastError();
+    return false;
+#else
+    return false;
+#endif
+}
+
+inline std::string sanitize_checkpoint_basename(const std::string& model_path) {
+    std::string p = model_path;
+    while (!p.empty() && (p.back() == '/' || p.back() == '\\')) p.pop_back();
+    if (p.empty()) return "";
+    const size_t sep = p.find_last_of("/\\");
+    std::string base = (sep == std::string::npos) ? p : p.substr(sep + 1);
+    if (base == "." || base == "..") return "";
+    std::string out;
+    out.reserve(base.size());
+    for (unsigned char c : base) {
+        if (c < 0x20 || c == 0x7F) continue;
+        out.push_back(static_cast<char>(c));
+    }
+    while (!out.empty() && (out.front() == ' ' || out.front() == '\t')) out.erase(out.begin());
+    while (!out.empty() && (out.back() == ' ' || out.back() == '\t')) out.pop_back();
+    return out;
+}
+
+inline std::string resolve_dashboard_model_name(const std::string& served_name,
+                                                bool served_name_explicit,
+                                                const std::string& model_path) {
+    if (served_name_explicit && !served_name.empty()) {
+        return served_name;
+    }
+    const std::string ckpt = sanitize_checkpoint_basename(model_path);
+    if (!ckpt.empty()) {
+        return ckpt;
+    }
+    return served_name;
 }
 
 // Nearest-rank percentile (p in [0,1]); sorts `v` in place. 0 for an empty sample.
@@ -329,6 +633,10 @@ struct ColdMoeMetrics {
     uint64_t metal_misses = 0;
     uint64_t metal_evictions = 0;
     uint64_t nvme_bytes_read = 0;
+    uint64_t graph_replays = 0;
+    uint64_t graph_replays_suppressed = 0;
+    uint64_t graph_segments_resumed = 0;
+    uint64_t graph_replay_layers = 0;
 
     template<class Stats>
     void set_tier_stats(const Stats& stats) {
@@ -362,6 +670,7 @@ class ServerMetrics {
     int max_seq_len_;
     bool dflash2_enabled_;
     bool otlp_enabled_;
+    std::atomic<bool> vision_enabled_{false};
     std::chrono::steady_clock::time_point start_time_;
 
     mutable std::mutex mu_;
@@ -398,6 +707,49 @@ class ServerMetrics {
     RuntimeProfile profile_;
     bool profile_set_ = false;
     ColdMoeMetrics cold_moe_;
+    CacheStorageMetrics cache_storage_;
+    std::string model_display_name_;
+    std::function<bool(GpuMemoryInfo&)> gpu_mem_sampler_;
+    std::function<bool(ExpertPoolStatusSnapshot&)> expert_pool_sampler_;
+    std::function<bool(PipelineParallelStatusSnapshot&)> pipeline_parallel_sampler_;
+
+    bool sample_expert_pool(ExpertPoolStatusSnapshot& out) const {
+        std::function<bool(ExpertPoolStatusSnapshot&)> sampler;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            sampler = expert_pool_sampler_;
+        }
+        if (!sampler) return false;
+        out = ExpertPoolStatusSnapshot{};
+        return sampler(out);
+    }
+
+    bool sample_pipeline_parallel(PipelineParallelStatusSnapshot& out) const {
+        std::function<bool(PipelineParallelStatusSnapshot&)> sampler;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            sampler = pipeline_parallel_sampler_;
+        }
+        if (!sampler) return false;
+        out = PipelineParallelStatusSnapshot{};
+        return sampler(out);
+    }
+
+    GpuMemoryInfo sample_gpu_memory() const {
+        std::function<bool(GpuMemoryInfo&)> sampler;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            sampler = gpu_mem_sampler_;
+        }
+        GpuMemoryInfo info;
+        const bool ok = sampler ? sampler(info) : read_gpu_memory_info(info);
+        if (!ok) {
+            info = GpuMemoryInfo{};
+        } else if (info.vram_total_bytes > 0 || info.gtt_total_bytes > 0) {
+            info.available = true;
+        }
+        return info;
+    }
 
     static constexpr size_t kMaxRecentRequests = 64;
     static constexpr size_t kMaxHistorySamples = 720;
@@ -456,6 +808,8 @@ class ServerMetrics {
         RuntimeProfile profile;
         bool profile_set = false;
         ColdMoeMetrics cold_moe;
+        CacheStorageMetrics cache_storage;
+        std::string model_display_name;
         std::vector<SlotTelemetry> slots;
         std::vector<ThroughputSample> history;
         std::vector<RequestLogEntry> recent_requests;
@@ -486,6 +840,8 @@ class ServerMetrics {
         s.profile = profile_;
         s.profile_set = profile_set_;
         s.cold_moe = cold_moe_;
+        s.cache_storage = cache_storage_;
+        s.model_display_name = model_display_name_;
         s.slots = slots_;
         s.recent_requests.assign(recent_requests_.begin(), recent_requests_.end());
         if (with_history) s.history.assign(history_.begin(), history_.end());
@@ -651,6 +1007,11 @@ public:
         cold_moe_ = cm;
     }
 
+    void update_cache_storage_metrics(const CacheStorageMetrics& cs) {
+        std::lock_guard<std::mutex> lk(mu_);
+        cache_storage_ = cs;
+    }
+
     void update_kv_usage(int blocks_used, int blocks_total) {
         std::lock_guard<std::mutex> lk(mu_);
         kv_blocks_used_ = std::max(0, blocks_used);
@@ -707,6 +1068,30 @@ public:
         }
     }
 
+    void set_vision_enabled(bool enabled) {
+        vision_enabled_.store(enabled, std::memory_order_relaxed);
+    }
+
+    void set_gpu_memory_sampler(std::function<bool(GpuMemoryInfo&)> fn) {
+        std::lock_guard<std::mutex> lk(mu_);
+        gpu_mem_sampler_ = std::move(fn);
+    }
+
+    void set_expert_pool_sampler(std::function<bool(ExpertPoolStatusSnapshot&)> fn) {
+        std::lock_guard<std::mutex> lk(mu_);
+        expert_pool_sampler_ = std::move(fn);
+    }
+
+    void set_pipeline_parallel_sampler(std::function<bool(PipelineParallelStatusSnapshot&)> fn) {
+        std::lock_guard<std::mutex> lk(mu_);
+        pipeline_parallel_sampler_ = std::move(fn);
+    }
+
+    void set_model_display_name(std::string display_name) {
+        std::lock_guard<std::mutex> lk(mu_);
+        model_display_name_ = std::move(display_name);
+    }
+
     void clear_slot(int slot_id) {
         std::lock_guard<std::mutex> lk(mu_);
         if (slot_id >= 0 && slot_id < max_slots_) {
@@ -718,6 +1103,7 @@ public:
     std::string format_status_json() const {
         double host_total_mib = 0.0, host_avail_mib = 0.0;
         if (!read_host_memory_mib(host_total_mib, host_avail_mib)) host_total_mib = host_avail_mib = 0.0;
+        const GpuMemoryInfo gpu_mem = sample_gpu_memory();
         const Snapshot s = snapshot(/*record_sample=*/true, /*with_history=*/true); // mu_ held only here
         double ttft_p50 = 0.0, ttft_p95 = 0.0;
         ttft_percentiles(s.recent_requests, ttft_p50, ttft_p95);
@@ -736,12 +1122,15 @@ public:
         json::Value root;
         root["version"] = json::Value{json::Value::String, false, 0, version_};
         root["model"] = json::Value{json::Value::String, false, 0, model_name_};
+        root["model_display_name"] = json::Value{json::Value::String, false, 0,
+            s.model_display_name.empty() ? model_name_ : s.model_display_name};
         root["backend"] = json::Value{json::Value::String, false, 0, backend_};
         root["uptime_s"] = json::Value{json::Value::Number, false, uptime_s};
         root["max_slots"] = json::Value{json::Value::Number, false, (double)max_slots_};
         root["max_seq_len"] = json::Value{json::Value::Number, false, (double)max_seq_len_};
         root["dflash2_enabled"] = json::Value{json::Value::Bool, dflash2_enabled_, 0};
         root["otlp_enabled"] = json::Value{json::Value::Bool, otlp_enabled_, 0};
+        root["vision_enabled"] = json::Value{json::Value::Bool, vision_enabled_.load(std::memory_order_relaxed), 0};
 
         root["requests"]["total"] = json::Value{json::Value::Number, false, (double)s.requests_total};
         root["requests"]["active"] = json::Value{json::Value::Number, false, (double)s.requests_active};
@@ -764,6 +1153,18 @@ public:
         root["host_memory"]["total_mib"] = json::Value{json::Value::Number, false, host_total_mib};
         root["host_memory"]["available_mib"] = json::Value{json::Value::Number, false, host_avail_mib};
 
+        constexpr double kMiB = 1024.0 * 1024.0;
+        root["gpu_memory"]["available"] = json::Value{json::Value::Bool, gpu_mem.available, 0};
+        root["gpu_memory"]["process_budget"] = json::Value{json::Value::Bool, gpu_mem.process_budget, 0};
+        root["gpu_memory"]["vram_used_bytes"] = json::Value{json::Value::Number, false, static_cast<double>(gpu_mem.vram_used_bytes)};
+        root["gpu_memory"]["vram_total_bytes"] = json::Value{json::Value::Number, false, static_cast<double>(gpu_mem.vram_total_bytes)};
+        root["gpu_memory"]["vram_used_mib"] = json::Value{json::Value::Number, false, static_cast<double>(gpu_mem.vram_used_bytes) / kMiB};
+        root["gpu_memory"]["vram_total_mib"] = json::Value{json::Value::Number, false, static_cast<double>(gpu_mem.vram_total_bytes) / kMiB};
+        root["gpu_memory"]["gtt_used_bytes"] = json::Value{json::Value::Number, false, static_cast<double>(gpu_mem.gtt_used_bytes)};
+        root["gpu_memory"]["gtt_total_bytes"] = json::Value{json::Value::Number, false, static_cast<double>(gpu_mem.gtt_total_bytes)};
+        root["gpu_memory"]["gtt_used_mib"] = json::Value{json::Value::Number, false, static_cast<double>(gpu_mem.gtt_used_bytes) / kMiB};
+        root["gpu_memory"]["gtt_total_mib"] = json::Value{json::Value::Number, false, static_cast<double>(gpu_mem.gtt_total_bytes) / kMiB};
+
         {
             const RuntimeProfile& p = s.profile;
             json::Value& rp = root["runtime_profile"];
@@ -781,6 +1182,7 @@ public:
             rp["vram_total_mib"] = n(p.vram_total_mib);
             rp["low_mem"] = b(p.low_mem);
             rp["hybrid_moe"] = b(p.hybrid_moe);
+            rp["unified_memory"] = b(p.unified_memory);
             rp["vram_expert_slots"] = n(p.vram_expert_slots);
             rp["total_experts"] = n(p.total_experts);
             rp["cal_h2d_ms"] = n(p.cal_h2d_ms);
@@ -817,6 +1219,31 @@ public:
             jc["metal_misses"] = json::Value{json::Value::Number, false, (double)cm.metal_misses};
             jc["metal_evictions"] = json::Value{json::Value::Number, false, (double)cm.metal_evictions};
             jc["nvme_bytes_read"] = json::Value{json::Value::Number, false, (double)cm.nvme_bytes_read};
+            jc["graph_replays"] = json::Value{json::Value::Number, false, (double)cm.graph_replays};
+            jc["graph_replays_suppressed"] = json::Value{json::Value::Number, false, (double)cm.graph_replays_suppressed};
+            jc["graph_segments_resumed"] = json::Value{json::Value::Number, false, (double)cm.graph_segments_resumed};
+            jc["graph_replay_layers"] = json::Value{json::Value::Number, false, (double)cm.graph_replay_layers};
+        }
+
+        {
+            const CacheStorageMetrics& cs = s.cache_storage;
+            json::Value& jcs = root["cache_storage"];
+            jcs["available"] = json::Value{json::Value::Bool, cs.available, 0};
+            jcs["rank_cache_dir"] = json::Value{json::Value::String, false, 0, cs.rank_cache_dir};
+            jcs["moe_nvme_dir"] = json::Value{json::Value::String, false, 0, cs.moe_nvme_dir};
+            jcs["wgrc_files"] = json::Value{json::Value::Number, false, (double)cs.wgrc_files};
+            jcs["wgrc_bytes"] = json::Value{json::Value::Number, false, (double)cs.wgrc_bytes};
+            jcs["wgcm_files"] = json::Value{json::Value::Number, false, (double)cs.wgcm_files};
+            jcs["wgcm_bytes"] = json::Value{json::Value::Number, false, (double)cs.wgcm_bytes};
+            jcs["total_bytes"] = json::Value{json::Value::Number, false, (double)cs.total_bytes};
+            jcs["disk_free_bytes"] = json::Value{json::Value::Number, false, (double)cs.disk_free_bytes};
+            jcs["last_reclaim_files"] = json::Value{json::Value::Number, false, (double)cs.last_reclaim_files};
+            jcs["last_reclaim_bytes"] = json::Value{json::Value::Number, false, (double)cs.last_reclaim_bytes};
+            jcs["last_reclaim_tmps"] = json::Value{json::Value::Number, false, (double)cs.last_reclaim_tmps};
+            jcs["last_reclaim_reason"] = json::Value{json::Value::String, false, 0, cs.last_reclaim_reason};
+            jcs["last_reclaim_ts_sec"] = json::Value{json::Value::Number, false, (double)cs.last_reclaim_ts_sec};
+            jcs["total_reclaimed_files"] = json::Value{json::Value::Number, false, (double)cs.total_reclaimed_files};
+            jcs["total_reclaimed_bytes"] = json::Value{json::Value::Number, false, (double)cs.total_reclaimed_bytes};
         }
 
         root["speculative"]["steps"] = json::Value{json::Value::Number, false, (double)s.spec_steps_total};
@@ -860,11 +1287,177 @@ public:
             sv["cached_tokens"] = json::Value{json::Value::Number, false, (double)sl.cached_tokens};
             sv["generated"] = json::Value{json::Value::Number, false, (double)sl.generated};
             sv["dflash2_active"] = json::Value{json::Value::Bool, sl.dflash2_active, 0};
+            sv["elastic_mode"] = json::Value{json::Value::String, false, 0, sl.elastic_mode.empty() ? std::string("off") : sl.elastic_mode};
+            sv["elastic_k"] = json::Value{json::Value::Number, false, (double)sl.elastic_k};
             sv["temperature"] = json::Value{json::Value::Number, false, (double)sl.temperature};
             sv["parse_mode"] = json::Value{json::Value::String, false, 0, sl.parse_mode};
             sv["tool_buf_bytes"] = json::Value{json::Value::Number, false, (double)sl.tool_buf_bytes};
             sv["recent_text"] = json::Value{json::Value::String, false, 0, sl.recent_text};
             root["slots"].arr.push_back(std::move(sv));
+        }
+
+        ExpertPoolStatusSnapshot ep_snap;
+        if (sample_expert_pool(ep_snap) && ep_snap.total_peers > 0) {
+            const uint64_t primary_used = gpu_mem.vram_used_bytes + gpu_mem.gtt_used_bytes;
+            const uint64_t primary_total = gpu_mem.vram_total_bytes + gpu_mem.gtt_total_bytes;
+            json::Value& jep = root["expert_pool"];
+            jep["split_mode"] = json::Value{json::Value::String, false, 0, "moe"};
+            json::Value& jt = jep["totals"];
+            jt["split_mode"] = json::Value{json::Value::String, false, 0, "moe"};
+            jt["online_peers"] = json::Value{json::Value::Number, false, static_cast<double>(ep_snap.online_peers)};
+            jt["degraded_peers"] = json::Value{json::Value::Number, false, static_cast<double>(ep_snap.degraded_peers)};
+            jt["offline_peers"] = json::Value{json::Value::Number, false, static_cast<double>(ep_snap.offline_peers)};
+            jt["total_peers"] = json::Value{json::Value::Number, false, static_cast<double>(ep_snap.total_peers)};
+            jt["cluster_gpu_mem_used_bytes"] = json::Value{json::Value::Number, false, static_cast<double>(primary_used + ep_snap.peers_gpu_mem_used_bytes)};
+            jt["cluster_gpu_mem_total_bytes"] = json::Value{json::Value::Number, false, static_cast<double>(primary_total + ep_snap.peers_gpu_mem_total_bytes)};
+            jt["cluster_bw_gbps"] = json::Value{json::Value::Number, false, ep_snap.cluster_bw_gbps};
+            jt["remote_hits"] = json::Value{json::Value::Number, false, static_cast<double>(ep_snap.remote_hits)};
+            jt["local_fallbacks"] = json::Value{json::Value::Number, false, static_cast<double>(ep_snap.local_fallbacks)};
+            jt["timeouts"] = json::Value{json::Value::Number, false, static_cast<double>(ep_snap.timeouts)};
+            jt["reconnects"] = json::Value{json::Value::Number, false, static_cast<double>(ep_snap.reconnects)};
+            jt["late_replies_dropped"] = json::Value{json::Value::Number, false, static_cast<double>(ep_snap.late_replies_dropped)};
+            jt["exposed_wait_ms_ema"] = json::Value{json::Value::Number, false, ep_snap.exposed_wait_ms_ema};
+            jt["wire_quant_mode"] = json::Value{json::Value::String, false, 0,
+                ep_snap.wire_quant_mode.empty() ? std::string("none") : ep_snap.wire_quant_mode};
+            jt["wire_bytes_raw"] = json::Value{json::Value::Number, false, static_cast<double>(ep_snap.wire_bytes_raw)};
+            jt["wire_bytes_sent"] = json::Value{json::Value::Number, false, static_cast<double>(ep_snap.wire_bytes_sent)};
+            jt["udp_fec_frames_sent"] = json::Value{json::Value::Number, false, static_cast<double>(ep_snap.udp_fec_frames_sent)};
+            jt["udp_fec_frames_recv"] = json::Value{json::Value::Number, false, static_cast<double>(ep_snap.udp_fec_frames_recv)};
+            jt["udp_fec_recoveries"] = json::Value{json::Value::Number, false, static_cast<double>(ep_snap.udp_fec_recoveries)};
+            jt["udp_fec_tcp_fallbacks"] = json::Value{json::Value::Number, false, static_cast<double>(ep_snap.udp_fec_tcp_fallbacks)};
+            jt["hedge_sends"] = json::Value{json::Value::Number, false, static_cast<double>(ep_snap.hedge_sends)};
+            jt["hedge_wins"] = json::Value{json::Value::Number, false, static_cast<double>(ep_snap.hedge_wins)};
+            jt["hedge_dedup_drops"] = json::Value{json::Value::Number, false, static_cast<double>(ep_snap.hedge_dedup_drops)};
+            jt["primary_rtt_ema_ms"] = json::Value{json::Value::Number, false,
+                std::isfinite(ep_snap.primary_rtt_ema_ms) ? ep_snap.primary_rtt_ema_ms : 0.0};
+            jt["hedge_rtt_ema_ms"] = json::Value{json::Value::Number, false,
+                std::isfinite(ep_snap.hedge_rtt_ema_ms) ? ep_snap.hedge_rtt_ema_ms : 0.0};
+
+            jep["nodes"].type = json::Value::Array;
+            {
+                json::Value pnode;
+                pnode["address"] = json::Value{json::Value::String, false, 0, "local"};
+                pnode["role"] = json::Value{json::Value::String, false, 0, "primary"};
+                pnode["backend"] = json::Value{json::Value::String, false, 0, backend_};
+                pnode["status"] = json::Value{json::Value::String, false, 0, "online"};
+                pnode["layer_start"] = json::Value{json::Value::Number, false, 0.0};
+                pnode["layer_end"] = json::Value{json::Value::Number, false, -1.0};
+                pnode["gpu_mem_used_bytes"] = json::Value{json::Value::Number, false, static_cast<double>(primary_used)};
+                pnode["gpu_mem_total_bytes"] = json::Value{json::Value::Number, false, static_cast<double>(primary_total)};
+                pnode["bw_gbps"] = json::Value{json::Value::Number, false, 0.0};
+                pnode["remote_hits"] = json::Value{json::Value::Number, false, 0.0};
+                pnode["local_fallbacks"] = json::Value{json::Value::Number, false, static_cast<double>(ep_snap.local_fallbacks)};
+                pnode["timeouts"] = json::Value{json::Value::Number, false, 0.0};
+                pnode["reconnects"] = json::Value{json::Value::Number, false, 0.0};
+                pnode["late_replies_dropped"] = json::Value{json::Value::Number, false, 0.0};
+                pnode["exposed_wait_ms_ema"] = json::Value{json::Value::Number, false, ep_snap.exposed_wait_ms_ema};
+                jep["nodes"].arr.push_back(std::move(pnode));
+            }
+            for (const auto& pn : ep_snap.peers) {
+                json::Value jn;
+                jn["address"] = json::Value{json::Value::String, false, 0, pn.address};
+                jn["role"] = json::Value{json::Value::String, false, 0, pn.role};
+                jn["backend"] = json::Value{json::Value::String, false, 0, pn.backend};
+                jn["status"] = json::Value{json::Value::String, false, 0, pn.status};
+                jn["layer_start"] = json::Value{json::Value::Number, false, static_cast<double>(pn.layer_start)};
+                jn["layer_end"] = json::Value{json::Value::Number, false, static_cast<double>(pn.layer_end)};
+                jn["gpu_mem_used_bytes"] = json::Value{json::Value::Number, false, static_cast<double>(pn.gpu_mem_used_bytes)};
+                jn["gpu_mem_total_bytes"] = json::Value{json::Value::Number, false, static_cast<double>(pn.gpu_mem_total_bytes)};
+                jn["bw_gbps"] = json::Value{json::Value::Number, false, pn.bw_gbps};
+                jn["remote_hits"] = json::Value{json::Value::Number, false, static_cast<double>(pn.remote_hits)};
+                jn["local_fallbacks"] = json::Value{json::Value::Number, false, static_cast<double>(pn.local_fallbacks)};
+                jn["timeouts"] = json::Value{json::Value::Number, false, static_cast<double>(pn.timeouts)};
+                jn["reconnects"] = json::Value{json::Value::Number, false, static_cast<double>(pn.reconnects)};
+                jn["late_replies_dropped"] = json::Value{json::Value::Number, false, static_cast<double>(pn.late_replies_dropped)};
+                jn["exposed_wait_ms_ema"] = json::Value{json::Value::Number, false, pn.exposed_wait_ms_ema};
+                jep["nodes"].arr.push_back(std::move(jn));
+            }
+        }
+
+        PipelineParallelStatusSnapshot pp_snap;
+        if (sample_pipeline_parallel(pp_snap) && pp_snap.stage_count > 0) {
+            const uint64_t local_gpu_used = gpu_mem.vram_used_bytes + gpu_mem.gtt_used_bytes;
+            const uint64_t local_gpu_total = gpu_mem.vram_total_bytes + gpu_mem.gtt_total_bytes;
+            const bool have_live_local_gpu = gpu_mem.available && local_gpu_total > 0u;
+            const std::string mode = pp_snap.split_mode.empty() ? std::string("dense") : pp_snap.split_mode;
+            json::Value& jpp = root["pipeline_parallel"];
+            jpp["split_mode"] = json::Value{json::Value::String, false, 0, mode};
+            json::Value& jt = jpp["totals"];
+            jt["split_mode"] = json::Value{json::Value::String, false, 0, mode};
+            jt["stage_count"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.stage_count)};
+            jt["ready_stages"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.ready_stages)};
+            jt["fallback_stages"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.fallback_stages)};
+            jt["total_layers"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.total_layers)};
+            jt["total_handoffs"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.total_handoffs)};
+            jt["activations_sent"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.activations_sent)};
+            jt["activations_recv"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.activations_recv)};
+            jt["total_bytes_tx"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.total_bytes_tx)};
+            jt["total_bytes_rx"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.total_bytes_rx)};
+            jt["total_fallbacks"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.total_fallbacks)};
+            jt["stage_rtt_ema_ms"] = json::Value{json::Value::Number, false,
+                std::isfinite(pp_snap.stage_rtt_ema_ms) ? pp_snap.stage_rtt_ema_ms : 0.0};
+            jt["pp_spec_rounds"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.pp_spec_rounds)};
+            jt["pp_spec_drafted"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.pp_spec_drafted)};
+            jt["pp_spec_accepted"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.pp_spec_accepted)};
+            jt["pp_spec_rtt_amortization"] = json::Value{json::Value::Number, false,
+                std::isfinite(pp_snap.pp_spec_rtt_amortization) ? pp_snap.pp_spec_rtt_amortization : 0.0};
+            jt["pp_microbatch_steps"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.pp_microbatch_steps)};
+            jt["pp_microbatch_overlap_ms"] = json::Value{json::Value::Number, false,
+                std::isfinite(pp_snap.pp_microbatch_overlap_ms) ? pp_snap.pp_microbatch_overlap_ms : 0.0};
+            jt["wire_quant_mode"] = json::Value{json::Value::String, false, 0,
+                pp_snap.wire_quant_mode.empty() ? std::string("none") : pp_snap.wire_quant_mode};
+            jt["wire_bytes_raw"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.wire_bytes_raw)};
+            jt["wire_bytes_sent"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.wire_bytes_sent)};
+            jt["hedge_sends"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.hedge_sends)};
+            jt["hedge_wins"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.hedge_wins)};
+            jt["hedge_dedup_drops"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.hedge_dedup_drops)};
+            jt["primary_rtt_ema_ms"] = json::Value{json::Value::Number, false,
+                std::isfinite(pp_snap.primary_rtt_ema_ms) ? pp_snap.primary_rtt_ema_ms : 0.0};
+            jt["hedge_rtt_ema_ms"] = json::Value{json::Value::Number, false,
+                std::isfinite(pp_snap.hedge_rtt_ema_ms) ? pp_snap.hedge_rtt_ema_ms : 0.0};
+            jt["udp_fec_frames_sent"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.udp_fec_frames_sent)};
+            jt["udp_fec_frames_recv"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.udp_fec_frames_recv)};
+            jt["udp_fec_recoveries"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.udp_fec_recoveries)};
+            jt["udp_fec_tcp_fallbacks"] = json::Value{json::Value::Number, false, static_cast<double>(pp_snap.udp_fec_tcp_fallbacks)};
+
+            uint64_t cluster_gpu_used = 0u;
+            uint64_t cluster_gpu_total = 0u;
+            jpp["nodes"].type = json::Value::Array;
+            for (const auto& sn : pp_snap.nodes) {
+                const bool use_live_local = (sn.endpoint == "local") && have_live_local_gpu &&
+                    (sn.tp_size <= 1u || sn.gpu_mem_total_bytes == 0u || local_gpu_total >= sn.gpu_mem_total_bytes);
+                const uint64_t node_used = use_live_local ? local_gpu_used : sn.gpu_mem_used_bytes;
+                const uint64_t node_total = use_live_local ? local_gpu_total : sn.gpu_mem_total_bytes;
+                if (sn.status == "READY") {
+                    cluster_gpu_used += node_used;
+                    cluster_gpu_total += node_total;
+                }
+                json::Value jn;
+                jn["stage"] = json::Value{json::Value::Number, false, static_cast<double>(sn.rank)};
+                jn["rank"] = json::Value{json::Value::Number, false, static_cast<double>(sn.rank)};
+                jn["role"] = json::Value{json::Value::String, false, 0, sn.role};
+                jn["endpoint"] = json::Value{json::Value::String, false, 0, sn.endpoint};
+                jn["backend"] = json::Value{json::Value::String, false, 0, sn.backend};
+                jn["layer_start"] = json::Value{json::Value::Number, false, static_cast<double>(sn.layer_start)};
+                jn["layer_end"] = json::Value{json::Value::Number, false, static_cast<double>(sn.layer_end)};
+                jn["layer_count"] = json::Value{json::Value::Number, false, static_cast<double>(sn.layer_count)};
+                jn["status"] = json::Value{json::Value::String, false, 0, sn.status};
+                jn["gpu_mem_used_bytes"] = json::Value{json::Value::Number, false, static_cast<double>(node_used)};
+                jn["gpu_mem_total_bytes"] = json::Value{json::Value::Number, false, static_cast<double>(node_total)};
+                jn["handoffs"] = json::Value{json::Value::Number, false, static_cast<double>(sn.handoffs)};
+                jn["bytes_tx"] = json::Value{json::Value::Number, false, static_cast<double>(sn.bytes_tx)};
+                jn["bytes_rx"] = json::Value{json::Value::Number, false, static_cast<double>(sn.bytes_rx)};
+                jn["rtt_ema_ms"] = json::Value{json::Value::Number, false,
+                    std::isfinite(sn.rtt_ema_ms) ? sn.rtt_ema_ms : 0.0};
+                jn["fallbacks"] = json::Value{json::Value::Number, false, static_cast<double>(sn.fallbacks)};
+                jpp["nodes"].arr.push_back(std::move(jn));
+            }
+            if (pp_snap.nodes.empty()) {
+                cluster_gpu_used = pp_snap.cluster_gpu_mem_used_bytes;
+                cluster_gpu_total = pp_snap.cluster_gpu_mem_total_bytes;
+            }
+            jt["cluster_gpu_mem_used_bytes"] = json::Value{json::Value::Number, false, static_cast<double>(cluster_gpu_used)};
+            jt["cluster_gpu_mem_total_bytes"] = json::Value{json::Value::Number, false, static_cast<double>(cluster_gpu_total)};
         }
         return json::dump(root);
     }
@@ -872,6 +1465,7 @@ public:
     std::string format_prometheus() const {
         double host_total_mib = 0.0, host_avail_mib = 0.0;
         if (!read_host_memory_mib(host_total_mib, host_avail_mib)) host_total_mib = host_avail_mib = 0.0;
+        const GpuMemoryInfo gpu_mem = sample_gpu_memory();
         const Snapshot s = snapshot(/*record_sample=*/false, /*with_history=*/false); // mu_ held only here
         double ttft_p50 = 0.0, ttft_p95 = 0.0;
         ttft_percentiles(s.recent_requests, ttft_p50, ttft_p95);
@@ -974,8 +1568,15 @@ public:
         gauge("warpgrid_calibration_cpu_m1_ms", "Startup CPU MoE expert time at M=1 (ms).", p.cal_cpu_m1_ms);
         gauge("warpgrid_calibration_cpu_m4_ms", "Startup CPU MoE expert time at M=4 (ms).", p.cal_cpu_m4_ms);
         gauge("warpgrid_vram_expert_slots", "Hybrid MoE VRAM hot-pool expert slots.", (double)p.vram_expert_slots);
+        gauge("warpgrid_unified_memory", "1 when the CUDA GPU is integrated and shares system memory with the CPU.", p.unified_memory ? 1.0 : 0.0);
         gauge("warpgrid_host_mem_available_bytes", "Host MemAvailable in bytes.", host_avail_mib * 1024.0 * 1024.0);
         gauge("warpgrid_host_mem_total_bytes", "Host MemTotal in bytes.", host_total_mib * 1024.0 * 1024.0);
+        gauge("warpgrid_gpu_mem_used_bytes", "GPU VRAM used in bytes.", static_cast<double>(gpu_mem.vram_used_bytes));
+        gauge("warpgrid_gpu_mem_total_bytes", "GPU VRAM total in bytes.", static_cast<double>(gpu_mem.vram_total_bytes));
+        if (gpu_mem.gtt_total_bytes > 0) {
+            gauge("warpgrid_gpu_gtt_used_bytes", "GPU UMA GTT used in bytes.", static_cast<double>(gpu_mem.gtt_used_bytes));
+            gauge("warpgrid_gpu_gtt_total_bytes", "GPU UMA GTT total in bytes.", static_cast<double>(gpu_mem.gtt_total_bytes));
+        }
         auto counter = [&o](const char* name, const char* help, uint64_t v) {
             o << "# HELP " << name << " " << help << "\n"
               << "# TYPE " << name << " counter\n"
@@ -992,6 +1593,40 @@ public:
         counter("warpgrid_cold_moe_metal_misses_total", "Cold-MoE Metal expert pool misses.", cm.metal_misses);
         counter("warpgrid_cold_moe_metal_evictions_total", "Cold-MoE Metal expert pool evictions.", cm.metal_evictions);
         counter("warpgrid_cold_moe_nvme_bytes_read_total", "Cold-MoE NVMe expert bytes read from storage.", cm.nvme_bytes_read);
+        counter("warpgrid_cold_moe_graph_replays_total", "Cold-MoE CUDA Graph forward replays triggered by uncached cold misses.", cm.graph_replays);
+        counter("warpgrid_cold_moe_graph_replays_suppressed_total", "Cold-MoE CUDA Graph forward steps hitting dynamic VRAM cache with zero replay.", cm.graph_replays_suppressed);
+        counter("warpgrid_cold_moe_graph_segments_resumed_total", "Cold-MoE CUDA Graph segments resumed after eager replay of a missed segment.", cm.graph_segments_resumed);
+        counter("warpgrid_cold_moe_graph_replay_layers_total", "Cold-MoE transformer layers executed eagerly during segmented graph replay.", cm.graph_replay_layers);
+        PipelineParallelStatusSnapshot pp_snap;
+        const bool has_pp = sample_pipeline_parallel(pp_snap);
+        ExpertPoolStatusSnapshot ep_snap;
+        const bool has_ep = sample_expert_pool(ep_snap);
+        auto wire_quant_code = [](const std::string& m) -> double {
+            if (m == "int8") return 1.0;
+            if (m == "fp8") return 2.0;
+            return 0.0;
+        };
+        double wl_wire_quant_mode = 0.0;
+        if (has_pp && !pp_snap.wire_quant_mode.empty() && pp_snap.wire_quant_mode != "none") {
+            wl_wire_quant_mode = wire_quant_code(pp_snap.wire_quant_mode);
+        } else if (has_ep && !ep_snap.wire_quant_mode.empty() && ep_snap.wire_quant_mode != "none") {
+            wl_wire_quant_mode = wire_quant_code(ep_snap.wire_quant_mode);
+        }
+        const uint64_t wl_wire_raw =
+            (has_pp ? pp_snap.wire_bytes_raw : 0ull) + (has_ep ? ep_snap.wire_bytes_raw : 0ull);
+        const uint64_t wl_wire_sent =
+            (has_pp ? pp_snap.wire_bytes_sent : 0ull) + (has_ep ? ep_snap.wire_bytes_sent : 0ull);
+        const uint64_t wl_hedge_wins =
+            (has_pp ? pp_snap.hedge_wins : 0ull) + (has_ep ? ep_snap.hedge_wins : 0ull);
+        const uint64_t wl_udp_fec_recovered =
+            (has_pp ? pp_snap.udp_fec_recoveries : 0ull) + (has_ep ? ep_snap.udp_fec_recoveries : 0ull);
+        const double wl_spec_rtt_amort = has_pp ? pp_snap.pp_spec_rtt_amortization : 0.0;
+        gauge("warpgrid_warplink_wire_quant_mode", "Active WarpLink activation wire quantization mode (0=none, 1=int8, 2=fp8).", wl_wire_quant_mode);
+        counter("warpgrid_warplink_wire_bytes_raw_total", "Total raw pre-quantization WarpLink activation bytes.", wl_wire_raw);
+        counter("warpgrid_warplink_wire_bytes_sent_total", "Total wire-transmitted WarpLink activation bytes.", wl_wire_sent);
+        counter("warpgrid_warplink_hedge_wins_total", "Total WarpLink multi-path hedge race wins.", wl_hedge_wins);
+        counter("warpgrid_warplink_udp_fec_recovered_total", "Total WarpLink UDP XOR-FEC packet recoveries.", wl_udp_fec_recovered);
+        gauge("warpgrid_warplink_spec_rtt_amortization", "WarpLink speculative batching RTT amortization factor.", wl_spec_rtt_amort);
         if (s.profile_set) {
             o << "# HELP warpgrid_runtime_info Static runtime profile (labels only).\n"
               << "# TYPE warpgrid_runtime_info gauge\n"

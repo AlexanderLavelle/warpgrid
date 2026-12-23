@@ -6,6 +6,7 @@
 #endif
 #include <dispatch/dispatch.h>
 #include "models/inkling/metal/model.hpp"
+#include "dflash2/config.hpp"
 #include "metal/metal_smallbox.hpp"
 #include "telemetry.hpp"
 #include "prefix_cache.hpp"
@@ -614,6 +615,7 @@ struct Inkling2Model::Impl {
     int df2_mask_id = 200056;
     int df2_group_size = 16;
     int df2_sel_rank = 256;
+    std::vector<float> df2_sel_pv;
     int df2_vocab_unpadded = 200058;
     int df2_hot_vocab_size = 0;
     std::vector<int32_t> df2_hot_map;
@@ -4809,7 +4811,11 @@ struct Inkling2Model::Impl {
         df2_proj_out = alloc_shared((size_t)df2_block * df2_hidden * 2);
         df2_mlp_g = alloc_shared((size_t)df2_block * df2_inter * 2);
         df2_mlp_u = alloc_shared((size_t)df2_block * df2_inter * 2);
-        df2_h_sel = alloc_shared((size_t)df2_block * df2_sel_rank * 2);
+        if (df2_sel_rank <= 0) {
+            throw std::runtime_error("DFlash2 invalid df2_sel_rank");
+        }
+        df2_h_sel = alloc_shared((size_t)df2_block * (size_t)df2_sel_rank * 2);
+        df2_sel_pv.resize(static_cast<size_t>(df2_sel_rank));
         df2_top_v = alloc_shared((size_t)df2_block * 16 * sizeof(float));
         df2_top_i = alloc_shared((size_t)df2_block * 16 * sizeof(int32_t));
         df2_part_v = alloc_shared((size_t)df2_block * 32 * 16 * sizeof(float));
@@ -4905,7 +4911,8 @@ struct Inkling2Model::Impl {
         commit_async(cb);
     }
 
-    void run_dflash2_draft(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id) {
+    void run_dflash2_draft(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id,
+                           const DFlash2SelectParams* sel_params = nullptr, DraftTokenDist* h_out_q = nullptr) {
         int nd = std::max(1, std::min(df2_block - 1, num_draft));
         uint32_t B = (uint32_t)(nd + 1);
         uint32_t D = (uint32_t)df2_hidden;
@@ -5080,34 +5087,15 @@ struct Inkling2Model::Impl {
         const uint16_t* pred_cb = static_cast<const uint16_t*>(df2_sel_pred_cb.contents);
         const uint16_t* succ_cb = static_cast<const uint16_t*>(df2_sel_succ_cb.contents);
 
-        int32_t pred = anchor_tok;
-        float pv[256];
-        for (int pos = 0; pos < nd; ++pos) {
-            const uint16_t* pr = pred_cb + (size_t)pred * df2_sel_rank;
-            const uint16_t* hr = h_sel + (size_t)pos * df2_sel_rank;
-            for (int r = 0; r < df2_sel_rank; ++r) {
-                pv[r] = bf16_bits_to_f32(pr[r]) * bf16_bits_to_f32(hr[r]);
-            }
-            float best_s = -1e30f;
-            int32_t first_idx = top_i[pos * 16];
-            int32_t best_tok = (df2_hot_vocab_size > 0) ? df2_hot_map[first_idx] : first_idx;
-            for (int k = 0; k < 16; ++k) {
-                int32_t raw_id = top_i[pos * 16 + k];
-                int32_t cid = (df2_hot_vocab_size > 0) ? df2_hot_map[raw_id] : raw_id;
-                const uint16_t* sr = succ_cb + (size_t)cid * df2_sel_rank;
-                float corr = 0.0f;
-                for (int r = 0; r < df2_sel_rank; ++r) {
-                    corr += pv[r] * bf16_bits_to_f32(sr[r]);
-                }
-                float sc = top_v[pos * 16 + k] + corr;
-                if (sc > best_s) {
-                    best_s = sc;
-                    best_tok = cid;
-                }
-            }
-            h_out_drafts[pos] = best_tok;
-            pred = best_tok;
+        if (df2_sel_rank <= 0) {
+            throw std::runtime_error("draft_tokens: invalid df2_sel_rank");
         }
+        dflash2_select_path_hot_host(
+            anchor_tok, top_v, top_i,
+            df2_hot_vocab_size > 0 ? df2_hot_map.data() : nullptr, df2_hot_vocab_size,
+            h_sel, pred_cb, succ_cb,
+            nd, num_draft, df2_sel_rank, 16,
+            h_out_drafts, h_out_q, &df2_sel_pv, sel_params);
     }
 };
 
@@ -6002,13 +5990,18 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         if (!dflash2_dir.empty()) {
             if (draft_k <= 0) draft_k = 7;
             impl_->load_dflash2(dflash2_dir, cfg, max_batch_tokens, n_ds_slots, model_dir + "/tokenizer.json");
+            if (draft_k > impl_->df2_block - 1) draft_k = std::max(1, impl_->df2_block - 1);
         } else if (draft_k > 0) {
             impl_->load_dspark(model_dir, cfg, max_seq_len, max_batch_tokens, draft_vocab_file, n_ds_slots);
         }
         impl_->unembed_w = nil;
         st.advise_dontneed();
 
-        if (!ssd_cache_dir.empty()) {
+        const double eff_hicache_ram_gb = resolve_hicache_ram_gb_from_env(hicache_ram_gb, nullptr);
+        if (eff_hicache_ram_gb > 0.0) {
+            fprintf(stderr, "[warpgrid-metal] HiCache Tier-2 Host RAM bypassed on Apple Silicon UMA (zero-copy unified memory); Tier-3 NVMe SSD (--ssd-cache) remains active\n");
+        }
+        if (hicache_should_use_tier3_ssd(ssd_cache_dir, num_snapshots > 0, tp_size)) {
             const uint64_t ssd_fp = (impl_->cold_freq_fingerprint != 0u)
                 ? impl_->cold_freq_fingerprint
                 : compute_model_fingerprint(model_dir);
@@ -6880,19 +6873,20 @@ int Inkling2Model::max_dspark_slots() const {
 }
 
 void Inkling2Model::draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id,
-                                 const DFlash2SelectParams*, DraftTokenDist* h_out_q) {
+                                 const DFlash2SelectParams* sel_params, DraftTokenDist* h_out_q) {
+    if (num_draft <= 0) return;
     @autoreleasepool {
         if (impl_->df2_loaded) {
-            impl_->run_dflash2_draft(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id);
+            impl_->run_dflash2_draft(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id, sel_params, h_out_q);
         } else {
             impl_->run_dspark_draft(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id);
-        }
-        if (h_out_q) {
-            for (int i = 0; i < num_draft; ++i) {
-                h_out_q[i].count = 1;
-                h_out_q[i].probs[0] = 1.0f;
-                h_out_q[i].ids[0] = h_out_drafts[i];
-                h_out_q[i].pre_conf = 1.0f;
+            if (h_out_q) {
+                for (int i = 0; i < num_draft; ++i) {
+                    h_out_q[i].count = 1;
+                    h_out_q[i].probs[0] = 1.0f;
+                    h_out_q[i].ids[0] = h_out_drafts[i];
+                    h_out_q[i].pre_conf = 1.0f;
+                }
             }
         }
     }
@@ -7219,6 +7213,47 @@ void Inkling2Model::prepare_slot_vision(
         }
         impl_->slot_vis_count[slot_id] = total_vis;
     }
+}
+
+void Inkling2Model::fill_runtime_profile(RuntimeProfile& p) const {
+    if (impl_->device) {
+        p.gpu_name = [impl_->device.name UTF8String];
+        p.vram_total_mib = static_cast<double>(impl_->device.recommendedMaxWorkingSetSize) / (1024.0 * 1024.0);
+    }
+    p.unified_memory = true;
+    p.low_mem = impl_->gpu_low_mem;
+    p.hybrid_moe = impl_->cold_pool_slots > 0;
+    p.kv_format = kv_int4 ? "INT4+BMS" : "FP8";
+    p.prefix_snapshots = num_snapshots;
+    p.ssd_cache_enabled = ssd_cache.enabled();
+    p.ssd_cache_dirs = ssd_cache.enabled() ? static_cast<int>(ssd_cache.dirs().size()) : 0;
+}
+
+namespace {
+bool query_metal_gpu_memory_info(GpuMemoryInfo& out) {
+    out = GpuMemoryInfo{};
+    @autoreleasepool {
+        static id<MTLDevice> s_dev = nil;
+        static std::once_flag s_once;
+        std::call_once(s_once, []() { s_dev = MTLCreateSystemDefaultDevice(); });
+        if (!s_dev) return false;
+        const uint64_t total = static_cast<uint64_t>([s_dev recommendedMaxWorkingSetSize]);
+        if (total == 0) return false;
+        const uint64_t used = static_cast<uint64_t>([s_dev currentAllocatedSize]);
+        out.available = true;
+        out.process_budget = true;
+        out.vram_used_bytes = used;
+        out.vram_total_bytes = total;
+        return true;
+    }
+}
+
+struct MetalGpuMemoryRegistrar {
+    MetalGpuMemoryRegistrar() {
+        set_gpu_memory_query_provider(&query_metal_gpu_memory_info);
+    }
+};
+static const MetalGpuMemoryRegistrar g_metal_gpu_mem_registrar{};
 }
 
 }

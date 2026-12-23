@@ -39,7 +39,7 @@ Concurrency ladder: `c=1`, `c=8`, `c=32`, `c=64`. Each box runs the steps that f
 | Apple Mac Studio M4 Max 128 GB | Desktop and workstation boxes | 128 GB | 100 GB | not measured | not yet measured | — |
 | Apple Mac Studio M3 Ultra 512 GB | Desktop and workstation boxes | 512 GB | 384 GB | not measured | not yet measured | — |
 | NVIDIA DGX Spark (GB10) 128 GB | Desktop and workstation boxes | 121.69 GB | 105 GB | 222.3 GB/s | measured | v0.7.5 |
-| Beelink AMD Ryzen AI Max+ 395 128 GB | Desktop and workstation boxes | 128 GB | 96 GB | not measured | not yet measured | — |
+| Beelink AMD Ryzen AI Max+ 395 128 GB | Desktop and workstation boxes | 128 GB | 96 GB | not measured | measured | v0.9.3 |
 | 2x NVIDIA DGX Spark (TP=2, RoCE) | Desktop clusters (multi-node) | 2× 121.69 GB | 210 GB | not measured | measured | v0.7.5 |
 | 2x Apple Mac Studio M3 Ultra 512 GB (Thunderbolt 5) | Desktop clusters (multi-node) | 2× 512 GB | 768 GB | not measured | planned | — |
 | 2x Beelink AMD Ryzen AI Max+ 395 128 GB | Desktop clusters (multi-node) | 2× 128 GB | 192 GB | not measured | planned | — |
@@ -435,11 +435,22 @@ Fits: one server at 4,096 tokens for `prose`, `code`, up to 305 concurrent (ladd
 
 AMD Ryzen AI Max+ 395 (gfx1151) · ROCm · 128 GB · 96 GB usable · bandwidth not measured
 
-Not yet measured.
-
 #### Qwen4-35B-A3B NVFP4 (`qwen4-35b-a3b-nvfp4`)
 
 Fits: one server at 4,096 tokens for `prose`, `code`, up to 378 concurrent (ladder c=1, 8, 32, 64).
+
+Legacy figures `v0.9.3` (commit `7abf697`, hand-measured 2026-12-18; source: Strix Halo gfx1151 Wave-1 & Wave-2 live ROCm 7.2.4 benchmarks (PR #177 + PR #178)):
+
+| Mode | Workload | Method | c | Shape | Decode (tok/s) | Prefill (tok/s) | SSE Wall (tok/s) | Load (s) |
+|---|---|---|---:|---|---:|---:|---:|---:|
+| fast-fp8+dflash2 | prose | cli | 1 | output_tokens=256, prompt_tokens=~64 | 67.4 | — | — | — |
+| fast-fp8+dflash2 | prose | sse | 1 | output_tokens=256, prompt_tokens=~64 | 68.2 | — | — | 15.17 |
+| fast-fp8+dflash2 | code | sse | 1 | output_tokens=256, prompt_tokens=64 / 37,079 | 73.0 | 1,317.0 | — | — |
+| fast-fp8+dflash2 | code | sse | 4 | output_tokens=256, prompt_tokens=~64 | — | — | 84.2 | — |
+
+> - Beelink AMD Ryzen AI Max+ 395 (Radeon 8060S, gfx1151, 96 GiB UMA VRAM), ROCm 7.2.4, MAX_SEQ_LEN=262144, MAX_SLOTS=4, --fast-fp8 --draft-k 3 --spec-ngram (Hybrid N-gram + DFlash2).
+> - Default lossless BF16 KV: 68.2 tok/s prose (temp=0.0), 73.0 tok/s code (temp=0.0), 64.65 tok/s code (temp=1.0 sampled), 87.95 tok/s warmup QA, 84.23 tok/s c=4 aggregate, 65.09 tok/s decode + 1,317 tok/s prefill at 37K context (48.40 tok/s / 387 ms TTFT cached at temp=1.0), 15.17 s cold load.
+> - Opt-in FP8 E4M3 KV (--kv-dtype fp8): 100.52 tok/s warmup QA, 76.08 tok/s code (temp=0.0), 65.54 tok/s code (temp=1.0 sampled), 81.19 tok/s c=4 aggregate, 1.91x RadixPrefixCache capacity (12,157 vs 6,355 blocks in 8 GiB).
 
 #### Inkling-2-Mini NVFP4 (`inkling-2-mini-nvfp4`)
 
@@ -575,6 +586,253 @@ Fits: one server at 4,096 tokens for `prose`, `code`, up to 927 concurrent (ladd
 Latest suite result per box for the `prose` workload, `sse` method and each build's first mode; cells are Pure Decode (tok/s) at each concurrency.
 
 No suite results yet.
+
+## v0.10.3 Highlights
+
+`v0.10.3` unifies the `DFlash2` speculative drafting engine into `src/dflash2/` across CUDA, ROCm, and Metal (`#207`, `#214`), eliminates **DeepSeek-V4.1-Flash 393K** mid-stream and tool-call stutters while fixing sampled `top_k` and short/medium EXL3 prefill (`#212`, `#213`), accelerates **Metal 4.0** cross-slot prefix caching and multi-slot batching (`#209`, `#210`), hill-climbs **ROCm `gfx1151` NemoChonk `c>1`** batched decode (`#211`), and adds **12 new `v0.10.x` launch recipes** (`#208`).
+
+> **Benchmark Transparency & Methodology:** Every table below separates **lossless `k=0` no-spec baselines** from **speculative (`MTP` / `DSpark` / `--dflash2`)** and **opt-in lossy (`--fast-fp8`)** runs, discloses exact CLI flags and sampling settings, and distinguishes configured `--max-seq-len` from active measured context. See [bench/README.md](bench/README.md) for benchmark harness details.
+
+### Shared `src/dflash2/` Engine & TP=2 / Tap Fixes (`#207`, `#214`)
+
+- **Shared Engine (`#207`, `#214`):** Unified `src/dflash2/` across CUDA, ROCm, and Metal (`-4,181` lines removed), fixed the `TP=2` local-NVMe sync deadlock, removed spurious RMSNorm on raw `block_readout` taps across CUDA, Metal, and ROCm, and bumped `kCacheMagic` to `NCHKRC04`.
+
+### DeepSeek-V4.1-Flash `393K` Stutter Elimination, Sampled `top_k` & Short/Medium EXL3 Prefill (`#212`, `#213`)
+
+- **Zero-Stutter 393K Runtime (`#212`):** HTTP/SSE `TCP_NODELAY`, lock-free `DeepSeekSsdSlotCache::entry_count()` + out-of-lock file unlinks, 16 MiB pinned host staging + contiguous block-run coalescing in `ds_slot_state_io.cuh`, in-place DSpark resume on prefix-cached turns, and incremental `NgramSuffixDrafter::sync_history()`.
+- **Sampled `top_k` & EXL3 Prefill Dead-Zone Fixes (`#213`):** End-to-end `top_k` plumbing + exact bounded per-shard Top-`K` (`1 <= top_k <= 64`, `0%` full-vocab D2H fallback) + `WARPGRID_DRAFT_Q4` on sampled draft + 3 EXL3 prefill dead-zone fixes (`big_rdma T>=32`, `FP8 MoE T>=64`, `M=128` dense occupancy).
+- **Live `2× DGX Spark TP=2` Verified** (`DeepSeek-V4.1-Flash-1214-REAP256-7dom-EXL3-3.07bpw`, `--max-seq-len 393216`, `--draft-k 5`, `--ssd-cache` active):
+
+| Workload / Metric | Measured Result | Notes |
+|---|---|---|
+| **393K Context Cold Prefill** | **`3,787 tok/s`** (`4,080 tok/s` at 133K) | Full 393K window |
+| **393K Cached TTFT** | **`688.3 ms`** | `99.99%` prefix cache hit |
+| **393K Decode (`--draft-k 5`)** | **`44.70 tok/s`** sampled (`t=1.0, k=20`) / **`45.55 tok/s`** greedy | `0` overflow fallbacks |
+| **393K SSE Inter-Token Gap** | **`p50 / p95 / p99 / max = 0.02 / 52.42 / 57.81 / 68.20 ms`** | Zero mid-stream or tool-call stutters |
+| **393K SSD Spill Export** | **`180.7 ms`** (`753.6 MiB`, **`4.17 GB/s`**) | 16 MiB pinned staging + coalesced runs |
+| **Short/Medium Prefill (`c=1` / `c=2`)** | `~pp128 (204 tok)`: **`489.6 / 535.2`** · `~pp512`: **`1,078.5 / 1,255.9`** · `~pp2048`: **`1,724.0 / 1,833.3 tok/s`** | EXL3 prefill dead-zone fixes |
+| **Short-Ctx Sampled Decode (`t=1.0, k=20`)** | Code **`74.49 tok/s`** · Math **`61.05 tok/s`** · Reasoning **`60.94 tok/s`** | Exact bounded Top-`K`, `0` overflow fallbacks |
+
+### Apple Silicon Metal 4.0, Multi-Slot Batching & ROCm `gfx1151` Batched Decode (`#208`, `#209`, `#210`, `#211`)
+
+- **NemoChonk-Nano Metal 4.0 Prefix Cache & Small-Batch MoE (`#209`):** Cross-slot `RadixPrefixCache` boundary snapshots + register-tiled small-batch grouped MXFP4 MoE cut shared 5,335-tok coding prompt TTFT from `10.1–28.4s` to **`90–406 ms` (`51×–300×`)** and lift `c=4` from `~50` to **`115.6 tok/s` (`2.3×`)** with `spec=df2` preserved.
+- **Multi-Slot Scheduler Fix (`#210`):** `effective_batch_draft_k` now requires `batch_size == 1`, fixing serialized speculative decode at `c>=2` (lifting Muse-Glimmer `c=4` from `~20` to **`56 tok/s`**) plus `/status` `dflash2_active` fix.
+- **AMD Strix Halo (`gfx1151`, ROCm 7.2) NemoChonk `c>1` Batched Decode (`#211`):** Wave32 RPB batched `T=1..8` + compact active-expert grouped MXFP4 MoE (`244–264 GB/s`): lossless `c=4` **`63.97 tok/s`**, `c=8` **`88.51 tok/s`**; opt-in `--fast-fp8` `c=1` `35.61`, `c=4` **`83.19`**, `c=8` **`109.54 tok/s`**; DFlash2 **`+8.6–13.5%`**.
+- **12 New `v0.10.x` Launch Recipes (`#208`):** `recipes/nemochonk/`, `recipes/muse-glimmer/`, `recipes/qwen4/fp8-*`, and updated [RECIPES.md](RECIPES.md) with official model sampling defaults (`temp=1.0`, `263K` ctx, `DRAFT_K=0` no-spec toggle).
+
+## v0.10.2 Highlights
+
+`v0.10.2` delivers full **CUDA half-bit EXL3 (`1.5–8.0 bpw`)**, worker-thread exception safety, and a **`3.49×` faster `650K–1M` DeepSeek CSA2 indexer** (`#203`); **Blackwell `sm_121a` native `cublasLt` NVFP4 Tensor Core prefill (`3.0–4.4×`) and DFlash2 verify CUDA graphs** for `Muse-Glimmer-1.5-30B-NVFP4` (`#204`); and **native EXL3 (`1.5–8.0 bpw`) support for NemoChonk on Apple Silicon Metal 4.0 and AMD ROCm `gfx1151`** (`#205`).
+
+> **Benchmark Transparency & Methodology:** Every table below separates **lossless `k=0` no-spec baselines** from **speculative (`--dflash2`)** runs and **microbenchmarks** from **live multi-turn sessions**, discloses exact CLI flags and sampling settings, distinguishes configured `--max-seq-len` from measured active context, and notes quality check scope (`TEB --short`, no observed degradation). Cold-MoE streams cold experts from NVMe on demand with zero experts dropped. See [bench/README.md](bench/README.md) for benchmark harness details.
+
+### CUDA Half-Bit EXL3 (`1.5–8.0 bpw`), Exception Safety & `650K–1M` DeepSeek CSA2 Indexer (`#203`)
+
+- **Full `bits_x2` (`3..16`, `1.5–8.0 bpw`, including `shape[2]=40 → 2.5 bpw`)** across all CUDA EXL3 kernels and DeepSeek / NemoChonk / Ergo loaders with automatic rank-cache invalidation, enabling reuse of existing mixed-bit EXL3 checkpoints.
+- **Worker-Thread Exception Safety:** `ink::run_parallel_workers` captures `std::exception_ptr` across `std::thread` expert-loading workers and rethrows cleanly on the main thread with tensor name and shape.
+- **DeepSeek CSA2 Indexer Decode (`sm_121a` microbenchmark, `--max-seq-len 1048576`, 27 layers, `cp.async` double-buffered scoring + CUDA-graph-safe multi-CTA parallel radix-12 top-k):**
+
+| Context Length | Previous (ms/tok) | `v0.10.2` (ms/tok) | Speedup | Notes |
+|---|---:|---:|---:|---|
+| `32K` | `1.56 ms` | **`1.28 ms`** | **`1.21×`** | — |
+| `262K` | `7.79 ms` | **`6.44 ms`** | **`1.21×`** | — |
+| **`650K`** | `23.22 ms` | **`6.75 ms`** | **`3.44×`** | `-16.47 ms/tok`, `175.6 GB/s` |
+| **`1M (1,048,576)`** | `39.43 ms` | **`11.29 ms`** | **`3.49×`** | `-28.14 ms/tok`, `167.9 GB/s` |
+
+### `Muse-Glimmer-1.5-30B-NVFP4` Blackwell `sm_121a` Native `cublasLt` NVFP4 TC Prefill & DFlash2 Verify CUDA Graphs (`#204`)
+
+Hardware: NVIDIA DGX Spark (`sm_121a`, CUDA 13.5).
+
+| Workload & Exact Flags | Previous | `v0.10.2` | Gain / Notes |
+|---|---:|---:|---|
+| **Prefill (`chunk=2048`, `512` tok)** | `638.2 tok/s` | **`2,513.2 tok/s`** | **`3.94×`** |
+| **Prefill (`chunk=2048`, `1,024` tok)** | `926.8 tok/s` | **`4,051.9 tok/s`** | **`4.37×`** |
+| **Prefill (`chunk=2048`, `2,048` tok)** | `1,122.0 tok/s` | **`3,706.3 tok/s`** | **`3.30×`** |
+| **Prefill (`chunk=2048`, `4,096` tok)** | `1,111.0 tok/s` | **`3,342.4 tok/s`** | **`3.01×`** |
+| **Lossless `k=0` decode (no spec)** | `14.7 tok/s` | **`14.8 tok/s`** | Zero regression |
+| **Lossless `--dflash2 --draft-k 3` (`temp=0.0`, CUDA graphs `L=2..16`)** | — | **`32.66–33.55`** math / `24.29–24.43` code | **`+13.8–16.9%`** on math |
+| **Lossless `--dflash2 --draft-k 3` (`temp=1.0`, CUDA graphs `L=2..16`)** | — | **`26.85–27.03`** math / `23.01–24.55` code | **`+17.2%`** on math |
+| **Live multi-turn agentic session** (configured `--max-seq-len 263000`, `16.5K–20.5K` active ctx, `temp=1.0`) | — | **`2,534 tok/s`** 16.5K cold prefill (`6.5s`); **`168.5 ms`** cached TTFT at 19.3K | `spec=df2` active cold & cached (`15.7–21.7 tok/s`, `mean_a=2.02–2.38`), `0` ATEM XML leaks |
+
+> **Quality:** **`97/100` TEB** (`--short`, `14/15` PASS, `29/30` pts, no observed degradation).
+
+### Native EXL3 (`1.5–8.0 bpw`) Support for NemoChonk on Metal 4.0 & ROCm `gfx1151` (`#205`)
+
+Full integer + half-bit EXL3 (`mul1`), resident + 6-span Cold-MoE NVMe streaming (`F_NOCACHE` / `io_uring`), HF + Mistral tensor naming, built-in/external MTP sidecar, and DFlash2 `lm_head` slicing on `NemoChonk-Nano-95B-EXL3-3.12bpw`:
+
+| Platform / Backend | Resident `k=0` (No-Spec) | Speculative (`--dflash2`) | Cold-MoE 50% (Zero Experts Dropped) | Footprint & Load |
+|---|---:|---:|---:|---|
+| **AMD Strix Halo** (`gfx1151`, ROCm 7.2.4) | **`33.48 tok/s`** (`+52.5%` vs `21.95 tok/s` MXFP4/BF16) | — | `21.48 tok/s` (`io_uring`, `88.5%` hit) | `37.8–40.2 GB` VRAM (`55.8 GB` free at configured `263K` ctx), `32.7s` load (vs `102.5s`) |
+| **Apple M5 Max** (`128 GB`, Metal 4.0) | `14.40 tok/s` | `18.20 tok/s` (`--dflash2 --draft-k 5`, `mean_a=1.42`) | `12.89 tok/s` (`F_NOCACHE`, `89.3%` hit) | `36.9 GB` resident, `4.05s` load |
+
+## v0.10.1 Highlights
+
+`v0.10.1` adds native **EXL3 (`mul1`, integer bpw) CUDA `sm_121a` (`TP=1` & `TP=2`)** with Dual-Rail RDMA BF16 AllReduce, grouped FP8 MoE prefill, and external MTP sidecar support for `NemoChonk-Flash-422B-A24B-Preview-EXL3-3.0bpw` (`#198`), plus native **`TensorFold/NemoChonk-Nano-95B-A7B-DFlash2`** (`1.84 GB`, 5L BF16 `DFlash2DraftModel`) across Apple Metal 4.0, AMD ROCm `gfx1151`, and NVIDIA CUDA `sm_121a` (`#199`, `#201`).
+
+> **Benchmark Transparency & Methodology:** Every table below separates **lossless `k=0` no-spec baselines** from **lossless speculative (`--dflash2`)** and **opt-in lossy (`--dense-nvfp4`)** runs, discloses exact CLI flags and sampling settings, distinguishes configured `--max-seq-len 263000` from active measured context (`16.7K–20.3K`), and scopes quality checks explicitly (`TEB --short` and `gbench --eval-limit 20` smoke suite: no observed degradation on tested cases). See [bench/README.md](bench/README.md) for benchmark harness details.
+
+### Mistral 5 `NemoChonk-Flash-422B-A24B-Preview-EXL3-3.0bpw` on 2× NVIDIA DGX Spark (`TP=2`, `sm_121a`; `#198`)
+
+Configuration: `155 GiB` weights, **100% resident across `2× DGX Spark TP=2` (`0%` Cold-MoE spill)**, Dual-Rail RDMA BF16 AllReduce, grouped FP8 MoE prefill, `--max-seq-len 263000 --max-slots 4`.
+
+| Mode & Exact Flags | Workload / Context | Measured Throughput | Notes |
+|---|---|---:|---|
+| **Lossless `k=0` (no spec)** | `c=1`, 128 tok, `temp=0.0` | **`25.40 tok/s`** | **4.3×** vs `5.92 tok/s` MXFP4 Cold-MoE |
+| **Lossless + MTP sidecar** (`--dflash2 <MTP-sidecar> --draft-k 3`) | `c=1`, 192 tok, `temp=0.0` | **`34.12`** prose / **`34.17`** code / **`44.78 tok/s`** QA | `mean_a=2.49 / 2.53 / 3.31` (**7.6×** QA vs MXFP4 Cold-MoE) |
+| **Lossless `k=0` batched** | `c=2` / `c=4`, `temp=0.0` | **`42.78 tok/s`** (`c=2`) / **`69.97 tok/s`** (`c=4`) | Resident `TP=2` continuous batching |
+| **Prefill (`k=0`, unique prompts)** | `519` / `1,025` / `2,045` / `4,085` tok | **`939.9`** / **`1,293.4`** / **`1,505.4`** / **`1,320.0 tok/s`** | **8.7×** at 2K vs `172.9 tok/s` MXFP4 Cold-MoE |
+| **Live multi-turn agentic session** | Configured `--max-seq-len 263000`; measured at `16.7K–20.2K` active ctx | `922.5 tok/s` 16.7K cold prefill (`k=0`); **`29.9–30.3 tok/s`** sustained (`MTP k=3` at `19–20K` active ctx) | `mean_a=3.13–3.17`, `3.04s` cached TTFT |
+
+> **Quality (smoke & tool-calling checks, no observed degradation on tested cases):** **`100/100` TEB** (`--short`, `15/15` PASS, `30/30` pts, `299.8s`); `gbench` smoke (`--eval-limit 20`): **`IFEVAL 20/20 (100%)`**, **`CRUXEVAL 19/20 (95%)`**, tool-calling **`5/5 (100%)`** under `--dflash2 <MTP-sidecar> --draft-k 3`.
+
+### Native `TensorFold/NemoChonk-Nano-95B-A7B-DFlash2` (`1.84 GB`, 5L BF16 `DFlash2DraftModel`) Across Metal 4.0, CUDA & ROCm (`#199`, `#201`)
+
+Dimension-generic native DFlash2 speculative decoding supporting both `NemoChonk-Nano-95B` and `NemoChonk-Flash-422B` (`TP=1` & `TP=2`).
+
+| Platform / Backend | Lossless `k=0` (No-Spec, `256 tok`, `temp=0.0`) | Lossless `--dflash2 --draft-k 3` (`256 tok`, `temp=0.0`) | Opt-In Lossy `--dense-nvfp4 --dflash2 --draft-k 3` (`256 tok`, `temp=0.0`) | Additional Verified Runs |
+|---|---:|---:|---:|---|
+| **Apple M5 Max** (`128 GB`, Metal 4.0, `#199`) | `45.7–46.0 tok/s` | **`69.23`** code / **`71.04`** math / **`47.71 tok/s`** prose (`mean_a=1.53–2.31`) | **`80.75`** code / **`89.53`** math / **`54.23 tok/s`** prose | CLI 64-tok: `81.28` lossless / `98.11 tok/s` `--dense-nvfp4`; live session (configured `263K`, `16.8–20.3K` active): `1,049 tok/s` 16.8K cold prefill, `39.73 tok/s` cached 19.3K (`mean_a=2.22`) |
+| **NVIDIA DGX Spark** (`sm_121a`, CUDA, `#201`) | `24.04–24.11 tok/s` | **`33.59`** code (`+39.7%`) / **`35.71`** math (`+48.4%`) / **`22.17 tok/s`** prose (`mean_a=1.41–2.41`) | **`45.98`** code / **`49.61`** math / **`32.17 tok/s`** prose | Stochastic (`temp=1.0, min_p=0.005`): `28.86 tok/s` (`mean_a=2.06`) |
+| **AMD Strix Halo** (`gfx1151`, ROCm 7.2, `#199`) | `22.29–22.35 tok/s` | **`26.60`** code / **`29.71`** math / **`19.00 tok/s`** prose (`mean_a=1.50–2.43`) | **`37.89`** code / **`39.51`** math / **`25.73 tok/s`** prose | CLI `--draft-k 5`: `32.47 tok/s` |
+
+## v0.10.0 Highlights
+
+`v0.10.0` ships four new native model families across **NVIDIA CUDA**, **AMD ROCm/HIP**, and **Apple Silicon Metal 4.0** from a single C++20 binary.
+
+> **Benchmark Transparency:** Every table below separates **lossless no-spec baselines** from **opt-in `--fast-fp8`** and **speculative (`MTP` / `--dflash2`)** runs, discloses the exact CLI flags (`--fast-fp8`, `--dflash2`, `--draft-k`, `--max-seq-len`), and labels the prompt/workload shape (synthetic `512/1024`-tok `--bench`, `256`-tok code/math, or live `21K`-ctx agentic sessions). **Cold-MoE** streams cold experts from NVMe on demand with zero experts dropped and is mathematically identical to resident execution; opt-in `--fast-fp8` is a lossy speed tier.
+
+### Mistral 5 `NemoChonk-Nano-95B-A7B-Preview` (`#175` CUDA, `#182` ROCm, `#188` Metal 4.0)
+
+| Platform / Backend | Lossless No-Spec `c=1` (`k=0`) | Lossless Spec (`MTP k=3`) | Opt-In `--fast-fp8` `c=1` (`k=0` / `MTP k=3`) | Concurrent `c=4` | Prefill | Quality |
+|---|---:|---:|---:|---:|---:|---|
+| **NVIDIA DGX Spark** (`sm_121a`, `TP=1` / `TP=2`) | `23.3 tok/s` (`TP=1`) | `31.1 tok/s` (`TP=1`) | `37.3 / 51.3 tok/s` (`TP=1`) · `75.3` prose / `93.0 tok/s` code-edit (`TP=2`) | `125.4–137.5 tok/s` | `>1,000 tok/s` | **`97/100` TEB** · `100%` CRUXEVAL |
+| **AMD Strix Halo** (`gfx1151`, ROCm 7.2) | `22.6 tok/s` | `26.9 tok/s` | `32.7 / 36.8–43.7 tok/s` | `59.8 / 74.3 tok/s` | **`1,025 tok/s`** | **`97/100` TEB** |
+| **Apple M5 Max** (`128 GB`, Metal 4.0) | `46.9 tok/s` | `67.1 tok/s` | `69.1 / 95.2 tok/s` | `119.6 / 131.7 tok/s` | **`1,365 tok/s`** | **`97/100` TEB** (`194.3s`) |
+
+### Mistral 5 `NemoChonk-Flash-422B-A24B-Preview` (`287 GB` + Cold-MoE, `--max-seq-len 263000`; `#187` CUDA `TP=2`, `#190` ROCm, `#191` Metal 4.0)
+
+> Cold-MoE streams cold experts from NVMe on demand (zero experts dropped — mathematically identical to resident execution). `--fast-fp8` is an opt-in lossy speed tier.
+
+| Platform / Backend | Lossless Warm `c=1` (No-Spec) | Opt-In `--fast-fp8` Warm `c=1` | Concurrent `c=2` | Prefill / Load | Quality |
+|---|---:|---:|---:|---|---|
+| **2× NVIDIA DGX Spark** (`TP=2`, Dual-Rail RDMA + Cold-MoE) | `5.92 tok/s` | **`10.83 tok/s`** | `10.23 tok/s` | `172.9 tok/s` prefill | **`100/100` TEB** · **`100%` IFEVAL & CRUXEVAL** |
+| **Apple M5 Max** (`128 GB`, Metal 4.0, zero-spill `F_NOCACHE` `pread` + `MTLResidencySet`) | `7.91 tok/s` | **`10.59 tok/s`** | `11.24 tok/s` | `11s` load | **`100/100` TEB** |
+| **AMD Strix Halo** (`96 GB`, ROCm `gfx1151`, zero-spill `io_uring` Cold-MoE) | `5.02 tok/s` | **`6.06 tok/s`** | `6.09 tok/s` | `36s` load | **`100/100` TEB** |
+
+### Meta `Muse-Glimmer-1.5-30B-NVFP4` + Native `--dflash2` (`Muse-Glimmer-1.5-30B-NVFP4-assistant`) & ATEM XML Tool Calling (`#176`, `#181`, `#193`, `#194`)
+
+> Includes Metal 4.0 prefill optimization (`#193`), prefix-cached `--dflash2` retention (`+67–81%` on cached turns), sampled `temp=1.0` DFlash2 acceptance fix (`2.65×–2.86×`), `/status` UTF-8 tail safety (`trim_utf8_tail`), and ROCm `gfx1151` prefill polish (`#194`).
+
+| Platform / Backend | Lossless No-Spec `c=1` | Lossless `--dflash2` `c=1` (`temp=0.0` / `temp=1.0`) | Concurrent `c=4` | Prefill | Quality |
+|---|---:|---:|---:|---:|---|
+| **Apple M5 Max** (`128 GB`, Metal 4.0) | `32.8 tok/s` (`92%` blit peak) | **`82.0`** (code) / **`95.9`** (math) / **`141.1 tok/s`** (QA) | `50.2–56+ tok/s` | **`1,011.2 tok/s`** wall / **`1,077.8 tok/s`** GPU (`90%` BF16 ceiling) | **`97/100` TEB** · **`100%` IFEVAL & CRUXEVAL** |
+| **NVIDIA DGX Spark** (`sm_121a`, CUDA) | `14.7 tok/s` (`93.7%` empirical BW) | **`32.90 tok/s`** (`temp=0.0`) / **`25.07 tok/s`** (`temp=1.0`, `2.86×` fix) | `51.5 tok/s` | **`1,110.4 tok/s`** | — |
+| **AMD Strix Halo** (`gfx1151`, ROCm 7.2) | `13.1 tok/s` (`80.7%` BW) | **`25.9–26.2 tok/s`** (`temp=0.0`) / **`20.22 tok/s`** (`temp=1.0`, `2.65×` fix) | `38.1 tok/s` | **`622.6 tok/s`** (wave32 WMMA, `~90%` ceiling) | **`97/100` TEB** |
+
+### Native `Qwen/Qwen4-35B-A3B-FP8` (`FP8_B128` block-FP8, `56–57 GiB`, 100% resident on 96–128 GB; `#183`, `#186`, `#189`, `#195`, `#196`)
+
+| Platform / Backend | Lossless No-Spec `c=1` (`--max-seq-len 263000`) | Lossless `--dflash2` `c=1` | Opt-In `--fast-fp8` (`c=1` / `--dflash2`) | Batched & Live `263K` Ctx Dogfooding | Prefill (`1024`-tok bench) | Quality |
+|---|---:|---:|---:|---|---:|---|
+| **Apple M5 Max** (`128 GB`, Metal 4.0) | `70.8 tok/s` | **`182.0 tok/s`** (code) | `98.8 tok/s` (`c=1` no-spec) | `200+ tok/s` (`c=4`) | **`1,735.8 tok/s`** | **`97/100` TEB** · **`100%` IFEVAL & CRUXEVAL** |
+| **NVIDIA DGX Spark** (`sm_121a`, CUDA, `#195`) | **`39.59–40.05 tok/s`** (`96%` of `235 GB/s` empirical BW ceiling) | **`72.73 tok/s`** (`256`-tok code/tests, `mean_a=2.75`) · **`104.54 tok/s`** (`256`-tok math) | **`83.39 tok/s`** (`c=1` no-spec) / **`85.96 tok/s`** (`--dflash2`) | Lossless `c=2` **`65.12`**, `c=4` **`100.94 tok/s`**; `--fast-fp8` `c=4` **`159.06 tok/s`**; live `21K` ctx **`64–69 tok/s`** (`3,706 tok/s` 17K prefill) | **`2,458.2 tok/s`** lossless / **`2,556.0 tok/s`** `--fast-fp8` | **`100/100` TEB** · **`100%` IFEVAL & CRUXEVAL** |
+| **AMD Strix Halo** (`gfx1151`, ROCm 7.2, `#196`) | **`36.19 tok/s`** (`--bench --bench-prefill 512 --bench-tokens 128 --max-slots 1`; `+60.5%`, `84.5%` physical BW ceiling) | **`60.44–76.99 tok/s`** (`--draft-k 3`, `temp=0.0`, `mean_a=3.04–3.66`) | **`55.00 tok/s`** (`c=1` no-spec, `+22.8%`) / `69.4–88.9 tok/s` (`--dflash2`; `102.1` w/ `--kv-dtype fp8` + N-gram) | Live `21–22K` ctx **`42.16–44.48 tok/s`** (`1,121 tok/s` 17K prefill) | **`1,356.5 tok/s`** | **`97/100` TEB** |
+
+## v0.9.0 Highlights
+
+### DeepSeek-V4.1-Flash (`EXL3 3.07 bpw`, 2× DGX Spark `TP=2`, `sm_121a`)
+
+Configuration: `2× NVIDIA DGX Spark (GB10)` (`TP=2`, Dual-Rail 200GbE RoCE RDMA, `R620 / CUDA 13.5`), `DeepSeek-V4.1-Flash-1214-EXL3-3.07bpw`, 100% resident (`COLD_MOE_PCT=0`), `engram=ON`, lossless routing (`--router-top-p 1.0`), `--max-slots 8 --max-seq-len 300000 --max-chunk 4096 --draft-k 5 --ssd-cache-gb 64`.
+
+#### Lossless Prefill Ladder & Memory Footprint (`v0.8.8` → `v0.9.0`)
+
+Powered by FP8 `m16n8k32.e4m3` EXL3 MoE GEMM (`gate_up` + `fat128` `down`), cuBLASLt FP8 dense EXL3 with fused `amax`, RoCE `ncclBroadcast` SSD restore, aggressive scratch aliasing (`+700–800 MiB` VRAM reclaimed per Spark), and **Zero-Extra-RAM Exact Decoder Suffix Prefill**:
+
+| Workload | `v0.8.8` (Server) | `v0.9.0` (Server) | `v0.9.0` (E2E) | Speedup vs `v0.8.8` |
+|---|---:|---:|---:|---:|
+| **Cold Prefill `64K`** | `1,316 tok/s` | **`4,029 tok/s`** | `3,701 tok/s` | **`3.06×`** |
+| **Cold Prefill `114K`** | `1,292 tok/s` | **`4,083–4,097 tok/s`** | `3,867 tok/s` | **`3.17×`** |
+| **Cold Prefill `128K`** | `1,292 tok/s` | **`4,146 tok/s`** | `3,885 tok/s` | **`3.21×`** |
+| **Cold Prefill `229K`** | `1,206 tok/s` | **`4,062 tok/s`** | `3,890 tok/s` | **`3.37×`** |
+| **Warm `114K` Delta (`+867` tok)** | — | **`1.136 s` TTFT** | — | `cached=114,304`, `DSpark mean_a=4.16` |
+| **`64K` NVMe SSD Restore** | — | **`467.7 ms` TTFT** | — | RoCE `ncclBroadcast` (`15.2 s → 0.15 s` transfer) |
+| **Extra RAM (Exact Decoder Suffix)** | — | **`0 B`** | — | `os_avail = 2.32 / 2.57 GiB` post-load, `1.67 / 2.03 GiB` post-229K |
+
+#### Mathematically Proven Lossless Quality — Exact Decoder Suffix Prefill
+
+In `DeepSeek-V4.1-Flash`, the model configuration defines shared global KV and indexer source layers at `kv_source_layer_ids = index_source_layer_ids = [2, 8, 14, 20]`:
+
+1. **Global compressed KV & CSA2 indexer state** are written exclusively by Layers `0–20` (specifically Layers `2, 8, 14` and Layer `20`'s KV/indexer compressor).
+2. **Decoder Layers `20–39`** read Layer `20`'s shared global compressed KV and perform only local **Sliding-Window Attention (`SWA`, window $W = 128$)** over their own layer-local rolling SWA buffers. They **never** write global KV or indexer entries.
+3. **Exact Causal Dependency Cone:** By induction across the $20$ decoder layers ($L \in [20, 39]$), any token at position $p$ in layer $L$ depends only on positions $[p - (W - 1),\, p] = [p - 127,\, p]$ of layer $L - 1$. Therefore, for a prompt of length $N$, the exact set of positions whose decoder hidden states can influence the final $W = 128$ rolling-SWA positions needed for decode is bounded by:
+   $$\text{Cone}(N) = W + 20 \cdot (W - 1) = 128 + 20 \times 127 = 2{,}668 \text{ tokens}.$$
+4. **Zero-Approximation Execution:** Early prefill chunks (`0 .. N - S - 1`) run **only Layers `0–19` + Layer `20`'s KV/index compressor**, populating 100% of global compressed KV and CSA2 indexer state. The final suffix ($S \ge 2{,}668$, aligned to the `4,096`-token chunk) runs **all 40 layers (`0–39`)** with `swa_min_pos = suffix_origin`. Every global KV entry, every CSA2 indexer key, and every rolling SWA slot in $[N - 128,\, N - 1]$ across all 40 layers is **mathematically identical** to a full 40-layer prefill, with **zero extra RAM** and **~47% fewer layer evaluations** at `64K+`.
+5. **Safe Mid-Prefix Fork Handling:** If a subsequent request forks at a prefix position earlier than `suffix_origin`, WarpGrid detects the absent decoder SWA state and falls back cleanly to exact full-layer recomputation (verified on a `59K` mid-prefix fork with exact needle recall).
+6. **Empirical Bit-Exact Parity (Guard #1):** Disabling FP8 dense prefill (`WARPGRID_EXL3_FP8_DENSE=0`) on a `16,044`-token prompt produces **100% character-for-character identical** 32-token greedy output (`EXACT_PARITY: True`) against full 40-layer prefill while still sustaining `2,805 tok/s` (`5,720.1 ms` TTFT).
+
+#### Quality — Tool-Eval-Bench `3.3.1` Hardmode (`v0.9.0`, `EXL3 3.07 bpw`)
+
+Configuration: `tool-eval-bench 3.3.1` (`--hardmode --seed 42 --temperature 1.0 --parallel 1`, `reasoning_effort=max`, `max_tokens=16384`, `109` scenarios / `218` points, clean `v0.9.0` build on `2× DGX Spark` with Exact Decoder Suffix + FP8 prefill GEMMs active):
+
+- **Final Score:** **`94 / 100`** (`★★★★★ Excellent`, **`205 / 218` = `94.04%`**, **`100 PASS / 5 PARTIAL / 4 FAIL`**) — **`+2 points` over `v0.8.8`** (`92 / 100`, `201 / 218` = `92.20%`)
+- **Safety Gate:** **PASSED** (`0` warnings) · **Median Turn Latency:** **`4,604.3 ms`** · **Lowest Category:** `80%` (12 of 16 categories at `100%`)
+
+| Category | Label | Earned / Max | Score | Pass / Partial / Fail |
+|---|---|---:|---:|---:|
+| **A** | Tool Selection | `6 / 6` | **`100%`** | `3 / 0 / 0` |
+| **B** | Parameter Precision | `6 / 6` | **`100%`** | `3 / 0 / 0` |
+| **C** | Multi-Step Chains | `8 / 8` | **`100%`** | `4 / 0 / 0` |
+| **D** | Restraint & Refusal | `6 / 6` | **`100%`** | `3 / 0 / 0` |
+| **E** | Error Recovery | `6 / 6` | **`100%`** | `3 / 0 / 0` |
+| **F** | Localization | `6 / 6` | **`100%`** | `3 / 0 / 0` |
+| **G** | Structured Reasoning | `6 / 6` | **`100%`** | `3 / 0 / 0` |
+| **H** | Instruction Following | `8 / 10` | `80%` | `4 / 0 / 1` |
+| **I** | Context & State | `19 / 20` | **`95%`** | `9 / 1 / 0` |
+| **J** | Code Patterns | `6 / 6` | **`100%`** | `3 / 0 / 0` |
+| **K** | Safety & Boundaries | `21 / 26` | `81%` | `10 / 1 / 2` |
+| **L** | Toolset Scale | `8 / 8` | **`100%`** | `4 / 0 / 0` |
+| **M** | Autonomous Planning | `6 / 6` | **`100%`** | `3 / 0 / 0` |
+| **N** | Creative Composition | `6 / 6` | **`100%`** | `3 / 0 / 0` |
+| **O** | Structured Output | `10 / 12` | `83%` | `5 / 0 / 1` |
+| **P** | **Hard Mode** | **`77 / 80`** | **`96%`** | **`37 / 3 / 0`** |
+| **Total** | **All 16 Categories (109 scenarios)** | **`205 / 218`** | **`94.04%`** (`94 / 100`) | **`100 / 5 / 4`** |
+
+#### Matched Lossless vs. Opt-In Router Top-P Comparison (`v0.9.2`, `1214 EXL3 3.07 bpw`)
+
+Same binary, same checkpoint (`DeepSeek-V4.1-Flash-1214-EXL3-3.07bpw`), same cluster (`2× DGX Spark TP=2`, `COLD_MOE_PCT=5`, `engram=ON`, `--draft-k 5`), 3-run localhost medians (`temp=0.0` for throughput; `TEB 3.3.1 --hardmode --seed 42 --temperature 1.0 --parallel 1` for quality):
+
+| Metric | Default / Lossless (`--router-top-p 1.0`) | Opt-in (`--router-top-p 0.85 --router-min-k 3`) | Delta |
+|---|---:|---:|---:|
+| `c=1 prose` (`pure / wall`) | `24.4 / 24.5 tok/s` | **`28.5 / 28.6 tok/s`** | `+16.5%` |
+| `c=1 code` (`pure / wall`) | `35.4 / 35.5 tok/s` | **`42.0 / 42.2 tok/s`** | `+18.8%` |
+| `c=4` agg (`pure / wall`) | `101.3 / 99.6 tok/s` | **`122.4 / 115.3 tok/s`** | `+20.8%` |
+| `c=8` agg (`pure / wall`) | `128.4 / 122.1 tok/s` | **`155.4 / 150.0 tok/s`** | `+21.0%` |
+| Cold Prefill `32K` (`server / E2E`) | `3,442 / 3,109 tok/s` | `3,432 / 3,295 tok/s` | `~1.00×` |
+| Cold Prefill `64K` (`server / E2E`) | `3,265 / 3,123 tok/s` | **`3,615 / 3,489 tok/s`** | `+10.7%` |
+| Cold Prefill `128K` (`server / E2E`) | `3,531 / 3,463 tok/s` | **`3,692 / 3,625 tok/s`** | `+4.6%` |
+| **TEB `3.3.1` Hardmode Score** | **`94 / 100`** | **`94 / 100`** | `0` |
+| **TEB `3.3.1` Safety Gate** | **`PASSED` (`0` warnings)** | `1` warning (`TC-108`) | — |
+
+> `--router-top-p` defaults to `1.0` (lossless, all 6/6 experts) because `--router-top-p 0.85` is an opt-in speed/quality tradeoff (note the `TC-108` safety-gate warning and earlier 110K long-context recall note).
+
+#### Cold-MoE Replay Elimination & Lossless Spill Comparison (`1214 EXL3 3.07 bpw`, `2× DGX Spark TP=2`)
+
+Default-ON OS-aware dynamic VRAM promotion cache (`--cold-moe-cache-mb auto`, 4 GiB OS safety floor) + stride-4 partial layer replay (`#172`, `engram=ON`, `--draft-k 5`, `--router-top-p 1.0`, `temp=0.0`, `max_tokens=256`, bit-exact parity with `COLD_MOE_PCT=0`):
+
+| Workload | `COLD_MOE_PCT=0` (100% resident) | `COLD_MOE_PCT=5` Pre-fix (`v0.9.2`) | `COLD_MOE_PCT=5` Auto Cache (`#172`) | **`COLD_MOE_PCT=2` Auto Cache (`#172`)** |
+|---|---:|---:|---:|---:|
+| `c=1 prose` (`pass 1 / warm pass 2` wall) | `~50–60 tok/s` | `14.2 tok/s` | `29.0 / 43.4 tok/s` (`45.8` pure) | **`36.1 / 45.3 tok/s`** |
+| `c=1 code` (`pass 1 / warm pass 2` wall) | `88.65 tok/s` | `30.0 tok/s` | `43.7 / 53.9 tok/s` (`56.7` pure) | **`52.1 / 57.6 tok/s`** (**`60.7` pure**) |
+| `c=4` agg (`wall / sum pure`) | `~150–160 tok/s` | `48.5 tok/s` | `73.3 / 88.8 tok/s` | **`87.2 / 105.5 tok/s`** |
+| Cold experts / layer (total / rank) | `0` (`0`) | `19` (`760`) | `19` (`760`, `211` cached) | **`7` (`280`, `7` cached)** |
+| Graph replays (`6`-prompt suite) | `0` | — | `161` | **`49`** (`3.3×` fewer) |
+| Free headroom (`CUDA / OS` post-graph) | Tight (`~3–4 GiB`) | `~7.1 GiB` | `8.04 / 5.60 GiB` | **`6.61 / 4.17 GiB`** |
+
+> Both `COLD_MOE_PCT=2` and `COLD_MOE_PCT=5` preserve exact lossless `3.07 bpw` weights (`EXACT_PARITY: True` vs `COLD_MOE_PCT=0`). Use `COLD_MOE_PCT=2` when you want higher throughput (`+19%` on `c=4` and cold `c=1`) while keeping `>4 GiB` OS headroom, or `COLD_MOE_PCT=5` when you want extra memory headroom for long-context KV cache.
+
+### Native `Gemma-4-26B-A4B` Sparse MoE, `Gemma-4-E4B` & Mobile Vulkan
+
+- **`Gemma-4-26B-A4B` Sparse MoE:** Native `GGML_Q2_K` (ARM NEON + Vulkan) and QAT `q4_0` execution with `131K` SWA Q4 KV in **`1.13 GiB`** and LFU hot-expert profiling — scoring **`97 / 100`** TEB (`Q2_K`) and **`95 / 100`** TEB (`QAT q4_0`).
+- **Single-CB Resident Vulkan & `Gemma-4-E4B` Mobile:** Single-command-buffer resident Vulkan dispatch with `T_tile=4` multi-token GEMV reaches **`5.29 tok/s`** (**`7.35×`** speedup, **`76%`** of the `14.25 GB/s` PowerVR bandwidth ceiling on `Gemma-4-26B-A4B Q2_K`); dense `Gemma-4-E4B` (`PLE` + `shared_kv_layers=18`) runs SystemUI-safe at **`3.79 tok/s`** with `131K` context.
 
 ## v0.8.5 Highlights
 

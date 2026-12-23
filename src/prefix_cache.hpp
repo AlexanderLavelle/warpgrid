@@ -70,6 +70,7 @@ class RadixPrefixCache {
         int depth = 0;
         int ref_count = 0;
         uint64_t last_touch = 0;
+        uint64_t hit_count = 0;
         Node* parent = nullptr;
         std::unordered_map<uint64_t, std::unique_ptr<Node>> children;
     };
@@ -83,6 +84,7 @@ class RadixPrefixCache {
     std::deque<int32_t> free_snaps_;
     // Pin counts for snapshots acquired by admitted requests awaiting restore_boundary_snapshot
     std::vector<int> snap_pins_;
+    std::vector<bool> snap_invalidated_;
     // Map physical block ID -> owning radix node (nullptr if block is private/uncached)
     std::vector<Node*> block_owner_;
     // Track all allocated radix nodes (excluding root) for fast LRU victim selection
@@ -162,12 +164,26 @@ class RadixPrefixCache {
     int32_t evict_one_snapshot() {
         Node* victim = nullptr;
         uint64_t best_prio = std::numeric_limits<uint64_t>::max();
-        for (int pass = 0; pass < 2 && !victim; ++pass) {
-            bool require_unreferenced = (pass == 0);
+        // Pass 0: evict unreferenced, unshared, never-hit leaf snapshots first (preserving longer
+        //         unshared leaves over tiny ones via depth * 16).
+        // Pass 1: evict unreferenced interior/frequently-hit snapshots (e.g. cold shared prefixes),
+        //         protecting branching points (children.size() > 1) and high hit_count.
+        // Pass 2: fallback to referenced (but unpinned) snapshots only if no unreferenced exist.
+        for (int pass = 0; pass < 3 && !victim; ++pass) {
             for (Node* n : all_nodes_) {
                 if (n->snap_id < 0 || snap_pins_[n->snap_id] != 0) continue;
-                if (require_unreferenced && n->ref_count != 0) continue;
-                uint64_t prio = n->last_touch + static_cast<uint64_t>(n->depth) * 16ULL;
+                if (pass < 2 && n->ref_count != 0) continue;
+                bool is_protected_shared = (!n->children.empty() || n->hit_count > 0);
+                if (pass == 0 && is_protected_shared) continue;
+                uint64_t prio = 0;
+                if (pass == 0) {
+                    prio = n->last_touch + static_cast<uint64_t>(n->depth) * 16ULL;
+                } else {
+                    uint64_t shared_bonus = (n->children.size() > 1)
+                        ? (static_cast<uint64_t>(n->children.size() - 1) * 64ULL) : 0ULL;
+                    uint64_t hit_bonus = std::min<uint64_t>(n->hit_count, 64ULL) * 32ULL;
+                    prio = n->last_touch + shared_bonus + hit_bonus;
+                }
                 if (prio < best_prio) {
                     best_prio = prio;
                     victim = n;
@@ -193,6 +209,7 @@ public:
         free_snaps_.clear();
         for (int i = 0; i < total_snaps_; ++i) free_snaps_.push_back(i);
         snap_pins_.assign(total_snaps_, 0);
+        snap_invalidated_.assign(total_snaps_, false);
         block_owner_.assign(total_blocks_, nullptr);
         all_nodes_.clear();
     }
@@ -260,6 +277,7 @@ public:
         for (int b = 0; b < best_len; ++b) {
             path[b]->ref_count++;
             path[b]->last_touch = clock_;
+            path[b]->hit_count++;
             res.phys_blocks.push_back(path[b]->phys_block);
         }
         return res;
@@ -274,6 +292,10 @@ public:
     void release_snapshot_pin(int32_t snap_id) {
         if (snap_id >= 0 && snap_id < total_snaps_ && snap_pins_[snap_id] > 0) {
             snap_pins_[snap_id]--;
+            if (snap_pins_[snap_id] == 0 && snap_invalidated_[snap_id]) {
+                snap_invalidated_[snap_id] = false;
+                free_snaps_.push_back(snap_id);
+            }
         }
     }
 
@@ -295,9 +317,38 @@ public:
         if (!free_snaps_.empty()) {
             int32_t sid = free_snaps_.front();
             free_snaps_.pop_front();
+            snap_invalidated_[sid] = false;
             return sid;
         }
-        return evict_one_snapshot();
+        int32_t sid = evict_one_snapshot();
+        if (sid >= 0) snap_invalidated_[sid] = false;
+        return sid;
+    }
+
+    // Return an unattached snapshot slot obtained via alloc_snapshot() if publication is aborted.
+    void recycle_unused_snapshot(int32_t snap_id) {
+        if (snap_id >= 0 && snap_id < total_snaps_) {
+            free_snaps_.push_back(snap_id);
+        }
+    }
+
+    void invalidate_snapshot(int32_t snap_id) {
+        if (snap_id < 0 || snap_id >= total_snaps_) return;
+        bool detached = false;
+        for (Node* n : all_nodes_) {
+            if (n->snap_id == snap_id) {
+                n->snap_id = -1;
+                detached = true;
+            }
+        }
+        if (snap_pins_[snap_id] == 0) {
+            if (detached || snap_invalidated_[snap_id]) {
+                snap_invalidated_[snap_id] = false;
+                free_snaps_.push_back(snap_id);
+            }
+        } else if (detached) {
+            snap_invalidated_[snap_id] = true;
+        }
     }
 
     // Publish full blocks [0 .. num_full_blocks) of `tokens` into the radix cache,
@@ -585,28 +636,59 @@ inline double vcap_prior_round_cost_ms(int batch_size, int L, int max_seq_pos = 
 
 class VcapCostTracker {
     AdaptiveKLatencyTracker tracker_;
+    double prior_scale_ = 1.0;
+    uint32_t t1_probed_mask_ = 0u;
 public:
     explicit VcapCostTracker(double alpha = AdaptiveKLatencyTracker::kDefaultAlpha)
         : tracker_(alpha) {}
 
     double alpha() const { return tracker_.alpha(); }
-    void reset() { tracker_.reset(); }
+    double prior_scale() const { return prior_scale_; }
+    void reset() {
+        tracker_.reset();
+        prior_scale_ = 1.0;
+        t1_probed_mask_ = 0u;
+    }
+
+    void mark_t1_probed(int max_seq_pos) {
+        int b = adaptive_k_ctx_bucket(max_seq_pos);
+        if (b >= 0 && b < 32) t1_probed_mask_ |= (1u << b);
+    }
+
+    bool t1_probed(int max_seq_pos) const {
+        int b = adaptive_k_ctx_bucket(max_seq_pos);
+        return (b >= 0 && b < 32) && ((t1_probed_mask_ & (1u << b)) != 0u);
+    }
 
     bool has_entry(int batch_size, int L, int max_seq_pos = 0) const {
         int total_rows = std::max(1, batch_size) * std::max(1, L);
         return tracker_.has_entry(batch_size, total_rows, adaptive_k_ctx_bucket(max_seq_pos));
     }
 
+    bool has_spec_entry(int batch_size, int max_seq_pos = 0, int max_l = 16) const {
+        for (int l = 2; l <= max_l; ++l) {
+            if (has_entry(batch_size, l, max_seq_pos)) return true;
+        }
+        return false;
+    }
+
     double cost_ms(int batch_size, int L, int max_seq_pos = 0, int tp_size = 1) const {
         int total_rows = std::max(1, batch_size) * std::max(1, L);
-        double prior = vcap_prior_round_cost_ms(batch_size, L, max_seq_pos, tp_size);
+        double prior = vcap_prior_round_cost_ms(batch_size, L, max_seq_pos, tp_size) * prior_scale_;
         return tracker_.estimate_ms(batch_size, total_rows, adaptive_k_ctx_bucket(max_seq_pos), prior);
     }
 
     double observe(int batch_size, int L, int max_seq_pos, double measured_ms, int tp_size = 1) {
         int total_rows = std::max(1, batch_size) * std::max(1, L);
-        double prior = vcap_prior_round_cost_ms(batch_size, L, max_seq_pos, tp_size);
-        return tracker_.observe(batch_size, total_rows, adaptive_k_ctx_bucket(max_seq_pos), measured_ms, prior);
+        double raw_prior = vcap_prior_round_cost_ms(batch_size, L, max_seq_pos, tp_size);
+        double prior = raw_prior * prior_scale_;
+        double est = tracker_.observe(batch_size, total_rows, adaptive_k_ctx_bucket(max_seq_pos), measured_ms, prior);
+        if (measured_ms > 0.0 && std::isfinite(measured_ms) && raw_prior > 0.0) {
+            double ratio = std::clamp(measured_ms / raw_prior, 0.1, 20.0);
+            double a = tracker_.alpha();
+            prior_scale_ = (1.0 - a) * prior_scale_ + a * ratio;
+        }
+        return est;
     }
 };
 
@@ -619,7 +701,9 @@ inline int select_vcap_verify_k(
     int conf_stride,
     int max_seq_pos = 0,
     int tp_size = 1,
-    const VcapCostTracker* cost_tracker = nullptr) {
+    const VcapCostTracker* cost_tracker = nullptr,
+    bool allow_bypass = false,
+    double bypass_overhead_ms = 0.0) {
     if (batch_size <= 0 || max_draft_k <= 0 || min_rem <= 0) return 0;
     int max_fit_l = max_batch_tokens / batch_size;
     if (max_fit_l < 2) return 0;
@@ -628,6 +712,16 @@ inline int select_vcap_verify_k(
 
     double best_rate = -1.0;
     int best_k = 1;
+    if (allow_bypass && batch_size == 1 && cost_tracker != nullptr &&
+        cost_tracker->has_entry(1, 1, max_seq_pos) &&
+        cost_tracker->has_spec_entry(1, max_seq_pos, limit + 1)) {
+        double raw_t1 = cost_tracker->cost_ms(1, 1, max_seq_pos, tp_size);
+        double t1_cost = raw_t1 + std::max(0.0, bypass_overhead_ms);
+        if (raw_t1 >= 1.0 && t1_cost > 0.0) {
+            best_rate = 1.0 / t1_cost;
+            best_k = 0;
+        }
+    }
     for (int k = 1; k <= limit; ++k) {
         double expected_toks = 0.0;
         for (int b = 0; b < batch_size; ++b) {
@@ -654,6 +748,64 @@ inline int select_vcap_verify_k(
     }
     return best_k;
 }
+
+inline bool should_probe_vcap_t1(
+    bool is_df2,
+    bool vcap_enabled,
+    int force_verify_k,
+    int pos,
+    const VcapCostTracker& tracker) {
+    return is_df2 && vcap_enabled && force_verify_k <= 0 &&
+           tracker.has_spec_entry(1, pos) &&
+           !tracker.has_entry(1, 1, pos) &&
+           !tracker.t1_probed(pos);
+}
+
+class DFlash2BypassGuard {
+    int consecutive_slow_ = 0;
+    int cooldown_remaining_ = 0;
+    int probe_streak_ = 0;
+public:
+    static constexpr int kSlowTrigger = 3;
+    static constexpr int kBaseCooldown = 16;
+    static constexpr int kMaxCooldown = 64;
+    static constexpr double kMinSpeedRatio = 0.95;
+
+    bool should_skip_spec() const { return cooldown_remaining_ > 0; }
+    int cooldown_remaining() const { return cooldown_remaining_; }
+    int consecutive_slow() const { return consecutive_slow_; }
+
+    void on_skipped_step() {
+        if (cooldown_remaining_ > 0) --cooldown_remaining_;
+    }
+
+    void observe_bypass() {
+        ++consecutive_slow_;
+        if (consecutive_slow_ >= kSlowTrigger) {
+            ++probe_streak_;
+            cooldown_remaining_ = std::min(kMaxCooldown, kBaseCooldown << std::min(2, probe_streak_ - 1));
+            consecutive_slow_ = 0;
+        }
+    }
+
+    void observe_spec_round(int emitted, double round_ms, double t1_ms) {
+        if (emitted <= 0 || round_ms < 1.0 || t1_ms < 1.0) return;
+        double spec_tps = static_cast<double>(emitted) / round_ms;
+        double t1_tps = 1.0 / t1_ms;
+        if (spec_tps < kMinSpeedRatio * t1_tps) {
+            observe_bypass();
+        } else {
+            consecutive_slow_ = 0;
+            probe_streak_ = 0;
+        }
+    }
+
+    void reset() {
+        consecutive_slow_ = 0;
+        cooldown_remaining_ = 0;
+        probe_streak_ = 0;
+    }
+};
 
 inline int select_batch_verify_k(bool is_dflash2, int batch_size, int max_draft_k, int min_rem, int max_batch_tokens = 2048) {
     if (batch_size <= 0 || max_draft_k <= 0 || min_rem <= 0) return 0;
@@ -768,28 +920,84 @@ inline int compute_prefill_checkpoint_end(int prompt_len,
     return (end > start_pos) ? end : 0;
 }
 
+// Find the block-aligned end of the leading system/tool-schema prefix (the `system_message_count`-th
+// end-of-message delimiter) when at least one subsequent message delimiter follows (e.g. a user
+// message). Returns 0 if no such boundary exists or if it is shorter than one KV block. Because it
+// rounds down to kKvBlockSize, zero tokens from the diverging user/task message are included.
+inline int find_system_boundary_checkpoint(const std::vector<int32_t>& prompt_ids,
+                                           int32_t end_message_id,
+                                           int system_message_count = 1) {
+    const int prompt_len = static_cast<int>(prompt_ids.size());
+    const int target_count = std::max(1, system_message_count);
+    if (end_message_id < 0 || prompt_len <= kKvBlockSize) return 0;
+    int seen = 0;
+    int target_end = -1;
+    for (int idx = 0; idx < prompt_len; ++idx) {
+        if (prompt_ids[idx] == end_message_id) {
+            ++seen;
+            if (seen == target_count) {
+                target_end = idx;
+            } else if (seen > target_count && target_end >= 0) {
+                int aligned = ((target_end + 1) / kKvBlockSize) * kKvBlockSize;
+                if (aligned >= kKvBlockSize && aligned < prompt_len) {
+                    return aligned;
+                }
+                return 0;
+            }
+        }
+    }
+    return 0;
+}
+
+// Find the block-aligned message-turn boundary before the final user message (second-to-last
+// end_message_id). Requires at least 4 KV blocks so tiny prompts don't add extra splits.
+inline int find_turn_boundary_checkpoint(const std::vector<int32_t>& prompt_ids,
+                                         int32_t end_message_id) {
+    const int prompt_len = static_cast<int>(prompt_ids.size());
+    if (end_message_id < 0 || prompt_len <= 4 * kKvBlockSize) return 0;
+    int seen_end = 0;
+    for (int idx = prompt_len - 1; idx >= 0; --idx) {
+        if (prompt_ids[idx] == end_message_id) {
+            ++seen_end;
+            if (seen_end == 2) {
+                int aligned = ((idx + 1) / kKvBlockSize) * kKvBlockSize;
+                if (aligned >= 4 * kKvBlockSize && aligned < prompt_len) {
+                    return aligned;
+                }
+                return 0;
+            }
+        }
+    }
+    return 0;
+}
+
 inline std::vector<int> plan_prefill_checkpoints(int prompt_len,
                                                  int cacheable_len,
                                                  int start_pos,
                                                  int shared_checkpoint_pos,
                                                  bool has_images,
-                                                 int num_snapshots) {
+                                                 int num_snapshots,
+                                                 int system_checkpoint_pos = 0) {
     std::vector<int> cps;
     if (num_snapshots <= 0) return cps;
     int cp_end = compute_prefill_checkpoint_end(prompt_len, cacheable_len, start_pos, has_images);
     // Candidates in PRIORITY order. Each checkpoint consumes one snapshot slot, so planning more
     // checkpoints than num_snapshots makes the later saves evict the earlier ones (with 1 snapshot,
     // cp_end used to evict the shared message-turn boundary). Keep at most num_snapshots:
-    //   1. shared_checkpoint_pos (message-turn boundary, reused across different follow-ups)
+    //   1. shared_checkpoint_pos (message-turn boundary or pending-batch LCP)
     //   2. cp_prev = cp_end - 64 (lands BEFORE a short trailing question, e.g. NIAH follow-ups)
-    //   3. cp_end  (longest reusable prefix for exact repeats / multi-turn continuations)
-    //   4. cp_wide = cp_end - 512 (only with >= 4 snapshots)
-    // With a single snapshot the shared boundary wins, else cp_end (unchanged legacy behaviour).
+    //   3. system_checkpoint_pos (system + tool-schema boundary shared across concurrent agents)
+    //   4. cp_end  (longest reusable prefix for exact repeats / multi-turn continuations)
+    //   5. cp_wide = cp_end - 512 (only with >= 4 snapshots)
+    // With a single snapshot the shared boundary wins (or system boundary if no shared), else cp_end.
+    auto valid_boundary = [&](int pos) {
+        return pos > start_pos &&
+               pos <= cacheable_len &&
+               pos < prompt_len &&
+               (pos % kKvBlockSize) == 0;
+    };
     std::vector<int> cand;
-    if (shared_checkpoint_pos > start_pos &&
-        shared_checkpoint_pos <= cacheable_len &&
-        shared_checkpoint_pos < prompt_len &&
-        (shared_checkpoint_pos % kKvBlockSize) == 0) {
+    if (valid_boundary(shared_checkpoint_pos)) {
         cand.push_back(shared_checkpoint_pos);
     }
     if (cp_end > start_pos) {
@@ -797,11 +1005,16 @@ inline std::vector<int> plan_prefill_checkpoints(int prompt_len,
             int cp_prev = cp_end - kKvBlockSize;
             if (cp_prev > start_pos) cand.push_back(cp_prev);
         }
+        if (valid_boundary(system_checkpoint_pos)) {
+            cand.push_back(system_checkpoint_pos);
+        }
         cand.push_back(cp_end);
         if (num_snapshots >= 4 && cp_end > 8 * kKvBlockSize) {
             int cp_wide = cp_end - 8 * kKvBlockSize;
             if (cp_wide > start_pos) cand.push_back(cp_wide);
         }
+    } else if (valid_boundary(system_checkpoint_pos)) {
+        cand.push_back(system_checkpoint_pos);
     }
     for (int c : cand) {
         if (static_cast<int>(cps.size()) >= num_snapshots) break;
@@ -875,6 +1088,31 @@ inline int compute_num_snapshots(int max_slots) {
     return std::max(0, max_slots);
 }
 
+// Compute a budget-aware boundary snapshot count for RadixPrefixCache across Metal/CUDA/ROCm
+// hybrid models (Qwen4 and Inkling). Scales dynamically from tight-memory boxes up to `max_snaps`
+// (default 128) when `one_snap_gib` fits comfortably within `max_budget_fraction` (default 25%)
+// of `avail_budget_gib`, preventing snapshot-pool thrashing under concurrent multi-agent load
+// without starving paged KV blocks or OOMing tight 16 GB machines.
+inline int compute_budgeted_num_snapshots(double avail_budget_gib,
+                                          double one_snap_gib,
+                                          int min_snaps = 0,
+                                          int max_snaps = 128,
+                                          double max_budget_fraction = 0.25) {
+    if (max_snaps <= 0) return 0;
+    const int clamped_min = std::max(0, std::min(min_snaps, max_snaps));
+    if (!(avail_budget_gib > 0.0) || !(one_snap_gib > 0.0) || !(max_budget_fraction > 0.0) ||
+        !std::isfinite(avail_budget_gib) || !std::isfinite(one_snap_gib) ||
+        !std::isfinite(max_budget_fraction)) {
+        return clamped_min;
+    }
+    const double frac = std::min(1.0, max_budget_fraction);
+    const double raw = std::floor((avail_budget_gib * frac) / one_snap_gib);
+    int budgeted = (raw >= static_cast<double>(max_snaps))
+        ? max_snaps
+        : std::max(0, static_cast<int>(raw));
+    return std::max(clamped_min, budgeted);
+}
+
 // Prefix-cache boundary snapshot storage plan. Snapshot ids [0, in_vram) live in VRAM; ids
 // [in_vram, total) live in pinned host RAM (copied with cudaMemcpyDefault), so extra boundary
 // snapshots cost zero VRAM. Only the single-slot --low-mem path (6-8 GB GPUs) uses a host tier:
@@ -885,10 +1123,21 @@ struct SnapshotStoragePlan {
     int in_host() const { return total - in_vram; }
 };
 
-inline SnapshotStoragePlan plan_snapshot_storage(bool low_mem, int max_slots, bool allow_host_snapshots) {
+inline SnapshotStoragePlan plan_snapshot_storage(bool low_mem,
+                                                 int max_slots,
+                                                 bool allow_host_snapshots,
+                                                 double avail_budget_gib = 0.0,
+                                                 double one_snap_gib = 0.0) {
     SnapshotStoragePlan p;
     if (!low_mem) {
-        p.total = p.in_vram = compute_num_snapshots(max_slots);
+        const int base = compute_num_snapshots(max_slots);
+        if (avail_budget_gib > 0.0 && one_snap_gib > 0.0) {
+            const int budgeted = compute_budgeted_num_snapshots(avail_budget_gib, one_snap_gib, 0, 128, 0.25);
+            const int hard_cap = compute_budgeted_num_snapshots(avail_budget_gib, one_snap_gib, 1, 128, 0.35);
+            p.total = p.in_vram = std::min(std::max(base, budgeted), hard_cap);
+        } else {
+            p.total = p.in_vram = base;
+        }
     } else if (max_slots == 1) {
         p.in_vram = 1;
         p.total = allow_host_snapshots ? 2 : 1;
@@ -994,6 +1243,19 @@ inline int compute_common_prefix_pages(
         common = p + 1;
     }
     return (common >= 4) ? common : 0;
+}
+
+inline bool can_resume_dspark_in_place(
+    int slot_start, int slot_written, int cached_tokens, int plen, int df2_swa, int df2_cap) {
+    if (cached_tokens == 0) return true;
+    if (df2_swa > 0 && (plen - cached_tokens) >= df2_swa) return true;
+    if (slot_start < 0 || slot_written < cached_tokens) return false;
+    int need_start = (df2_swa > 0) ? std::max(0, cached_tokens - df2_swa) : 0;
+    if (slot_start > need_start) return false;
+    if (slot_written == cached_tokens) return true;
+    if (df2_swa <= 0) return true;
+    int eff_cap = std::max(df2_swa, df2_cap);
+    return slot_written <= eff_cap || (slot_written - cached_tokens) <= (eff_cap - df2_swa);
 }
 
 struct SlotPrefixSelection {
@@ -1245,6 +1507,25 @@ public:
         return victim;
     }
 
+    void set_min_valid_swa(int slot_id, int pos) {
+        if (slot_id < 0 || slot_id >= max_slots_ || pos <= 0) return;
+        if (pos > min_valid_swa_[(size_t)slot_id]) min_valid_swa_[(size_t)slot_id] = pos;
+    }
+
+    int slot_min_valid_swa(int slot_id) const {
+        if (slot_id < 0 || slot_id >= max_slots_) return 0;
+        return min_valid_swa_[(size_t)slot_id];
+    }
+
+    bool slot_swa_complete(int slot_id, int len = -1) const {
+        if (slot_id < 0 || slot_id >= max_slots_) return false;
+        int mvs = min_valid_swa_[(size_t)slot_id];
+        if (mvs <= 0) return true;
+        int valid_len = (len >= 0) ? len : (int)tokens_[(size_t)slot_id].size();
+        int earliest = (sliding_window_ > 0) ? std::max(0, valid_len - sliding_window_) : 0;
+        return earliest >= mvs;
+    }
+
     void restore_slot(int slot_id, const std::vector<int32_t>& toks) {
         if (slot_id < 0 || slot_id >= max_slots_) return;
         tokens_[(size_t)slot_id] = toks;
@@ -1255,5 +1536,49 @@ public:
         last_touch_[(size_t)slot_id] = ++clock_;
     }
 };
+
+struct ExactDecoderSuffixPlan {
+    int chunk_len = 0;
+    bool encoder_only = false;
+    int suffix_origin = 0;
+};
+
+inline int exact_decoder_suffix_min_valid_swa(int suffix_origin, int min_suffix_rows, int sliding_window) {
+    if (suffix_origin <= 0) return 0;
+    int warmup = (sliding_window > 0 && min_suffix_rows > sliding_window)
+                     ? (min_suffix_rows - sliding_window)
+                     : std::max(0, min_suffix_rows);
+    return suffix_origin + warmup;
+}
+
+inline ExactDecoderSuffixPlan plan_exact_decoder_suffix_chunk(
+    int p, int chunk, int plen, int next_cp, int min_suffix_rows,
+    int current_suffix_origin, bool allow_encoder_only, int block_align = 64) {
+    if (current_suffix_origin > p) current_suffix_origin = 0;
+    int n = std::min(chunk, plen - p);
+    if (next_cp > 0 && p < next_cp && p + n > next_cp) {
+        n = next_cp - p;
+    }
+    if (!allow_encoder_only || min_suffix_rows <= 0 || n <= 0) {
+        return {n, false, current_suffix_origin};
+    }
+    int target = (next_cp > 0 && p < next_cp && next_cp < plen) ? next_cp : plen;
+    if (target - p <= chunk) {
+        return {n, false, current_suffix_origin};
+    }
+    int align = std::max(1, block_align);
+    int max_enc_end = target - min_suffix_rows;
+    int enc_boundary = (max_enc_end > 0) ? ((max_enc_end / align) * align) : 0;
+    if (p < enc_boundary) {
+        if (p + n <= enc_boundary) {
+            return {n, true, p + n};
+        }
+        int enc_len = enc_boundary - p;
+        if (enc_len >= 512 && target - enc_boundary <= chunk) {
+            return {enc_len, true, enc_boundary};
+        }
+    }
+    return {n, false, current_suffix_origin};
+}
 
 } // namespace ink

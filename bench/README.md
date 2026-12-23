@@ -89,7 +89,34 @@ python3 -m bench.pr_check --url http://127.0.0.1:8080 --profile full --label "M5
 
 All throughput runs use `temp=0`, thinking off, and a unique prefix salt per request. Quality checks (enabled by default; disable with `--skip-quality`) verify `/health` and `/v1/models`, SSE (`[DONE]`) vs non-streaming parity, OpenAI string and array `stop` sequences (`finish_reason == "stop"` with zero leaked stop tokens), and deterministic `temp=0` prose coherence + corpus code compilation (gracefully skipping compilers not installed locally). The command prints a copy-paste Markdown PR evidence block.
 
-For releases and quantization changes, maintainers pair `bench.pr_check` and `bench.run` with the full quality gate: `HumanEval` / `HumanEval+`, `gbench` (`avg@3`), and `KL(BF16 || Q)` + `PPL`.
+For releases and quantization changes, maintainers pair `bench.pr_check` and `bench.run` with the full quality gate: `HumanEval` / `HumanEval+`, `gbench` (`avg@3`), `tool-eval-bench` Hard Mode, and `KL(BF16 || Q)` + `PPL`.
+
+## Quality eval harness (`bench.run_quality`)
+
+`bench.run_quality` runs or ingests standardized quality evaluations against any OpenAI-compatible `warpgrid` server and writes normalized JSON files under `bench/evals/<tier>/<box>/<model>/<version>.json`. Whenever `bench/evals/` contains validated results, `python3 -m bench.render` automatically renders a **Quality Evals (`gbench` + TEB Hardmode)** section in `BENCHMARKS.md`.
+
+Supported suites (`--suites gbench,teb-hardmode`):
+
+- **`gbench`**: runs with pinned reproducible defaults:
+  - `GBENCH_LCB_INCLUDE_SELF_REPAIR=0` by default (pass `--lcb-self-repair` to opt in)
+  - `--max-output-tokens 16384` and `--eval-thinking` by default (override with `--no-eval-thinking` / `--max-output-tokens`)
+  - Configurable eval list via `--gbench-evals lcb,cruxeval,ifeval,mmlu_pro`
+- **`teb-hardmode`** ([`SeraphimSerapis/tool-eval-bench`](https://github.com/SeraphimSerapis/tool-eval-bench)):
+  - Runs `tool-eval-bench run --seed 42 --hardmode --format openai --json-file ...` (109 scenarios including Category P Hard Mode)
+  - Install with: `uv tool install git+https://github.com/SeraphimSerapis/tool-eval-bench.git`
+
+```bash
+# Preview exact commands and environment overrides without executing
+python3 -m bench.run_quality --base-url http://127.0.0.1:8080 --model Qwen/Qwen4-35B-A3B --quant FP8 --box dgx-spark-128gb --dry-run
+
+# Run both gbench and TEB Hardmode live against a running server
+python3 -m bench.run_quality --base-url http://127.0.0.1:8080 --model Qwen/Qwen4-35B-A3B --quant FP8 --box dgx-spark-128gb --suites gbench,teb-hardmode
+
+# Ingest verified remote outputs (e.g. from Strix Halo or DGX Spark) into bench/evals/
+python3 -m bench.run_quality --box dgx-spark-tp2 --model DeepSeek-V4.1-Flash --quant EXL3-3.07bpw --warpgrid-version v0.11.0 --git-sha 8f00b16 \
+  --import-gbench-summary /path/to/summary.json \
+  --import-teb-json /path/to/teb.json
+```
 
 ## Checks
 
