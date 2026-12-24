@@ -60,8 +60,7 @@ class EdgeTpuExternalDrafter private constructor(
     internal interface DraftSession : AutoCloseable {
         fun runPrefill(text: String)
         fun clone(): DraftSession
-        fun generateStream(
-            inputText: String,
+        fun decodeStream(
             maxDraftK: Int,
             timeoutMs: Long,
             isClosed: () -> Boolean
@@ -82,14 +81,11 @@ class EdgeTpuExternalDrafter private constructor(
         val draftMs: Long
     )
 
-    private data class ContextSplit(
-        val baseTokens: IntArray,
-        val triggerText: String
-    )
-
     private class PendingDraft(val contextTail: IntArray, val draftedTokens: IntArray)
 
     private class LiteRtDraftSession(private val session: Session) : DraftSession {
+        private val closed = AtomicBoolean(false)
+
         override fun runPrefill(text: String) {
             if (text.isEmpty()) return
             session.runPrefill(listOf(InputData.Text(text)))
@@ -99,8 +95,7 @@ class EdgeTpuExternalDrafter private constructor(
             return LiteRtDraftSession(session.clone())
         }
 
-        override fun generateStream(
-            inputText: String,
+        override fun decodeStream(
             maxDraftK: Int,
             timeoutMs: Long,
             isClosed: () -> Boolean
@@ -111,8 +106,7 @@ class EdgeTpuExternalDrafter private constructor(
             val reachedTarget = AtomicBoolean(false)
             val chunkCount = AtomicInteger(0)
 
-            session.generateContentStream(
-                listOf(InputData.Text(inputText)),
+            session.runDecodeStream(
                 object : ResponseCallback {
                     override fun onNext(response: String) {
                         if (isClosed() || cancelled.get()) return
@@ -170,10 +164,9 @@ class EdgeTpuExternalDrafter private constructor(
         }
 
         override fun close() {
+            if (!closed.compareAndSet(false, true)) return
             try {
-                if (session.isAlive) {
-                    session.close()
-                }
+                session.close()
             } catch (_: Throwable) {
             }
         }
@@ -216,7 +209,6 @@ class EdgeTpuExternalDrafter private constructor(
         const val DEFAULT_CIRCUIT_BREAKER_COOLDOWN_STEPS = 64
         private const val CONTEXT_HEADROOM_TOKENS = 64
         private const val FALLBACK_CONTEXT_TAIL_TOKENS = 128
-        private const val MAX_TRIGGER_SUFFIX_TOKENS = 4
         private const val CANCEL_SETTLE_WAIT_MS = 50L
         private const val MIN_SLIDING_OVERLAP_TOKENS = 16
 
@@ -683,42 +675,12 @@ class EdgeTpuExternalDrafter private constructor(
         return object : DraftSessionFactory {
             override fun createSession(): DraftSession {
                 val sessionCfg = SessionConfig(
-                    samplerConfig = SamplerConfig(topK = 1, topP = 1.0, temperature = 0.0)
+                    samplerConfig = SamplerConfig(topK = 1, topP = 1.0, temperature = 0.0),
+                    applyPromptTemplate = false
                 )
                 return LiteRtDraftSession(eng.createSession(sessionCfg))
             }
         }
-    }
-
-    private fun splitContextForSession(contextTokens: IntArray): ContextSplit? {
-        val maxWindow = (maxNumTokens - CONTEXT_HEADROOM_TOKENS).coerceAtLeast(128)
-        val effectiveTokens = if (contextTokens.size > maxWindow) {
-            contextTokens.copyOfRange(contextTokens.size - maxWindow, contextTokens.size)
-        } else {
-            contextTokens
-        }
-        val maxSuffix = minOf(MAX_TRIGGER_SUFFIX_TOKENS, effectiveTokens.size)
-        for (suffixLen in 1..maxSuffix) {
-            val splitIdx = effectiveTokens.size - suffixLen
-            val candidateTrigger = effectiveTokens.copyOfRange(splitIdx, effectiveTokens.size)
-            val candidateText = detokenizer(candidateTrigger)?.trimEnd('\u0000')
-            if (!candidateText.isNullOrEmpty() && !candidateText.contains('\uFFFD')) {
-                val baseTokens = if (splitIdx == 0) IntArray(0) else effectiveTokens.copyOfRange(0, splitIdx)
-                return ContextSplit(baseTokens, candidateText)
-            }
-        }
-        for (suffixLen in 1..maxSuffix) {
-            val splitIdx = effectiveTokens.size - suffixLen
-            val candidateTrigger = effectiveTokens.copyOfRange(splitIdx, effectiveTokens.size)
-            val candidateText = detokenizer(candidateTrigger)?.trimEnd('\u0000')
-            if (!candidateText.isNullOrEmpty()) {
-                val baseTokens = if (splitIdx == 0) IntArray(0) else effectiveTokens.copyOfRange(0, splitIdx)
-                return ContextSplit(baseTokens, candidateText)
-            }
-        }
-        val fullText = detokenizer(effectiveTokens)?.trimEnd('\u0000')
-        if (fullText.isNullOrBlank()) return null
-        return ContextSplit(IntArray(0), fullText)
     }
 
     private fun detokenizeFallbackTail(contextTokens: IntArray): String? {
@@ -739,14 +701,7 @@ class EdgeTpuExternalDrafter private constructor(
         if (canUseClone) {
             val factory = resolveSessionFactory()
             if (factory != null) {
-                val split = splitContextForSession(contextTokens) ?: return null
-                val stateful = runStatefulSessionDraft(factory, split, cappedK)
-                if (stateful != null) {
-                    return stateful
-                }
-                if (permanentlyDisabled.get()) {
-                    return null
-                }
+                return runStatefulSessionDraft(factory, contextTokens, cappedK)
             }
         }
         if (permanentlyDisabled.get()) {
@@ -775,7 +730,7 @@ class EdgeTpuExternalDrafter private constructor(
 
     private fun runStatefulSessionDraft(
         factory: DraftSessionFactory,
-        split: ContextSplit,
+        contextTokens: IntArray,
         cappedK: Int
     ): SessionDraftResult? {
         return synchronized(sessionLock) {
@@ -783,63 +738,60 @@ class EdgeTpuExternalDrafter private constructor(
             val stillCloneSupported = synchronized(lifecycleLock) { cloneSupported }
             if (!stillCloneSupported) return@synchronized null
 
-            val baseTokens = split.baseTokens
-            val triggerTokenReserve = MAX_TRIGGER_SUFFIX_TOKENS
-            val maxCommittedBudget = (maxNumTokens - CONTEXT_HEADROOM_TOKENS - triggerTokenReserve).coerceAtLeast(128)
+            val maxCommittedBudget = (maxNumTokens - CONTEXT_HEADROOM_TOKENS).coerceAtLeast(128)
+            val effectiveTokens = if (contextTokens.size > maxCommittedBudget) {
+                contextTokens.copyOfRange(contextTokens.size - maxCommittedBudget, contextTokens.size)
+            } else {
+                contextTokens
+            }
             var didReset = false
             var prefillTokenCount = 0
             val prefillStartNs = clockNanos()
 
             try {
                 val existing = baseSession
-                val overlapLen = if (existing != null && !lastPrefillHadReplacementChar) {
-                    findSlidingOverlapLength(committedTokens, baseTokens)
+                val overlapLen = if (existing != null && !lastPrefillHadReplacementChar && committedTotalTokens > 0) {
+                    findSlidingOverlapLength(committedTokens, effectiveTokens)
                 } else {
                     -1
                 }
                 val canReuseIncremental = overlapLen >= 0 &&
-                    (committedTotalTokens + (baseTokens.size - overlapLen)) <= maxCommittedBudget
+                    (committedTotalTokens + (effectiveTokens.size - overlapLen)) <= maxCommittedBudget
                 var reused = false
                 if (existing != null && canReuseIncremental) {
-                    val deltaCount = baseTokens.size - overlapLen
+                    val deltaCount = effectiveTokens.size - overlapLen
                     if (deltaCount == 0) {
-                        committedTokens = baseTokens.copyOf()
+                        committedTokens = effectiveTokens.copyOf()
                         reused = true
                     } else {
-                        val deltaTokens = baseTokens.copyOfRange(overlapLen, baseTokens.size)
+                        val deltaTokens = effectiveTokens.copyOfRange(overlapLen, effectiveTokens.size)
                         val deltaText = detokenizer(deltaTokens)?.trimEnd('\u0000')
                         if (deltaText == null || !deltaText.contains('\uFFFD')) {
                             if (!deltaText.isNullOrEmpty()) {
                                 existing.runPrefill(deltaText)
                             }
                             prefillTokenCount = deltaCount
-                            committedTokens = baseTokens.copyOf()
+                            committedTokens = effectiveTokens.copyOf()
                             committedTotalTokens += deltaCount
                             reused = true
                         }
                     }
                 }
                 if (!reused) {
+                    val baseText = detokenizer(effectiveTokens)?.trimEnd('\u0000')
+                    if (baseText.isNullOrEmpty()) {
+                        closeBaseSessionLocked()
+                        return@synchronized null
+                    }
                     closeBaseSessionLocked()
                     val fresh = factory.createSession()
                     baseSession = fresh
                     didReset = true
-                    if (baseTokens.isNotEmpty()) {
-                        val baseText = detokenizer(baseTokens)?.trimEnd('\u0000')
-                        if (!baseText.isNullOrEmpty()) {
-                            fresh.runPrefill(baseText)
-                            lastPrefillHadReplacementChar = baseText.contains('\uFFFD')
-                        } else {
-                            lastPrefillHadReplacementChar = false
-                        }
-                        prefillTokenCount = baseTokens.size
-                        committedTokens = baseTokens.copyOf()
-                        committedTotalTokens = baseTokens.size
-                    } else {
-                        committedTokens = IntArray(0)
-                        committedTotalTokens = 0
-                        lastPrefillHadReplacementChar = false
-                    }
+                    fresh.runPrefill(baseText)
+                    lastPrefillHadReplacementChar = baseText.contains('\uFFFD')
+                    prefillTokenCount = effectiveTokens.size
+                    committedTokens = effectiveTokens.copyOf()
+                    committedTotalTokens = effectiveTokens.size
                 }
             } catch (e: Throwable) {
                 closeBaseSessionLocked()
@@ -883,8 +835,7 @@ class EdgeTpuExternalDrafter private constructor(
             activeDraftSession.set(cloned)
             val outcome = try {
                 cloned.use { draftSession ->
-                    draftSession.generateStream(
-                        inputText = split.triggerText,
+                    draftSession.decodeStream(
                         maxDraftK = cappedK,
                         timeoutMs = timeoutMs,
                         isClosed = { closed.get() }
@@ -980,7 +931,7 @@ class EdgeTpuExternalDrafter private constructor(
                 if (closed.get()) {
                     return LiteRtDraftOutcome(null, timedOut = false)
                 }
-                conv.sendMessageAsync(
+                conv.sendMessageStream(
                     Message.user(prompt),
                     object : MessageCallback {
                         override fun onMessage(message: Message) {
