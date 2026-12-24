@@ -1,5 +1,27 @@
 # WarpLink — WAN & Metro Distributed Inference Transport
 
+## TL;DR — What Is WarpLink? (Plain English)
+
+If you're new to WarpGrid, **WarpLink** is the networking layer that lets multiple machines work together to run one LLM — even when those machines have **different GPUs** (Apple Silicon Metal + AMD ROCm + NVIDIA CUDA) or sit on **different networks** (LAN, Wi-Fi, or across cloud regions).
+
+**Does adding more nodes make inference faster or slower?** It depends on which multi-node mode you use:
+
+| Mode | What it splits | Adding nodes... | Best for |
+|---|---|---|---|
+| **Tensor Parallelism (TP)** *(e.g. 2× DGX Spark over 200GbE RDMA)* | Splits every layer across matched GPUs so both memory pools read weights in parallel | **Increases both speed and VRAM capacity** (e.g. `43–81 tok/s` on DeepSeek-V4.1-Flash, `22–26 tok/s` on 422B NemoChonk-Flash) | Maximum single-stream (`c=1`) speed on fast local interconnects |
+| **Dense Pipeline Parallelism (PP)** *(WarpLink)* | Splits layers sequentially across machines (e.g. layers `0–25` on a Mac, `26–51` on a Strix Halo or Spark) | **Increases total VRAM capacity** so you can run models that don't fit on one box, with a small per-hop network cost (`~1.8%` delta across AWS AZs; speculative batching packs `K+1` tokens per RTT) | Pooling mismatched hardware or running across LAN/WAN |
+| **MoE Expert Pool (EP)** *(WarpLink)* | Keeps the fast backbone local and parks overflow MoE experts in another machine's RAM/VRAM | **Increases capacity without NVMe swapping** (pools heterogeneous RAM across CUDA + Metal + ROCm) | Fitting giant MoE models across a mixed homelab |
+
+**Wait — why do some single-machine M5 Max / Strix Halo numbers say `10–15 tok/s`?**
+Those `10–15 tok/s` figures are for **422B-parameter NemoChonk-Flash (~280 GB)** running on a **single 96–128 GB machine** by streaming overflow experts from NVMe/remote memory (a model 2–3× larger than the machine's RAM). On models that fit in memory, M5 Max and Strix Halo run at full memory-bandwidth speed:
+- **Qwen4-35B-A3B on Apple M5 Max:** `78–106 tok/s` (`c=1`, no-spec), `123–158 tok/s` with speculative decoding (`400+ tok/s` batched)
+- **Qwen4-35B-A3B on AMD Strix Halo:** `45 tok/s` (`c=1`, no-spec), `73–76 tok/s` with DFlash2
+- **NemoChonk-Nano-95B on Apple M5 Max:** `46–69 tok/s` (`k=0`), `95 tok/s` with MTP
+
+---
+
+## Architecture Overview
+
 **WarpLink** is WarpGrid's ExitLag-inspired, LLM-aware distributed transport layer for **Dense Pipeline Parallelism (PP)** and **MoE Expert Pool (EP)** across heterogeneous multi-vendor clusters (**Apple Metal 4.0**, **AMD ROCm**, and **NVIDIA CUDA**).
 
 Instead of requiring a proprietary VPN or private PoP relay network, WarpLink combines multipath hedging and packet-loss immunity with LLM-specific activation compression and speculative RTT amortization directly inside `src/pp_comm.hpp`, `src/pp_wan_scheduler.hpp`, `src/expert_pool.hpp`, and `src/warplink_ws.hpp`.
