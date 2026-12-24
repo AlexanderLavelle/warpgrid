@@ -1171,6 +1171,339 @@ void test_fitq2_nemochonk_moe_relu2_mixed_codes() {
     CHECK_HIP(hipFree(d_w2t));
 }
 
+void test_fitq2_prefill_and_qwen4_decode_shapes() {
+    std::mt19937 rng(20261225u);
+    std::uniform_real_distribution<float> dist_x(-0.5f, 0.5f);
+    std::uniform_real_distribution<float> dist_s(0.01f, 0.04f);
+
+    struct Shape { uint32_t M, N, K, rin, rout; int code_id; };
+    const Shape shapes[] = {
+        {1u, 512u, 2048u, 128u, 128u, 1046},
+        {1u, 2048u, 512u, 128u, 128u, 1046},
+        {1u, 2048u, 4096u, 128u, 128u, 1046},
+        {20u, 512u, 256u, 128u, 128u, 1046},
+        {20u, 256u, 256u, 128u, 1u, 2030},
+    };
+    bool all_ok = true;
+    for (const Shape& sh : shapes) {
+        const auto desc = ink::fitq2::lookup(sh.code_id);
+        const uint32_t W = static_cast<uint32_t>(desc.words());
+        const float unit = desc.unit_f32();
+        const float centre = desc.centre;
+        const uint32_t nt_n = sh.N >> 4u;
+        const uint32_t nt_k = sh.K >> 4u;
+
+        std::vector<__hip_bfloat16> h_x_bf16(static_cast<size_t>(sh.M) * sh.K);
+        std::vector<float> h_x(static_cast<size_t>(sh.M) * sh.K);
+        for (size_t i = 0u; i < h_x.size(); ++i) {
+            h_x_bf16[i] = __float2bfloat16(dist_x(rng));
+            h_x[i] = __bfloat162float(h_x_bf16[i]);
+        }
+        std::vector<uint32_t> h_st(static_cast<size_t>(nt_k) * nt_n * W);
+        for (uint32_t& w : h_st) w = rng();
+        std::vector<uint16_t> h_sr(sh.N);
+        for (uint16_t& s : h_sr) s = float_to_f16_bits(dist_s(rng));
+        std::vector<uint32_t> h_is((sh.K + 31u) / 32u);
+        for (uint32_t& b : h_is) b = rng();
+        std::vector<uint32_t> h_os((sh.N + 31u) / 32u);
+        for (uint32_t& b : h_os) b = rng();
+
+        std::vector<float> w_rot(static_cast<size_t>(sh.N) * sh.K);
+        ink::fitq2::reconstruct_rotated_f32(
+            desc,
+            reinterpret_cast<const uint8_t*>(h_st.data()),
+            h_st.size() * sizeof(uint32_t),
+            h_sr.data(),
+            h_sr.size(),
+            sh.N,
+            sh.K,
+            w_rot.data(),
+            w_rot.size(),
+            unit);
+        std::vector<float> x_rot(h_x.size());
+        if (sh.rin > 1u) cpu_fwht_rot(h_x.data(), h_is.data(), x_rot.data(), sh.M, sh.K, sh.rin, false);
+        else x_rot = h_x;
+
+        std::vector<float> y_tilde(static_cast<size_t>(sh.M) * sh.N, 0.0f);
+        for (uint32_t m = 0u; m < sh.M; ++m) {
+            for (uint32_t r = 0u; r < sh.N; ++r) {
+                float acc = 0.0f;
+                for (uint32_t c = 0u; c < sh.K; ++c) {
+                    acc += w_rot[static_cast<size_t>(r) * sh.K + c] * x_rot[static_cast<size_t>(m) * sh.K + c];
+                }
+                y_tilde[static_cast<size_t>(m) * sh.N + r] = acc;
+            }
+        }
+        std::vector<float> ref_y(y_tilde.size());
+        if (sh.rout > 1u) cpu_fwht_rot(y_tilde.data(), h_os.data(), ref_y.data(), sh.M, sh.N, sh.rout, true);
+        else ref_y = y_tilde;
+
+        __hip_bfloat16 *d_xbf = nullptr, *d_ybf = nullptr;
+        float *d_xrot = nullptr, *d_yt = nullptr, *d_yf = nullptr;
+        uint32_t *d_st = nullptr, *d_is = nullptr, *d_os = nullptr;
+        uint16_t* d_sr = nullptr;
+        CHECK_HIP(hipMalloc(&d_xbf, h_x_bf16.size() * sizeof(__hip_bfloat16)));
+        CHECK_HIP(hipMalloc(&d_ybf, ref_y.size() * sizeof(__hip_bfloat16)));
+        CHECK_HIP(hipMalloc(&d_xrot, h_x.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_yt, ref_y.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_yf, ref_y.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_st, h_st.size() * sizeof(uint32_t)));
+        CHECK_HIP(hipMalloc(&d_sr, h_sr.size() * sizeof(uint16_t)));
+        CHECK_HIP(hipMalloc(&d_is, h_is.size() * sizeof(uint32_t)));
+        CHECK_HIP(hipMalloc(&d_os, h_os.size() * sizeof(uint32_t)));
+        CHECK_HIP(hipMemcpy(d_xbf, h_x_bf16.data(), h_x_bf16.size() * sizeof(__hip_bfloat16), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_st, h_st.data(), h_st.size() * sizeof(uint32_t), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_sr, h_sr.data(), h_sr.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_is, h_is.data(), h_is.size() * sizeof(uint32_t), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_os, h_os.data(), h_os.size() * sizeof(uint32_t), hipMemcpyHostToDevice));
+
+        ink::rocm_fitq::launch_fitq2_packed_linear_bf16(
+            d_xbf, d_st, d_sr,
+            (sh.rin > 1u) ? d_is : nullptr,
+            (sh.rout > 1u) ? d_os : nullptr,
+            d_xrot, d_yt, d_ybf, nullptr,
+            sh.M, sh.N, sh.K, static_cast<uint32_t>(sh.code_id), unit, centre, sh.rin, sh.rout, nullptr);
+        ink::rocm_fitq::launch_fitq2_packed_linear_bf16(
+            d_xbf, d_st, d_sr,
+            (sh.rin > 1u) ? d_is : nullptr,
+            (sh.rout > 1u) ? d_os : nullptr,
+            d_xrot, d_yt, nullptr, d_yf,
+            sh.M, sh.N, sh.K, static_cast<uint32_t>(sh.code_id), unit, centre, sh.rin, sh.rout, nullptr);
+        CHECK_HIP(hipDeviceSynchronize());
+
+        std::vector<__hip_bfloat16> got_bf(ref_y.size());
+        std::vector<float> got_f(ref_y.size());
+        CHECK_HIP(hipMemcpy(got_bf.data(), d_ybf, got_bf.size() * sizeof(__hip_bfloat16), hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(got_f.data(), d_yf, got_f.size() * sizeof(float), hipMemcpyDeviceToHost));
+
+        float max_ref = 0.0f;
+        float max_f = 0.0f;
+        float max_bf = 0.0f;
+        for (size_t i = 0u; i < ref_y.size(); ++i) {
+            max_ref = std::max(max_ref, std::fabs(ref_y[i]));
+            max_f = std::max(max_f, std::fabs(got_f[i] - ref_y[i]));
+            const float ref_bf = __bfloat162float(__float2bfloat16(ref_y[i]));
+            max_bf = std::max(max_bf, std::fabs(__bfloat162float(got_bf[i]) - ref_bf));
+        }
+        const float tol_f = std::max(5e-3f, 0.015f * max_ref);
+        const float tol_bf = std::max(2e-2f, 0.025f * max_ref);
+        if (max_f > tol_f || max_bf > tol_bf) {
+            printf("  fitq2 shape code=%s M=%u N=%u K=%u rin=%u rout=%u max_ref=%g max_f=%g max_bf=%g\n",
+                   desc.name, sh.M, sh.N, sh.K, sh.rin, sh.rout, max_ref, max_f, max_bf);
+            all_ok = false;
+        }
+        CHECK_HIP(hipFree(d_xbf));
+        CHECK_HIP(hipFree(d_ybf));
+        CHECK_HIP(hipFree(d_xrot));
+        CHECK_HIP(hipFree(d_yt));
+        CHECK_HIP(hipFree(d_yf));
+        CHECK_HIP(hipFree(d_st));
+        CHECK_HIP(hipFree(d_sr));
+        CHECK_HIP(hipFree(d_is));
+        CHECK_HIP(hipFree(d_os));
+    }
+    check_true("fitq2_prefill_and_qwen4_decode_shapes", all_ok);
+}
+
+void test_fitq2_qwen4_moe_decode_and_prefill_parity() {
+    std::mt19937 rng(515151u);
+    std::uniform_real_distribution<float> dist_x(-0.5f, 0.5f);
+    std::uniform_real_distribution<float> dist_s(0.05f, 0.12f);
+
+    const uint32_t E = 8u;
+    const uint32_t K_top = 4u;
+    const uint32_t D = 256u;
+    const uint32_t inter = 256u;
+    const uint32_t inter2 = inter * 2u;
+    const uint32_t gu_rin = 128u;
+    const uint32_t gu_rout = 128u;
+    const uint32_t dn_rin = 128u;
+    const uint32_t dn_rout = 128u;
+    const int gu_codes[8] = {2020, 10325, 2030, 10235, 4, 2030, 10325, 10235};
+    const int dn_codes[8] = {2030, 10235, 4, 2020, 10325, 10235, 2030, 4};
+
+    std::vector<ink::Qwen4FitqExpertDesc> descs(E);
+    std::vector<uint32_t> gu_streams, dn_streams, gu_osigns, dn_osigns, dn_isigns;
+    std::vector<uint16_t> gu_srow, dn_srow;
+    std::vector<uint32_t> gu_isigns((D + 31u) / 32u);
+    for (uint32_t& b : gu_isigns) b = rng();
+
+    for (uint32_t e = 0u; e < E; ++e) {
+        const auto c1 = ink::fitq2::lookup(gu_codes[e]);
+        const auto c2 = ink::fitq2::lookup(dn_codes[e]);
+        auto& d = descs[e];
+        d.gu_code_id = static_cast<uint32_t>(c1.code_id);
+        d.gu_W = static_cast<uint32_t>(c1.words());
+        d.gu_unit = c1.unit_f32();
+        d.gu_centre = c1.centre;
+        d.gu_streams_off = static_cast<uint64_t>(gu_streams.size());
+        d.gu_srow_off = static_cast<uint64_t>(gu_srow.size());
+        d.gu_osigns_off = static_cast<uint64_t>(gu_osigns.size());
+        const size_t n1 = static_cast<size_t>(D >> 4u) * (inter2 >> 4u) * d.gu_W;
+        for (size_t i = 0u; i < n1; ++i) gu_streams.push_back(rng());
+        for (uint32_t i = 0u; i < inter2; ++i) gu_srow.push_back(float_to_f16_bits(dist_s(rng)));
+        for (uint32_t i = 0u; i < (inter2 + 31u) / 32u; ++i) gu_osigns.push_back(rng());
+
+        d.dn_code_id = static_cast<uint32_t>(c2.code_id);
+        d.dn_W = static_cast<uint32_t>(c2.words());
+        d.dn_unit = c2.unit_f32();
+        d.dn_centre = c2.centre;
+        d.dn_streams_off = static_cast<uint64_t>(dn_streams.size());
+        d.dn_srow_off = static_cast<uint64_t>(dn_srow.size());
+        d.dn_osigns_off = static_cast<uint64_t>(dn_osigns.size());
+        d.dn_isigns_off = static_cast<uint64_t>(dn_isigns.size());
+        const size_t n2 = static_cast<size_t>(inter >> 4u) * (D >> 4u) * d.dn_W;
+        for (size_t i = 0u; i < n2; ++i) dn_streams.push_back(rng());
+        for (uint32_t i = 0u; i < D; ++i) dn_srow.push_back(float_to_f16_bits(dist_s(rng)));
+        for (uint32_t i = 0u; i < (D + 31u) / 32u; ++i) dn_osigns.push_back(rng());
+        for (uint32_t i = 0u; i < (inter + 31u) / 32u; ++i) dn_isigns.push_back(rng());
+    }
+
+    bool all_ok = true;
+    for (uint32_t T : {1u, 20u}) {
+        const uint32_t slots = T * K_top;
+        std::vector<__hip_bfloat16> h_x_bf16(static_cast<size_t>(T) * D);
+        std::vector<float> h_x(static_cast<size_t>(T) * D);
+        for (size_t i = 0u; i < h_x.size(); ++i) {
+            h_x_bf16[i] = __float2bfloat16(dist_x(rng));
+            h_x[i] = __bfloat162float(h_x_bf16[i]);
+        }
+        std::vector<int32_t> h_ids(slots);
+        std::vector<float> h_w(slots);
+        for (uint32_t t = 0u; t < T; ++t) {
+            for (uint32_t k = 0u; k < K_top; ++k) {
+                h_ids[t * K_top + k] = (t == 3u && k == 3u) ? -1 : static_cast<int32_t>((t * 3u + k) % E);
+                h_w[t * K_top + k] = 0.25f * (1.0f + 0.05f * static_cast<float>(k));
+            }
+        }
+
+        std::vector<float> x_rot(h_x.size());
+        cpu_fwht_rot(h_x.data(), gu_isigns.data(), x_rot.data(), T, D, gu_rin, false);
+        std::vector<float> ref_out(static_cast<size_t>(T) * D, 0.0f);
+        for (uint32_t t = 0u; t < T; ++t) {
+            for (uint32_t k = 0u; k < K_top; ++k) {
+                const int32_t eid = h_ids[t * K_top + k];
+                if (eid < 0) continue;
+                const auto& d = descs[static_cast<uint32_t>(eid)];
+                const auto c1 = ink::fitq2::lookup(static_cast<int>(d.gu_code_id));
+                const auto c2 = ink::fitq2::lookup(static_cast<int>(d.dn_code_id));
+                std::vector<float> gu_mat(static_cast<size_t>(inter2) * D);
+                ink::fitq2::reconstruct_rotated_f32(
+                    c1, reinterpret_cast<const uint8_t*>(gu_streams.data() + d.gu_streams_off),
+                    static_cast<size_t>(D >> 4u) * (inter2 >> 4u) * d.gu_W * sizeof(uint32_t),
+                    gu_srow.data() + d.gu_srow_off, inter2, inter2, D, gu_mat.data(), gu_mat.size(), d.gu_unit);
+                std::vector<float> gu_tilde(inter2, 0.0f);
+                for (uint32_t r = 0u; r < inter2; ++r) {
+                    float s = 0.0f;
+                    for (uint32_t c = 0u; c < D; ++c) s += gu_mat[static_cast<size_t>(r) * D + c] * x_rot[static_cast<size_t>(t) * D + c];
+                    gu_tilde[r] = s;
+                }
+                std::vector<float> gu(inter2);
+                cpu_fwht_rot(gu_tilde.data(), gu_osigns.data() + d.gu_osigns_off, gu.data(), 1u, inter2, gu_rout, true);
+                std::vector<float> act(inter);
+                for (uint32_t i = 0u; i < inter; ++i) {
+                    const float g = gu[i];
+                    act[i] = (g / (1.0f + std::exp(-g))) * gu[inter + i];
+                }
+                std::vector<float> act_rot(inter);
+                cpu_fwht_rot(act.data(), dn_isigns.data() + d.dn_isigns_off, act_rot.data(), 1u, inter, dn_rin, false);
+                std::vector<float> dn_mat(static_cast<size_t>(D) * inter);
+                ink::fitq2::reconstruct_rotated_f32(
+                    c2, reinterpret_cast<const uint8_t*>(dn_streams.data() + d.dn_streams_off),
+                    static_cast<size_t>(inter >> 4u) * (D >> 4u) * d.dn_W * sizeof(uint32_t),
+                    dn_srow.data() + d.dn_srow_off, D, D, inter, dn_mat.data(), dn_mat.size(), d.dn_unit);
+                std::vector<float> dn_tilde(D, 0.0f);
+                for (uint32_t r = 0u; r < D; ++r) {
+                    float s = 0.0f;
+                    for (uint32_t c = 0u; c < inter; ++c) s += dn_mat[static_cast<size_t>(r) * inter + c] * act_rot[c];
+                    dn_tilde[r] = s;
+                }
+                std::vector<float> dn(D);
+                cpu_fwht_rot(dn_tilde.data(), dn_osigns.data() + d.dn_osigns_off, dn.data(), 1u, D, dn_rout, true);
+                for (uint32_t r = 0u; r < D; ++r) ref_out[static_cast<size_t>(t) * D + r] += h_w[t * K_top + k] * dn[r];
+            }
+        }
+
+        __hip_bfloat16 *d_x = nullptr, *d_out = nullptr;
+        int32_t* d_ids = nullptr;
+        float *d_w = nullptr, *d_xrot = nullptr, *d_gut = nullptr, *d_act = nullptr, *d_dnt = nullptr;
+        ink::Qwen4FitqExpertDesc* d_descs = nullptr;
+        uint32_t *d_gust = nullptr, *d_guos = nullptr, *d_guis = nullptr, *d_dnst = nullptr, *d_dnos = nullptr, *d_dnis = nullptr;
+        uint16_t *d_gusr = nullptr, *d_dnsr = nullptr;
+        CHECK_HIP(hipMalloc(&d_x, h_x_bf16.size() * sizeof(__hip_bfloat16)));
+        CHECK_HIP(hipMalloc(&d_out, ref_out.size() * sizeof(__hip_bfloat16)));
+        CHECK_HIP(hipMalloc(&d_ids, h_ids.size() * sizeof(int32_t)));
+        CHECK_HIP(hipMalloc(&d_w, h_w.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_descs, descs.size() * sizeof(ink::Qwen4FitqExpertDesc)));
+        CHECK_HIP(hipMalloc(&d_gust, gu_streams.size() * sizeof(uint32_t)));
+        CHECK_HIP(hipMalloc(&d_gusr, gu_srow.size() * sizeof(uint16_t)));
+        CHECK_HIP(hipMalloc(&d_guos, gu_osigns.size() * sizeof(uint32_t)));
+        CHECK_HIP(hipMalloc(&d_guis, gu_isigns.size() * sizeof(uint32_t)));
+        CHECK_HIP(hipMalloc(&d_dnst, dn_streams.size() * sizeof(uint32_t)));
+        CHECK_HIP(hipMalloc(&d_dnsr, dn_srow.size() * sizeof(uint16_t)));
+        CHECK_HIP(hipMalloc(&d_dnos, dn_osigns.size() * sizeof(uint32_t)));
+        CHECK_HIP(hipMalloc(&d_dnis, dn_isigns.size() * sizeof(uint32_t)));
+        CHECK_HIP(hipMalloc(&d_xrot, h_x.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_gut, static_cast<size_t>(slots) * inter2 * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_act, static_cast<size_t>(slots) * inter * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_dnt, static_cast<size_t>(slots) * D * sizeof(float)));
+
+        CHECK_HIP(hipMemcpy(d_x, h_x_bf16.data(), h_x_bf16.size() * sizeof(__hip_bfloat16), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_ids, h_ids.data(), h_ids.size() * sizeof(int32_t), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_w, h_w.data(), h_w.size() * sizeof(float), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_descs, descs.data(), descs.size() * sizeof(ink::Qwen4FitqExpertDesc), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_gust, gu_streams.data(), gu_streams.size() * sizeof(uint32_t), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_gusr, gu_srow.data(), gu_srow.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_guos, gu_osigns.data(), gu_osigns.size() * sizeof(uint32_t), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_guis, gu_isigns.data(), gu_isigns.size() * sizeof(uint32_t), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_dnst, dn_streams.data(), dn_streams.size() * sizeof(uint32_t), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_dnsr, dn_srow.data(), dn_srow.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_dnos, dn_osigns.data(), dn_osigns.size() * sizeof(uint32_t), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_dnis, dn_isigns.data(), dn_isigns.size() * sizeof(uint32_t), hipMemcpyHostToDevice));
+
+        ink::rocm_fitq::launch_fitq2_qwen4_moe_bf16(
+            d_x, d_ids, d_w, d_descs,
+            d_gust, d_gusr, d_guos, d_guis,
+            d_dnst, d_dnsr, d_dnos, d_dnis,
+            d_xrot, d_gut, d_act, d_dnt, d_out,
+            T, K_top, D, inter, gu_rin, gu_rout, dn_rin, dn_rout, nullptr);
+        CHECK_HIP(hipDeviceSynchronize());
+
+        std::vector<__hip_bfloat16> got(ref_out.size());
+        CHECK_HIP(hipMemcpy(got.data(), d_out, got.size() * sizeof(__hip_bfloat16), hipMemcpyDeviceToHost));
+        float max_err = 0.0f;
+        float max_ref = 0.0f;
+        for (size_t i = 0u; i < ref_out.size(); ++i) {
+            const float r = __bfloat162float(__float2bfloat16(ref_out[i]));
+            max_ref = std::max(max_ref, std::fabs(r));
+            max_err = std::max(max_err, std::fabs(__bfloat162float(got[i]) - r));
+        }
+        const float tol = std::max(1e-3f, 0.02f * max_ref);
+        if (max_ref < 0.01f || max_err > tol) {
+            printf("  fitq2_qwen4_moe T=%u max_ref=%g max_err=%g tol=%g\n", T, max_ref, max_err, tol);
+            all_ok = false;
+        }
+        CHECK_HIP(hipFree(d_x));
+        CHECK_HIP(hipFree(d_out));
+        CHECK_HIP(hipFree(d_ids));
+        CHECK_HIP(hipFree(d_w));
+        CHECK_HIP(hipFree(d_descs));
+        CHECK_HIP(hipFree(d_gust));
+        CHECK_HIP(hipFree(d_gusr));
+        CHECK_HIP(hipFree(d_guos));
+        CHECK_HIP(hipFree(d_guis));
+        CHECK_HIP(hipFree(d_dnst));
+        CHECK_HIP(hipFree(d_dnsr));
+        CHECK_HIP(hipFree(d_dnos));
+        CHECK_HIP(hipFree(d_dnis));
+        CHECK_HIP(hipFree(d_xrot));
+        CHECK_HIP(hipFree(d_gut));
+        CHECK_HIP(hipFree(d_act));
+        CHECK_HIP(hipFree(d_dnt));
+    }
+    check_true("fitq2_qwen4_moe_decode_and_prefill_parity", all_ok);
+}
+
 }
 
 int main() {
@@ -1182,6 +1515,8 @@ int main() {
     test_exl3_decoder_policy_all_bitrates();
     test_fitq2_packed_all_15_codes();
     test_fitq2_nemochonk_moe_relu2_mixed_codes();
+    test_fitq2_prefill_and_qwen4_decode_shapes();
+    test_fitq2_qwen4_moe_decode_and_prefill_parity();
     printf("=== ROCm Quant Skeleton Summary: %d PASS, %d FAIL ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
