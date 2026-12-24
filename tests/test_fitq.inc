@@ -1827,6 +1827,241 @@ static void test_fitq2_malformed_and_bounds_rejection() {
     }));
 }
 
+namespace fitq2_loader_test {
+
+struct StTensorSpec {
+    std::string name;
+    std::string dtype;
+    std::vector<int64_t> shape;
+    std::vector<uint8_t> bytes;
+};
+
+static inline std::vector<uint8_t> build_safetensors_shard(
+    const std::vector<StTensorSpec>& specs) {
+    std::vector<uint8_t> data;
+    std::string hdr = "{\"__metadata__\":{\"format\":\"fitq\",\"version\":\"2.0-dev\"}";
+    for (const auto& s : specs) {
+        while ((data.size() & 7u) != 0u) data.push_back(0u);
+        const size_t s0 = data.size();
+        data.insert(data.end(), s.bytes.begin(), s.bytes.end());
+        const size_t s1 = data.size();
+        hdr += "," + json::escape_str(s.name) + ":{\"dtype\":" + json::escape_str(s.dtype) + ",\"shape\":[";
+        for (size_t i = 0u; i < s.shape.size(); ++i) {
+            if (i > 0u) hdr += ",";
+            hdr += std::to_string(s.shape[i]);
+        }
+        hdr += "],\"data_offsets\":[" + std::to_string(s0) + "," + std::to_string(s1) + "]}";
+    }
+    hdr += "}";
+    std::vector<uint8_t> out;
+    fitq_test::append_u64_le(out, static_cast<uint64_t>(hdr.size()));
+    out.insert(out.end(), hdr.begin(), hdr.end());
+    out.insert(out.end(), data.begin(), data.end());
+    return out;
+}
+
+static inline std::vector<uint8_t> u32_vec_to_bytes(const std::vector<uint32_t>& v) {
+    std::vector<uint8_t> out(v.size() * sizeof(uint32_t));
+    if (!out.empty()) std::memcpy(out.data(), v.data(), out.size());
+    return out;
+}
+
+static inline std::vector<uint8_t> u16_vec_to_bytes(const std::vector<uint16_t>& v) {
+    std::vector<uint8_t> out(v.size() * sizeof(uint16_t));
+    if (!out.empty()) std::memcpy(out.data(), v.data(), out.size());
+    return out;
+}
+
+static inline std::vector<uint8_t> f32_vec_to_bytes(const std::vector<float>& v) {
+    std::vector<uint8_t> out(v.size() * sizeof(float));
+    if (!out.empty()) std::memcpy(out.data(), v.data(), out.size());
+    return out;
+}
+
+}
+
+static void test_fitq2_swar_decoder_parity_all_15_trellis_codes() {
+    std::mt19937 rng(20261224u);
+    for (size_t ci = 0u; ci < ink::fitq2::kFitq2CodeCount; ++ci) {
+        const auto& desc = ink::fitq2::FITQ2_CODE_TABLE[ci];
+        if (desc.family == ink::fitq2::Family::plain8) continue;
+        const size_t nwords = static_cast<size_t>(desc.words());
+        std::vector<uint32_t> tile_words(nwords);
+        for (int trial = 0; trial < 8; ++trial) {
+            for (size_t w = 0u; w < nwords; ++w) tile_words[w] = rng();
+            uint8_t ref_q[256] = {};
+            ink::fitq2::decode_tile_u8(
+                desc,
+                reinterpret_cast<const uint8_t*>(tile_words.data()),
+                tile_words.size() * sizeof(uint32_t),
+                ref_q);
+            for (uint32_t step = 0u; step < 64u; ++step) {
+                const uint32_t packed4 = ink::fitq2::swar_decode4_u8(desc, tile_words.data(), step);
+                EXPECT_EQ(static_cast<uint8_t>(packed4 & 0xFFu), ref_q[step * 4u + 0u]);
+                EXPECT_EQ(static_cast<uint8_t>((packed4 >> 8u) & 0xFFu), ref_q[step * 4u + 1u]);
+                EXPECT_EQ(static_cast<uint8_t>((packed4 >> 16u) & 0xFFu), ref_q[step * 4u + 2u]);
+                EXPECT_EQ(static_cast<uint8_t>((packed4 >> 24u) & 0xFFu), ref_q[step * 4u + 3u]);
+            }
+        }
+    }
+}
+
+static void test_fitq2_store_multishard_and_expert_packing() {
+    using namespace fitq2_loader_test;
+    namespace fs = std::filesystem;
+
+    std::error_code ec;
+    const fs::path base = fs::temp_directory_path() / ("warpgrid_fitq2_store_test_" + std::to_string(getpid()));
+    fs::remove_all(base, ec);
+    fs::create_directories(base, ec);
+
+    std::mt19937 rng(7331u);
+    const uint32_t D = 128u;
+    const uint32_t inter = 128u;
+    const uint32_t inter2 = 256u;
+
+    std::vector<uint32_t> sign_d(D / 32u);
+    for (uint32_t& x : sign_d) x = rng();
+    std::vector<uint32_t> sign_i(inter / 32u);
+    for (uint32_t& x : sign_i) x = rng();
+    std::vector<uint32_t> sign_i2(inter2 / 32u);
+    for (uint32_t& x : sign_i2) x = rng();
+
+    const auto& c_gu0 = ink::fitq2::lookup("fq0p5");
+    const auto& c_dn0 = ink::fitq2::lookup("fq0p75");
+    const auto& c_gu1 = ink::fitq2::lookup("fq3p5");
+    const auto& c_dn1 = ink::fitq2::lookup("fq6");
+
+    auto rand_words = [&](size_t n) {
+        std::vector<uint32_t> v(n);
+        for (uint32_t& x : v) x = rng();
+        return v;
+    };
+    const auto gu0_st = rand_words((inter2 / 16u) * (D / 16u) * static_cast<size_t>(c_gu0.words()));
+    const auto dn0_st = rand_words((D / 16u) * (inter / 16u) * static_cast<size_t>(c_dn0.words()));
+    const auto gu1_st = rand_words((inter2 / 16u) * (D / 16u) * static_cast<size_t>(c_gu1.words()));
+    const auto dn1_st = rand_words((D / 16u) * (inter / 16u) * static_cast<size_t>(c_dn1.words()));
+    const std::vector<uint16_t> srow_i2(inter2, 0x3C00u);
+    const std::vector<uint16_t> srow_d(D, 0x3C00u);
+    const std::vector<float> exact_f32 = {1.0f, -2.5f, 0.25f, 4.0f};
+    const std::vector<uint16_t> exact_f16 = {0x3C00u, 0xC000u, 0x3400u, 0x4400u};
+    const std::vector<uint8_t> emb_u8 = {128u, 130u, 126u, 129u, 128u, 127u, 132u, 124u};
+    const std::vector<uint16_t> emb_sc = {0x3C00u, 0x3800u};
+
+    const auto shard0 = build_safetensors_shard({
+        {"s_d.bits", "U32", {static_cast<int64_t>(D / 32u)}, u32_vec_to_bytes(sign_d)},
+        {"s_i.bits", "U32", {static_cast<int64_t>(inter / 32u)}, u32_vec_to_bytes(sign_i)},
+        {"norm_f32.data", "F32", {4}, f32_vec_to_bytes(exact_f32)},
+        {"norm_f16.data", "F16", {4}, u16_vec_to_bytes(exact_f16)},
+        {"emb.u8", "U8", {2, 4}, emb_u8},
+        {"emb.scale", "F16", {2}, u16_vec_to_bytes(emb_sc)},
+    });
+    const auto shard1 = build_safetensors_shard({
+        {"e0_gu.streams", "U32", {static_cast<int64_t>(gu0_st.size())}, u32_vec_to_bytes(gu0_st)},
+        {"e0_gu.s_row", "F16", {static_cast<int64_t>(inter2)}, u16_vec_to_bytes(srow_i2)},
+        {"e0_gu.os", "U32", {static_cast<int64_t>(inter2 / 32u)}, u32_vec_to_bytes(sign_i2)},
+        {"e0_dn.streams", "U32", {static_cast<int64_t>(dn0_st.size())}, u32_vec_to_bytes(dn0_st)},
+        {"e0_dn.s_row", "F16", {static_cast<int64_t>(D)}, u16_vec_to_bytes(srow_d)},
+        {"e0_dn.os", "U32", {static_cast<int64_t>(D / 32u)}, u32_vec_to_bytes(sign_d)},
+        {"e1_gu.streams", "U32", {static_cast<int64_t>(gu1_st.size())}, u32_vec_to_bytes(gu1_st)},
+        {"e1_gu.s_row", "F16", {static_cast<int64_t>(inter2)}, u16_vec_to_bytes(srow_i2)},
+        {"e1_gu.os", "U32", {static_cast<int64_t>(inter2 / 32u)}, u32_vec_to_bytes(sign_i2)},
+        {"e1_dn.streams", "U32", {static_cast<int64_t>(dn1_st.size())}, u32_vec_to_bytes(dn1_st)},
+        {"e1_dn.s_row", "F16", {static_cast<int64_t>(D)}, u16_vec_to_bytes(srow_d)},
+        {"e1_dn.os", "U32", {static_cast<int64_t>(D / 32u)}, u32_vec_to_bytes(sign_d)},
+    });
+    fitq_test::write_file_bytes(base / "shard0.safetensors", shard0);
+    fitq_test::write_file_bytes(base / "shard1.safetensors", shard1);
+
+    const std::string hex0 = ink::fitq2::Fitq2Manifest::sha256_hex(shard0.data(), shard0.size());
+    const std::string hex1 = ink::fitq2::Fitq2Manifest::sha256_hex(shard1.data(), shard1.size());
+    const std::string zeros64(64u, '0');
+    const std::string manifest_unsigned =
+        "{"
+        "\"format\":\"FITQ\",\"version\":2,\"tile_order\":\"input_major\","
+        "\"meta\":{"
+            "\"required_features\":[],"
+            "\"signature\":\"" + zeros64 + "\","
+            "\"shards\":["
+                "{\"file\":\"shard0.safetensors\",\"bytes\":" + std::to_string(shard0.size()) + ",\"data_offset\":64,\"sha256\":\"" + hex0 + "\",\"group\":\"base\"},"
+                "{\"file\":\"shard1.safetensors\",\"bytes\":" + std::to_string(shard1.size()) + ",\"data_offset\":64,\"sha256\":\"" + hex1 + "\",\"group\":\"experts\"}"
+            "]"
+        "},"
+        "\"tensors\":{"
+            "\"sign.d\":{\"kind\":\"signs\",\"shape\":[128],\"parts\":{\"bits\":\"s_d.bits\"},\"shard\":0,\"layer\":0,\"role\":\"signs\",\"n\":128,\"block\":128},"
+            "\"sign.i\":{\"kind\":\"signs\",\"shape\":[128],\"parts\":{\"bits\":\"s_i.bits\"},\"shard\":0,\"layer\":0,\"role\":\"signs\",\"n\":128,\"block\":128},"
+            "\"norm.f32\":{\"kind\":\"exact\",\"shape\":[4],\"parts\":{\"data\":\"norm_f32.data\"},\"shard\":0,\"layer\":-1,\"role\":\"norms\",\"dtype\":\"F32\"},"
+            "\"norm.f16\":{\"kind\":\"exact\",\"shape\":[4],\"parts\":{\"data\":\"norm_f16.data\"},\"shard\":0,\"layer\":-1,\"role\":\"norms\",\"dtype\":\"F16\"},"
+            "\"embed.weight\":{\"kind\":\"int8row\",\"shape\":[2,4],\"parts\":{\"u8\":\"emb.u8\",\"scale\":\"emb.scale\"},\"shard\":0,\"layer\":-1,\"role\":\"embed\"},"
+            "\"model.language_model.layers.0.mlp.experts.0.gate_up\":{\"kind\":\"packed\",\"shape\":[256,128],\"parts\":{\"streams\":\"e0_gu.streams\",\"s_row\":\"e0_gu.s_row\",\"out_signs\":\"e0_gu.os\"},\"shard\":1,\"layer\":0,\"role\":\"moe\",\"code\":\"fq0p5\",\"unit\":0.75,\"unit_override\":0.5,\"effort\":\"e1\",\"tile_order\":\"input_major\",\"rot_in\":128,\"rot_out\":128,\"sign_in\":\"sign.d\"},"
+            "\"model.language_model.layers.0.mlp.experts.0.down\":{\"kind\":\"packed\",\"shape\":[128,128],\"parts\":{\"streams\":\"e0_dn.streams\",\"s_row\":\"e0_dn.s_row\",\"out_signs\":\"e0_dn.os\"},\"shard\":1,\"layer\":0,\"role\":\"moe\",\"code\":\"fq0p75\",\"unit\":1.25,\"effort\":\"e1\",\"tile_order\":\"input_major\",\"rot_in\":128,\"rot_out\":128,\"sign_in\":\"sign.i\"},"
+            "\"model.language_model.layers.0.mlp.experts.1.gate_up\":{\"kind\":\"packed\",\"shape\":[256,128],\"parts\":{\"streams\":\"e1_gu.streams\",\"s_row\":\"e1_gu.s_row\",\"out_signs\":\"e1_gu.os\"},\"shard\":1,\"layer\":0,\"role\":\"moe\",\"code\":\"fq3p5\",\"unit\":0.25,\"effort\":\"e1\",\"tile_order\":\"input_major\",\"rot_in\":128,\"rot_out\":128,\"sign_in\":\"sign.d\"},"
+            "\"model.language_model.layers.0.mlp.experts.1.down\":{\"kind\":\"packed\",\"shape\":[128,128],\"parts\":{\"streams\":\"e1_dn.streams\",\"s_row\":\"e1_dn.s_row\",\"out_signs\":\"e1_dn.os\"},\"shard\":1,\"layer\":0,\"role\":\"moe\",\"code\":\"fq6\",\"unit\":0.05,\"effort\":\"e1\",\"tile_order\":\"input_major\",\"rot_in\":128,\"rot_out\":128,\"sign_in\":\"sign.i\"}"
+        "}"
+        "}";
+    const std::string manifest_signed = fitq2_test::sign_fitq2_manifest_json(manifest_unsigned);
+    fitq_test::write_file_bytes(
+        base / "fitq_manifest.json",
+        std::vector<uint8_t>(manifest_signed.begin(), manifest_signed.end()));
+
+    EXPECT_TRUE(ink::is_fitq2_model_dir(base.string()));
+
+    ink::fitq2::Fitq2Store store;
+    store.open(base.string(), true, true);
+    EXPECT_TRUE(store.has("norm.f32"));
+    EXPECT_TRUE(store.has("norm.f16"));
+
+    std::vector<uint16_t> bf16_a, bf16_b;
+    store.read_exact_as_bf16("norm.f32", bf16_a);
+    store.read_exact_as_bf16("norm.f16", bf16_b);
+    EXPECT_EQ(bf16_a.size(), 4u);
+    EXPECT_EQ(bf16_b.size(), 4u);
+    EXPECT_EQ(bf16_a[0], ink::fitq_f32_to_bf16_rn(1.0f));
+    EXPECT_EQ(bf16_b[1], ink::fitq_f32_to_bf16_rn(-2.0f));
+
+    std::vector<float> f32_from_f16;
+    store.read_exact_as_f32("norm.f16", f32_from_f16);
+    EXPECT_EQ(f32_from_f16.size(), 4u);
+    EXPECT_TRUE(std::fabs(f32_from_f16[2] - 0.25f) < 1e-6f);
+
+    std::vector<uint16_t> emb_bf16(8u, 0u);
+    const int64_t rows[2] = {0, 1};
+    store.dequant_int8row_rows_to_bf16("embed.weight", rows, 2u, emb_bf16.data());
+    EXPECT_EQ(emb_bf16[1], ink::fitq_f32_to_bf16_rn(2.0f));
+    EXPECT_EQ(emb_bf16[6], ink::fitq_f32_to_bf16_rn(2.0f));
+
+    ink::Qwen4FitqPackedLayerExperts packed;
+    ink::fitq2::pack_layer_experts(
+        store, 2, inter2, D, D, inter,
+        [](int e, std::string& out_w1, std::string& out_w2) {
+            ink::qwen4_fitq_resolve_expert_names(0, e, out_w1, out_w2);
+        },
+        packed);
+    EXPECT_EQ(packed.descs.size(), 2u);
+    EXPECT_EQ(packed.descs[0].gu_code_id, static_cast<uint32_t>(c_gu0.code_id));
+    EXPECT_TRUE(std::fabs(packed.descs[0].gu_unit - 0.5f) < 1e-7f);
+    EXPECT_EQ(packed.descs[0].dn_code_id, static_cast<uint32_t>(c_dn0.code_id));
+    EXPECT_EQ(packed.descs[1].gu_code_id, static_cast<uint32_t>(c_gu1.code_id));
+    EXPECT_EQ(packed.descs[1].dn_code_id, static_cast<uint32_t>(c_dn1.code_id));
+    EXPECT_EQ(packed.gu_streams.size(), gu0_st.size() + gu1_st.size());
+    EXPECT_EQ(packed.dn_streams.size(), dn0_st.size() + dn1_st.size());
+    store.close();
+
+    auto bad_shard0 = shard0;
+    bad_shard0.back() ^= 0xFFu;
+    fitq_test::write_file_bytes(base / "shard0.safetensors", bad_shard0);
+    bool sha_rejected = false;
+    try {
+        ink::fitq2::Fitq2Store bad_store;
+        bad_store.open(base.string(), true, true);
+    } catch (...) {
+        sha_rejected = true;
+    }
+    EXPECT_TRUE(sha_rejected);
+
+    fs::remove_all(base, ec);
+}
+
 static void test_fitq2_cuda_helpers_and_tp_slicing() {
     using namespace ink::fitq2;
     for (size_t i = 0; i < kFitq2CodeCount; ++i) {

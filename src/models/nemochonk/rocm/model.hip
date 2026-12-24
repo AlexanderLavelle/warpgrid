@@ -272,6 +272,15 @@ float* NemoChonkModel::upload_f32_from_tensor(
     const std::string& name,
     int row_start,
     int row_count) {
+    if (is_fitq2_model && fitq2_store.has(name)) {
+        std::vector<float> full;
+        fitq2_store.read_exact_as_f32(name, full);
+        const size_t start = static_cast<size_t>(row_start);
+        const size_t count = (row_count < 0) ? (full.size() - start) : static_cast<size_t>(row_count);
+        float* d = reinterpret_cast<float*>(gpu_alloc(count * sizeof(float)));
+        nc_hip_check(hipMemcpy(d, full.data() + start, count * sizeof(float), hipMemcpyHostToDevice), "upload_fitq2_f32");
+        return d;
+    }
     const auto& ti = st.info(name);
     size_t total = 1;
     for (int64_t d : ti.shape) total *= (size_t)d;
@@ -304,6 +313,21 @@ __hip_bfloat16* NemoChonkModel::upload_bf16_from_tensor(
     int row_start,
     int row_count,
     int row_cols) {
+    if (is_fitq2_model && fitq2_store.has(name)) {
+        const auto& rec = fitq2_store.require(name);
+        std::vector<uint16_t> full;
+        if (rec.kind == fitq2::Fitq2Kind::Int8Row) {
+            fitq2_store.dequant_int8row_all_to_bf16(name, full);
+        } else {
+            fitq2_store.read_exact_as_bf16(name, full);
+        }
+        const size_t stride = (row_cols > 0) ? static_cast<size_t>(row_cols) : 1u;
+        const size_t elem_start = static_cast<size_t>(row_start) * stride;
+        const size_t elem_count = (row_count < 0) ? (full.size() - elem_start) : (static_cast<size_t>(row_count) * stride);
+        __hip_bfloat16* d = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(elem_count * sizeof(__hip_bfloat16)));
+        nc_hip_check(hipMemcpy(d, full.data() + elem_start, elem_count * sizeof(__hip_bfloat16), hipMemcpyHostToDevice), "upload_fitq2_bf16");
+        return d;
+    }
     const auto& ti = st.info(name);
     size_t total = 1;
     for (int64_t d : ti.shape) total *= (size_t)d;
@@ -358,6 +382,69 @@ __hip_bfloat16* NemoChonkModel::upload_bf16_from_tensor(
     throw std::runtime_error("Unsupported dtype for bf16 upload (" + name + "): " + ti.dtype);
 }
 
+NemoChonkLinearWeight NemoChonkModel::upload_fitq2_linear(const std::string& base_name) {
+    const std::string name = fitq2_store.has(base_name + ".weight") ? (base_name + ".weight") : base_name;
+    const auto& m = fitq2_store.require(name);
+    NemoChonkLinearWeight w;
+    if (m.shape.size() == 2u) {
+        w.rows = static_cast<int>(m.shape[0]);
+        w.cols = static_cast<int>(m.shape[1]);
+    }
+    auto upload_part = [&](const std::string& tname, const std::string& part) -> void* {
+        const size_t nb = fitq2_store.part_nbytes(tname, part);
+        void* dptr = gpu_alloc(std::max<size_t>(nb, 16u));
+        if (nb > 0u) {
+            const uint8_t* ptr = fitq2_store.part_ptr(tname, part);
+            if (ptr != nullptr) {
+                nc_hip_check(hipMemcpy(dptr, ptr, nb, hipMemcpyHostToDevice), "upload_fitq2_part");
+            } else {
+                std::vector<uint8_t> tmp(nb);
+                fitq2_store.read_part(tname, part, tmp.data(), nb);
+                nc_hip_check(hipMemcpy(dptr, tmp.data(), nb, hipMemcpyHostToDevice), "upload_fitq2_part");
+            }
+        }
+        return dptr;
+    };
+    if (m.kind == fitq2::Fitq2Kind::Exact) {
+        std::vector<uint16_t> bf16;
+        fitq2_store.read_exact_as_bf16(name, bf16);
+        w.bf16 = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(bf16.size() * sizeof(__hip_bfloat16)));
+        nc_hip_check(hipMemcpy(w.bf16, bf16.data(), bf16.size() * sizeof(__hip_bfloat16), hipMemcpyHostToDevice), "upload_fitq2_lin_bf16");
+        return w;
+    }
+    w.fitq2_rot_in = m.rot_in;
+    w.fitq2_rot_out = m.rot_out;
+    if (m.has_sign_in) {
+        auto it = fitq2_sign_cache.find(m.sign_in);
+        if (it != fitq2_sign_cache.end()) {
+            w.fitq2_in_signs = it->second;
+        } else {
+            const uint32_t* sp = reinterpret_cast<const uint32_t*>(upload_part(m.sign_in, "bits"));
+            fitq2_sign_cache.emplace(m.sign_in, sp);
+            w.fitq2_in_signs = sp;
+        }
+    }
+    if (m.parts.count("out_signs") > 0u) {
+        w.fitq2_out_signs = reinterpret_cast<const uint32_t*>(upload_part(name, "out_signs"));
+    }
+    w.fitq2_srow = reinterpret_cast<const uint16_t*>(upload_part(name, "s_row"));
+    if (m.kind == fitq2::Fitq2Kind::Plain8) {
+        w.is_fitq2_plain8 = true;
+        w.fitq2_u8 = reinterpret_cast<const uint8_t*>(upload_part(name, "u8"));
+        return w;
+    }
+    if (m.kind == fitq2::Fitq2Kind::Packed) {
+        const fitq2::Fitq2CodeDesc spec = fitq2::lookup(m.code_id);
+        w.is_fitq2_packed = true;
+        w.fitq2_streams = reinterpret_cast<const uint32_t*>(upload_part(name, "streams"));
+        w.fitq2_code_id = static_cast<uint32_t>(spec.code_id);
+        w.fitq2_unit = fitq2::effective_unit(m, spec);
+        w.fitq2_centre = spec.centre;
+        return w;
+    }
+    throw std::runtime_error("Unsupported FITQ 2.0 kind for NemoChonk linear weight: " + name);
+}
+
 NemoChonkLinearWeight NemoChonkModel::upload_linear_rows(
     const SafetensorsFile& st,
     const std::string& base_name,
@@ -367,6 +454,9 @@ NemoChonkLinearWeight NemoChonkModel::upload_linear_rows(
     int local_rows,
     bool allow_fast_fp8) {
     (void)total_rows;
+    if (is_fitq2_model && (fitq2_store.has(base_name + ".weight") || fitq2_store.has(base_name))) {
+        return upload_fitq2_linear(base_name);
+    }
     NemoChonkLinearWeight w;
     w.rows = local_rows;
     w.cols = cols;
@@ -559,7 +649,7 @@ NemoChonkLinearWeight NemoChonkModel::concat_linear_rows(const std::vector<const
     const bool has_f32 = parts[0]->scale_f32 != nullptr;
     int total_rows = 0;
     for (const auto* p : parts) {
-        if (p->is_exl3() || p->cols != cols || p->is_mxfp8() != mxfp8 || (p->scale_f32 != nullptr) != has_f32) {
+        if (p->is_exl3() || p->is_fitq2() || p->cols != cols || p->is_mxfp8() != mxfp8 || (p->scale_f32 != nullptr) != has_f32) {
             return out;
         }
         total_rows += p->rows;
@@ -621,8 +711,37 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
     nc_hipblas_check(hipblasSetStream(hipblas, stream), "hipblasSetStream");
 
     SafetensorsFile st;
-    st.open(model_path);
-    const bool is_hf = st.has("model.language_model.layers.0.attention_norm.weight");
+    is_fitq2_model = is_fitq2_model_dir(model_path);
+    if (is_fitq2_model) {
+        const char* env_sig = std::getenv("WARPGRID_FITQ_VERIFY_SHA");
+        const bool verify_sig = (env_sig == nullptr || env_sig[0] != '0');
+        const bool verify_shards = (env_sig != nullptr && env_sig[0] == '1');
+        fitq2_store.open(model_path, verify_sig, verify_shards);
+    } else {
+        st.open(model_path);
+    }
+    auto has_main_tensor = [&](const std::string& n) -> bool {
+        return is_fitq2_model ? fitq2_store.has(n) : st.has(n);
+    };
+    auto find_block_tensor = [&](const SafetensorsFile& s, int ms, int fs, const std::string& suffix) -> std::string {
+        const bool use_f2 = is_fitq2_model && (&s == &st);
+        std::string k1 = "layers." + std::to_string(ms) + "." + suffix;
+        if (use_f2 ? fitq2_store.has(k1) : s.has(k1)) return k1;
+        if (fs >= 0) {
+            std::string k2 = "layers." + std::to_string(fs) + "." + suffix;
+            if (use_f2 ? fitq2_store.has(k2) : s.has(k2)) return k2;
+        }
+        return "";
+    };
+    auto require_block_tensor = [&](const SafetensorsFile& s, int ms, int fs, const std::string& suffix) -> std::string {
+        std::string k = find_block_tensor(s, ms, fs, suffix);
+        if (k.empty()) {
+            throw std::runtime_error("NemoChonk missing tensor: layers.{" + std::to_string(ms) + "," +
+                                     std::to_string(fs) + "}." + suffix);
+        }
+        return k;
+    };
+    const bool is_hf = has_main_tensor("model.language_model.layers.0.attention_norm.weight");
     const bool will_load_df2 = !dflash2_dir.empty() && NemoChonkDFlash2Config::is_dflash2_dir(dflash2_dir);
     SafetensorsFile ext_mtp_st;
     const bool has_ext_mtp = !will_load_df2 && !dflash2_dir.empty();
@@ -667,8 +786,8 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
         }
         return {};
     };
-    std::string sample_w1_tr = first_exp_tname("w1.trellis");
-    const bool routed_is_exl3 = !sample_w1_tr.empty() && st.has(sample_w1_tr);
+    std::string sample_w1_tr = is_fitq2_model ? std::string{} : first_exp_tname("w1.trellis");
+    const bool routed_is_exl3 = !is_fitq2_model && !sample_w1_tr.empty() && st.has(sample_w1_tr);
     uint32_t max_w1_bx2 = 0u, max_w2_bx2 = 0u;
     uint32_t max_exl3_inter = 0u;
     size_t exact_full_exp_b = 0u;
@@ -859,6 +978,9 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
                     max_w1_bx2, max_w2_bx2, fit_dyn(upgraded.n_hot, upgraded.n_cold));
             }
         }
+    } else if (is_fitq2_model) {
+        cold_plan = NemoChonkColdMoePlan::make(
+            tp_plan.e_count, 0, cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim, cfg.moe.num_experts_per_tok);
     } else {
         const size_t mtp_non_exp_b = will_load_mtp
             ? (nemochonk_estimate_non_expert_bytes(cfg, tp_plan, fast_fp8, true) -
@@ -928,12 +1050,16 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
     auto resolve_block_linear_base = [&](const SafetensorsFile& s, int ms, int fs, const std::string& base_sfx) -> std::string {
         std::string kw = find_block_tensor(s, ms, fs, base_sfx + ".weight");
         if (!kw.empty()) return kw.substr(0, kw.size() - std::strlen(".weight"));
+        if (is_fitq2_model && (&s == &st)) {
+            std::string kb = find_block_tensor(s, ms, fs, base_sfx);
+            if (!kb.empty()) return kb;
+        }
         std::string kt = find_block_tensor(s, ms, fs, base_sfx + ".trellis");
         if (!kt.empty()) return kt.substr(0, kt.size() - std::strlen(".trellis"));
         return {};
     };
 
-    if (st.has("model.language_model.embed_tokens.trellis")) {
+    if (!is_fitq2_model && st.has("model.language_model.embed_tokens.trellis")) {
         const auto& et = st.info("model.language_model.embed_tokens.trellis");
         const auto& es = st.info("model.language_model.embed_tokens.signs");
         if (et.shape.size() != 2 || es.shape.size() != 2) {
@@ -952,9 +1078,9 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
         nc_hip_check(hipMemcpy(d_tok_embeddings, h_emb.data(), h_emb.size() * sizeof(uint16_t), hipMemcpyHostToDevice), "upload_exl3_embed");
         has_exl3_weights = true;
     } else {
-        std::string emb_name = st.has("tok_embeddings.weight")
+        std::string emb_name = has_main_tensor("tok_embeddings.weight")
             ? "tok_embeddings.weight"
-            : (st.has("mm_embeddings.tok_embeddings.weight")
+            : (has_main_tensor("mm_embeddings.tok_embeddings.weight")
                 ? "mm_embeddings.tok_embeddings.weight"
                 : "model.language_model.embed_tokens.weight");
         d_tok_embeddings = upload_bf16_from_tensor(st, emb_name);
@@ -963,7 +1089,7 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
         st, is_hf ? "model.language_model.wide_residual_readout.read_logit" : "wide_residual_readout.read_logit");
     d_final_norm = upload_bf16_from_tensor(
         st, is_hf ? "model.language_model.norm.weight" : "norm.weight");
-    std::string lm_head_base = (st.has("output.weight") || st.has("output.trellis")) ? "output" : "lm_head";
+    std::string lm_head_base = (has_main_tensor("output.weight") || has_main_tensor("output.trellis")) ? "output" : "lm_head";
     lm_head = upload_linear_rows(
         st, lm_head_base, cfg.vocab_size, cfg.dim, tp_plan.vocab_start, tp_plan.vocab_local,
         nemochonk_should_quantize_lm_head(fast_fp8, tp_plan.vocab_local, cfg.dim));
@@ -978,6 +1104,46 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
 
     auto load_routed_experts_rocm = [&](const SafetensorsFile& src_st, size_t shard_offset, NemoChonkBlockWeights& target,
                                         auto&& tname_fn, int e_start_loc, int e_count_loc, const NemoChonkColdMoePlan& layer_cold) {
+        if (is_fitq2_model && &src_st == &st) {
+            const std::string p_w1 = tname_fn(e_start_loc, "w1.weight");
+            const std::string p_w1_bare = tname_fn(e_start_loc, "w1");
+            if (fitq2_store.has(p_w1) || fitq2_store.has(p_w1_bare)) {
+                const bool use_weight_sfx = fitq2_store.has(p_w1);
+                Qwen4FitqPackedLayerExperts packed;
+                fitq2::pack_layer_experts(
+                    fitq2_store, e_count_loc,
+                    static_cast<uint32_t>(cfg.moe.expert_hidden_dim),
+                    static_cast<uint32_t>(cfg.moe.expert_latent_dim),
+                    static_cast<uint32_t>(cfg.moe.expert_latent_dim),
+                    static_cast<uint32_t>(cfg.moe.expert_hidden_dim),
+                    [&](int le, std::string& out_w1, std::string& out_w2) {
+                        const int ge = e_start_loc + le;
+                        out_w1 = tname_fn(ge, use_weight_sfx ? "w1.weight" : "w1");
+                        out_w2 = tname_fn(ge, use_weight_sfx ? "w2.weight" : "w2");
+                    },
+                    packed);
+                auto upload_vec = [&](const void* data, size_t nb) -> void* {
+                    void* dptr = gpu_alloc(std::max<size_t>(nb, 16u));
+                    if (nb > 0u) nc_hip_check(hipMemcpy(dptr, data, nb, hipMemcpyHostToDevice), "upload_fitq2_moe");
+                    return dptr;
+                };
+                target.moe_is_fitq2 = true;
+                target.fitq2_w1_rot_in = packed.gu_rot_in;
+                target.fitq2_w1_rot_out = packed.gu_rot_out;
+                target.fitq2_w2_rot_in = packed.dn_rot_in;
+                target.fitq2_w2_rot_out = packed.dn_rot_out;
+                target.fitq2_descs = reinterpret_cast<Qwen4FitqExpertDesc*>(upload_vec(packed.descs.data(), packed.descs.size() * sizeof(Qwen4FitqExpertDesc)));
+                target.fitq2_w1_streams = reinterpret_cast<uint32_t*>(upload_vec(packed.gu_streams.data(), packed.gu_streams.size() * sizeof(uint32_t)));
+                target.fitq2_w1_srow = reinterpret_cast<uint16_t*>(upload_vec(packed.gu_srow.data(), packed.gu_srow.size() * sizeof(uint16_t)));
+                if (!packed.gu_out_signs.empty()) target.fitq2_w1_osigns = reinterpret_cast<uint32_t*>(upload_vec(packed.gu_out_signs.data(), packed.gu_out_signs.size() * sizeof(uint32_t)));
+                if (!packed.gu_in_signs.empty()) target.fitq2_w1_isigns = reinterpret_cast<uint32_t*>(upload_vec(packed.gu_in_signs.data(), packed.gu_in_signs.size() * sizeof(uint32_t)));
+                target.fitq2_w2_streams = reinterpret_cast<uint32_t*>(upload_vec(packed.dn_streams.data(), packed.dn_streams.size() * sizeof(uint32_t)));
+                target.fitq2_w2_srow = reinterpret_cast<uint16_t*>(upload_vec(packed.dn_srow.data(), packed.dn_srow.size() * sizeof(uint16_t)));
+                if (!packed.dn_out_signs.empty()) target.fitq2_w2_osigns = reinterpret_cast<uint32_t*>(upload_vec(packed.dn_out_signs.data(), packed.dn_out_signs.size() * sizeof(uint32_t)));
+                if (!packed.dn_in_signs.empty()) target.fitq2_w2_isigns = reinterpret_cast<uint32_t*>(upload_vec(packed.dn_in_signs.data(), packed.dn_in_signs.size() * sizeof(uint32_t)));
+                return;
+            }
+        }
         const int vram_slots = layer_cold.n_hot + layer_cold.n_dyn_slots;
         const std::string probe_t = tname_fn(e_start_loc, "w1.trellis");
         if (!probe_t.empty() && src_st.has(probe_t)) {
@@ -1329,7 +1495,7 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             if (bw.w_db.rows > 0) {
                 bw.w_decay = {}; bw.w_beta = {};
             }
-            if (st.has(attn_prefix + ".conv1d.weight")) {
+            if (has_main_tensor(attn_prefix + ".conv1d.weight")) {
                 bw.q_conv1d = upload_bf16_from_tensor(st, attn_prefix + ".conv1d.weight", 0, q_dim_loc, cfg.gdp.conv_kernel_size);
                 bw.k_conv1d = upload_bf16_from_tensor(st, attn_prefix + ".conv1d.weight", q_dim_loc, k_dim_loc, cfg.gdp.conv_kernel_size);
                 bw.v_conv1d = upload_bf16_from_tensor(st, attn_prefix + ".conv1d.weight", q_dim_loc + k_dim_loc, v_dim_loc, cfg.gdp.conv_kernel_size);
@@ -1394,7 +1560,7 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
                 bw.sc_read_logit = upload_f32_from_tensor(st, fp + ".shortcut_moe_reader.read_logit");
                 bw.sc_norm = upload_bf16_from_tensor(st, fp + ".shortcut_moe_pre_norm.weight");
                 bw.gate_w = upload_bf16_from_tensor(st, fp + ".gate.weight");
-                if (st.has(fp + ".router_biases")) bw.router_biases = upload_f32_from_tensor(st, fp + ".router_biases");
+                if (has_main_tensor(fp + ".router_biases")) bw.router_biases = upload_f32_from_tensor(st, fp + ".router_biases");
                 bw.down_proj = upload_linear_rows(st, fp + ".routed_expert_down_proj", cfg.moe.expert_latent_dim, D, 0, cfg.moe.expert_latent_dim);
                 bw.routed_norm = upload_bf16_from_tensor(st, fp + ".routed_expert_norm.weight");
                 bw.up_proj = upload_linear_rows(st, fp + ".routed_expert_up_proj", D, cfg.moe.expert_latent_dim, 0, D);
@@ -1434,6 +1600,9 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
     }
 
     if (will_load_df2) {
+        if (lm_head.is_fitq2()) {
+            throw std::runtime_error("NemoChonk ROCm DFlash2 drafting is not supported with FITQ 2.0 quantized lm_head; keep lm_head exact BF16 or disable --dflash2");
+        }
         df2.use_hip_graph = use_cuda_graph;
         df2.load(
             dflash2_dir,
@@ -1944,6 +2113,21 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
     if (fast_fp8) {
         fp8_dequant_cap_elems = max_lin_elems;
         d_fp8_dequant_bf16 = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(fp8_dequant_cap_elems * sizeof(__hip_bfloat16)));
+    }
+    if (is_fitq2_model) {
+        const size_t max_k = static_cast<size_t>(std::max({
+            D, 3 * D, tp_plan.dense_i_local, tp_plan.shared_i_local,
+            q_dim_loc, out_dim_loc, dsa_q_dim_loc, cfg.moe.expert_hidden_dim, cfg.moe.expert_latent_dim}));
+        const size_t max_n = static_cast<size_t>(std::max({
+            D, cfg.vocab_size, tp_plan.dense_i_local, tp_plan.shared_i_local,
+            q_dim_loc, k_dim_loc, v_dim_loc, dsa_q_dim_loc, cfg.moe.expert_hidden_dim}));
+        const size_t t_cap = static_cast<size_t>(std::max(Tmax, 1));
+        const size_t moe_slots = t_cap * static_cast<size_t>(cfg.moe.num_experts_per_tok);
+        d_fitq2_x_rot = reinterpret_cast<float*>(gpu_alloc(t_cap * max_k * sizeof(float)));
+        d_fitq2_y_tilde = reinterpret_cast<float*>(gpu_alloc(t_cap * max_n * sizeof(float)));
+        d_fitq2_moe_w1_tilde = reinterpret_cast<float*>(gpu_alloc(moe_slots * static_cast<size_t>(cfg.moe.expert_hidden_dim) * sizeof(float)));
+        d_fitq2_moe_act_rot = reinterpret_cast<float*>(gpu_alloc(moe_slots * static_cast<size_t>(cfg.moe.expert_hidden_dim) * sizeof(float)));
+        d_fitq2_moe_w2_tilde = reinterpret_cast<float*>(gpu_alloc(moe_slots * static_cast<size_t>(cfg.moe.expert_latent_dim) * sizeof(float)));
     }
 
     {
@@ -2903,6 +3087,20 @@ void NemoChonkModel::run_moe_routed_experts(
     const int K_exp = cfg.moe.num_experts_per_tok;
     const int I = cfg.moe.expert_hidden_dim;
     const int D_lat = cfg.moe.expert_latent_dim;
+    if (bw.has_fitq2_experts()) {
+        rocm_fitq::launch_fitq2_nemochonk_moe_bf16(
+            d_h_lat, d_moe_slot_ids, d_moe_wts,
+            bw.fitq2_descs,
+            bw.fitq2_w1_streams, bw.fitq2_w1_srow, bw.fitq2_w1_osigns, bw.fitq2_w1_isigns,
+            bw.fitq2_w2_streams, bw.fitq2_w2_srow, bw.fitq2_w2_osigns, bw.fitq2_w2_isigns,
+            d_fitq2_x_rot, d_fitq2_moe_w1_tilde, d_fitq2_moe_act_rot, d_fitq2_moe_w2_tilde,
+            d_y_lat,
+            static_cast<uint32_t>(T), static_cast<uint32_t>(K_exp),
+            static_cast<uint32_t>(D_lat), static_cast<uint32_t>(I),
+            bw.fitq2_w1_rot_in, bw.fitq2_w1_rot_out, bw.fitq2_w2_rot_in, bw.fitq2_w2_rot_out,
+            cfg.clamped_relu2_scale, stream);
+        return;
+    }
     if (bw.has_exl3_experts()) {
         const uint32_t I_use = bw.exp_max_inter > 0u ? bw.exp_max_inter : (uint32_t)I;
         const bool use_cold = (cold_plan.n_cold > 0) && (bw.spec.moe_idx < cfg.num_moe_blocks);
@@ -2990,7 +3188,7 @@ void NemoChonkModel::run_moe_routed_experts(
 
 void NemoChonkModel::maybe_quantize_mtp_mxfp4(NemoChonkLinearWeight& W) {
     const bool has_src = (W.bf16 != nullptr) || W.is_mxfp8();
-    if (!nemochonk_rocm_mtp_mxfp4_eligible(draft_nvfp4, W.is_exl3(), has_src, W.rows, W.cols)) return;
+    if (W.is_fitq2() || !nemochonk_rocm_mtp_mxfp4_eligible(draft_nvfp4, W.is_exl3(), has_src, W.rows, W.cols)) return;
     W.mxfp4 = reinterpret_cast<uint8_t*>(gpu_alloc((size_t)W.rows * (size_t)(W.cols / 2)));
     W.mxfp4_scale = reinterpret_cast<uint8_t*>(gpu_alloc((size_t)W.rows * (size_t)(W.cols / 32)));
     if (W.is_mxfp8()) {
@@ -3007,6 +3205,28 @@ void NemoChonkModel::maybe_quantize_mtp_mxfp4(NemoChonkLinearWeight& W) {
 }
 
 void NemoChonkModel::linear_proj(int T, const __hip_bfloat16* x, const NemoChonkLinearWeight& W, __hip_bfloat16* y, bool apply_clamped_relu2) {
+    if (W.is_fitq2_packed) {
+        rocm_fitq::launch_fitq2_packed_linear_bf16(
+            x, W.fitq2_streams, W.fitq2_srow, W.fitq2_in_signs, W.fitq2_out_signs,
+            d_fitq2_x_rot, d_fitq2_y_tilde, y, nullptr,
+            static_cast<uint32_t>(T), static_cast<uint32_t>(W.rows), static_cast<uint32_t>(W.cols),
+            W.fitq2_code_id, W.fitq2_unit, W.fitq2_centre, W.fitq2_rot_in, W.fitq2_rot_out, stream);
+        if (apply_clamped_relu2) {
+            launch_nemochonk_clamped_relu2_bf16(y, T * W.rows, cfg.clamped_relu2_scale, stream);
+        }
+        return;
+    }
+    if (W.is_fitq2_plain8) {
+        rocm_fitq::launch_fitq_plain8_linear_bf16(
+            x, W.fitq2_u8, W.fitq2_srow, W.fitq2_in_signs, W.fitq2_out_signs,
+            d_fitq2_x_rot, d_fitq2_y_tilde, y, nullptr,
+            static_cast<uint32_t>(T), static_cast<uint32_t>(W.rows), static_cast<uint32_t>(W.cols),
+            W.fitq2_rot_in, W.fitq2_rot_out, stream);
+        if (apply_clamped_relu2) {
+            launch_nemochonk_clamped_relu2_bf16(y, T * W.rows, cfg.clamped_relu2_scale, stream);
+        }
+        return;
+    }
     if (W.is_mxfp4()) {
         launch_nemochonk_mxfp4_linear(x, W.mxfp4, W.mxfp4_scale, y, T, W.rows, W.cols, stream, apply_clamped_relu2, cfg.clamped_relu2_scale);
         return;
@@ -3130,6 +3350,23 @@ void NemoChonkModel::linear_bf16_to_f32(int T, const __hip_bfloat16* x, const __
 }
 
 void NemoChonkModel::lm_head_proj(int T, const __hip_bfloat16* x, float* y) {
+    if (lm_head.is_fitq2_packed) {
+        rocm_fitq::launch_fitq2_packed_linear_bf16(
+            x, lm_head.fitq2_streams, lm_head.fitq2_srow, lm_head.fitq2_in_signs, lm_head.fitq2_out_signs,
+            d_fitq2_x_rot, d_fitq2_y_tilde, nullptr, y,
+            static_cast<uint32_t>(T), static_cast<uint32_t>(lm_head.rows), static_cast<uint32_t>(lm_head.cols),
+            lm_head.fitq2_code_id, lm_head.fitq2_unit, lm_head.fitq2_centre,
+            lm_head.fitq2_rot_in, lm_head.fitq2_rot_out, stream);
+        return;
+    }
+    if (lm_head.is_fitq2_plain8) {
+        rocm_fitq::launch_fitq_plain8_linear_bf16(
+            x, lm_head.fitq2_u8, lm_head.fitq2_srow, lm_head.fitq2_in_signs, lm_head.fitq2_out_signs,
+            d_fitq2_x_rot, d_fitq2_y_tilde, nullptr, y,
+            static_cast<uint32_t>(T), static_cast<uint32_t>(lm_head.rows), static_cast<uint32_t>(lm_head.cols),
+            lm_head.fitq2_rot_in, lm_head.fitq2_rot_out, stream);
+        return;
+    }
     if (lm_head.is_exl3()) {
         rocm_exl3::launch_hadamard128_pre_bf16_to_f16(
             reinterpret_cast<const uint16_t*>(x), lm_head.exl3_suh, d_exl3_xh_f16,
@@ -3430,7 +3667,7 @@ void NemoChonkModel::run_forward_chunk(
             if (!pool_early_routed) {
                 linear_proj(T, d_sc_norm, bw.down_proj, d_h_lat);
             }
-            if (bw.has_exl3_experts()) {
+            if (bw.has_exl3_experts() || bw.has_fitq2_experts()) {
                 run_moe_routed_experts(bw, T, true);
             } else if (cold_plan.n_cold > 0) {
                 if (early_routed) {
@@ -3793,7 +4030,7 @@ void NemoChonkModel::run_mtp_step(
         cfg.moe.router_bias_space == NemoChonkRouterBiasSpace::Logit, stream,
         d_moe_slot_ids, mtp.e_start, mtp.e_count);
     linear_proj(T, moe_in, ml.down_proj, d_h_lat);
-    if (ml.has_exl3_experts()) {
+    if (ml.has_exl3_experts() || ml.has_fitq2_experts()) {
         run_moe_routed_experts(ml, T, true, mtp.e_start, mtp.e_count);
     } else {
         launch_nemochonk_mxfp4_expert_w1_clamped_relu2(
@@ -5095,7 +5332,7 @@ void NemoChonkModel::run_batch_decode_step(int B, bool need_full_logits) {
             if (!pool_early_routed) {
                 linear_proj(B, d_sc_norm, bw.down_proj, d_h_lat);
             }
-            if (bw.has_exl3_experts()) {
+            if (bw.has_exl3_experts() || bw.has_fitq2_experts()) {
                 run_moe_routed_experts(bw, B, true);
             } else if (cold_plan.n_cold > 0) {
                 if (early_routed) {
@@ -5418,6 +5655,7 @@ std::string NemoChonkModel::expert_pool_quant_format() const {
     for (const auto& bw : blocks) {
         if (bw.spec.ffn != NemoChonkFfnType::MoE) continue;
         if (bw.has_exl3_experts()) return "exl3";
+        if (bw.has_fitq2_experts()) return "fitq2";
         if (bw.exp_w1 != nullptr) return "mxfp4";
     }
     return has_exl3_weights ? "exl3" : "mxfp4";
@@ -5433,7 +5671,7 @@ bool NemoChonkModel::eval_routed_experts(
     if (T <= 0 || T > max_chunk || K != cfg.moe.num_experts_per_tok) return false;
     auto& bw = blocks[(size_t)block_idx];
     if (bw.spec.ffn != NemoChonkFfnType::MoE) return false;
-    if (!bw.has_exl3_experts() && bw.exp_w1 == nullptr) return false;
+    if (!bw.has_exl3_experts() && !bw.has_fitq2_experts() && bw.exp_w1 == nullptr) return false;
 
     std::lock_guard<std::mutex> lk(expert_pool_eval_mu_);
     const size_t lat_elems = (size_t)T * (size_t)cfg.moe.expert_latent_dim;
@@ -5442,7 +5680,7 @@ bool NemoChonkModel::eval_routed_experts(
     nc_hip_check(hipMemcpyAsync(d_moe_ids, h_ids, route_elems * sizeof(int32_t), hipMemcpyHostToDevice, stream), "pool_srv_ids_h2d");
     nc_hip_check(hipMemcpyAsync(d_moe_slot_ids, h_ids, route_elems * sizeof(int32_t), hipMemcpyHostToDevice, stream), "pool_srv_sids_h2d");
     nc_hip_check(hipMemcpyAsync(d_moe_wts, h_wts, route_elems * sizeof(float), hipMemcpyHostToDevice, stream), "pool_srv_wts_h2d");
-    if (bw.has_exl3_experts()) {
+    if (bw.has_exl3_experts() || bw.has_fitq2_experts()) {
         run_moe_routed_experts(bw, T, true);
     } else if (cold_plan.n_cold > 0) {
         if (T > 4) {
@@ -5634,7 +5872,7 @@ void NemoChonkModel::run_batch_verify_ragged_step(int B, int total_rows, bool ne
                 cfg.moe.router_bias_space == NemoChonkRouterBiasSpace::Logit, stream,
                 d_moe_slot_ids, tp_plan.e_start, tp_plan.e_count);
             linear_proj(total_rows, d_sc_norm, bw.down_proj, d_h_lat);
-            if (bw.has_exl3_experts()) {
+            if (bw.has_exl3_experts() || bw.has_fitq2_experts()) {
                 run_moe_routed_experts(bw, total_rows, true);
             } else if (cold_plan.n_cold > 0) {
                 if (total_rows > 4) {

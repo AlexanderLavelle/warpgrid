@@ -232,7 +232,9 @@ struct FitqMoeDispatcher {
         float centre,
         bool valid_tile,
         float& acc0,
-        float& acc1) {
+        float& acc1,
+        uint32_t nt_n) {
+        (void)nt_n;
         switch (code_id) {
             case 0u:
                 rocm_quant::moe_tile16_dot_wave32<FitqT2Decoder>(
@@ -265,6 +267,185 @@ struct FitqMoeDispatcher {
         }
     }
 };
+
+struct Fitq2MoeDispatcher {
+    static constexpr uint32_t kMaxLdsWords = 48u;
+
+    __device__ __forceinline__ static void dispatch_dot(
+        uint32_t code_id,
+        const float* __restrict__ xm,
+        const uint32_t* __restrict__ base_st,
+        uint32_t* __restrict__ s_tw0,
+        uint32_t* __restrict__ s_tw1,
+        uint32_t ti,
+        uint32_t nt_k,
+        uint32_t lane,
+        float centre,
+        bool valid_tile,
+        float& acc0,
+        float& acc1,
+        uint32_t nt_n) {
+        switch (code_id) {
+            case 20050u:
+                rocm_quant::moe_tile16_dot_wave32<rocm_quant::Fitq2Fq0p5Decoder, true>(
+                    xm, base_st, s_tw0, s_tw1, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
+                break;
+            case 20075u:
+                rocm_quant::moe_tile16_dot_wave32<rocm_quant::Fitq2Fq0p75Decoder, true>(
+                    xm, base_st, s_tw0, s_tw1, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
+                break;
+            case 20100u:
+                rocm_quant::moe_tile16_dot_wave32<rocm_quant::Fitq2Fq1Decoder, true>(
+                    xm, base_st, s_tw0, s_tw1, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
+                break;
+            case 20125u:
+                rocm_quant::moe_tile16_dot_wave32<rocm_quant::Fitq2Fq1p25Decoder, true>(
+                    xm, base_st, s_tw0, s_tw1, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
+                break;
+            case 20150u:
+                rocm_quant::moe_tile16_dot_wave32<rocm_quant::Fitq2Fq1p5Decoder, true>(
+                    xm, base_st, s_tw0, s_tw1, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
+                break;
+            case 20175u:
+                rocm_quant::moe_tile16_dot_wave32<rocm_quant::Fitq2Fq1p75Decoder, true>(
+                    xm, base_st, s_tw0, s_tw1, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
+                break;
+            case 2020u:
+                rocm_quant::moe_tile16_dot_wave32<rocm_quant::Fitq2Fq2Decoder, true>(
+                    xm, base_st, s_tw0, s_tw1, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
+                break;
+            case 10325u:
+                rocm_quant::moe_tile16_dot_wave32<rocm_quant::Fitq2Fq2p5Decoder, true>(
+                    xm, base_st, s_tw0, s_tw1, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
+                break;
+            case 2030u:
+                rocm_quant::moe_tile16_dot_wave32<rocm_quant::Fitq2Fq3Decoder, true>(
+                    xm, base_st, s_tw0, s_tw1, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
+                break;
+            case 10235u:
+                rocm_quant::moe_tile16_dot_wave32<rocm_quant::Fitq2Fq3p5Decoder, true>(
+                    xm, base_st, s_tw0, s_tw1, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
+                break;
+            case 4u:
+                rocm_quant::moe_tile16_dot_wave32<rocm_quant::Fitq2Fq4Decoder, true>(
+                    xm, base_st, s_tw0, s_tw1, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
+                break;
+            case 10345u:
+                rocm_quant::moe_tile16_dot_wave32<rocm_quant::Fitq2Fq4p5Decoder, true>(
+                    xm, base_st, s_tw0, s_tw1, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
+                break;
+            case 1035u:
+                rocm_quant::moe_tile16_dot_wave32<rocm_quant::Fitq2Fq5Decoder, true>(
+                    xm, base_st, s_tw0, s_tw1, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
+                break;
+            case 10355u:
+                rocm_quant::moe_tile16_dot_wave32<rocm_quant::Fitq2Fq5p5Decoder, true>(
+                    xm, base_st, s_tw0, s_tw1, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
+                break;
+            default:
+                rocm_quant::moe_tile16_dot_wave32<rocm_quant::Fitq2Fq6Decoder, true>(
+                    xm, base_st, s_tw0, s_tw1, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
+                break;
+        }
+    }
+};
+
+void dispatch_fitq2_packed_linear(
+    const float* x_rot,
+    const uint32_t* streams,
+    const uint16_t* s_row_f16,
+    const uint32_t* sign_out_bits,
+    float* y_tilde_scratch,
+    __hip_bfloat16* y_bf16,
+    float* y_f32,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    uint32_t code_id,
+    float unit,
+    float centre,
+    uint32_t rot_out,
+    hipStream_t stream) {
+    switch (code_id) {
+        case 20050u:
+            rocm_quant::launch_quant_linear_tile16<rocm_quant::Fitq2Fq0p5Decoder, true>(
+                x_rot, streams, s_row_f16, sign_out_bits, y_tilde_scratch, y_bf16, y_f32,
+                M, N, K, unit, centre, rot_out, stream);
+            break;
+        case 20075u:
+            rocm_quant::launch_quant_linear_tile16<rocm_quant::Fitq2Fq0p75Decoder, true>(
+                x_rot, streams, s_row_f16, sign_out_bits, y_tilde_scratch, y_bf16, y_f32,
+                M, N, K, unit, centre, rot_out, stream);
+            break;
+        case 20100u:
+            rocm_quant::launch_quant_linear_tile16<rocm_quant::Fitq2Fq1Decoder, true>(
+                x_rot, streams, s_row_f16, sign_out_bits, y_tilde_scratch, y_bf16, y_f32,
+                M, N, K, unit, centre, rot_out, stream);
+            break;
+        case 20125u:
+            rocm_quant::launch_quant_linear_tile16<rocm_quant::Fitq2Fq1p25Decoder, true>(
+                x_rot, streams, s_row_f16, sign_out_bits, y_tilde_scratch, y_bf16, y_f32,
+                M, N, K, unit, centre, rot_out, stream);
+            break;
+        case 20150u:
+            rocm_quant::launch_quant_linear_tile16<rocm_quant::Fitq2Fq1p5Decoder, true>(
+                x_rot, streams, s_row_f16, sign_out_bits, y_tilde_scratch, y_bf16, y_f32,
+                M, N, K, unit, centre, rot_out, stream);
+            break;
+        case 20175u:
+            rocm_quant::launch_quant_linear_tile16<rocm_quant::Fitq2Fq1p75Decoder, true>(
+                x_rot, streams, s_row_f16, sign_out_bits, y_tilde_scratch, y_bf16, y_f32,
+                M, N, K, unit, centre, rot_out, stream);
+            break;
+        case 2020u:
+            rocm_quant::launch_quant_linear_tile16<rocm_quant::Fitq2Fq2Decoder, true>(
+                x_rot, streams, s_row_f16, sign_out_bits, y_tilde_scratch, y_bf16, y_f32,
+                M, N, K, unit, centre, rot_out, stream);
+            break;
+        case 10325u:
+            rocm_quant::launch_quant_linear_tile16<rocm_quant::Fitq2Fq2p5Decoder, true>(
+                x_rot, streams, s_row_f16, sign_out_bits, y_tilde_scratch, y_bf16, y_f32,
+                M, N, K, unit, centre, rot_out, stream);
+            break;
+        case 2030u:
+            rocm_quant::launch_quant_linear_tile16<rocm_quant::Fitq2Fq3Decoder, true>(
+                x_rot, streams, s_row_f16, sign_out_bits, y_tilde_scratch, y_bf16, y_f32,
+                M, N, K, unit, centre, rot_out, stream);
+            break;
+        case 10235u:
+            rocm_quant::launch_quant_linear_tile16<rocm_quant::Fitq2Fq3p5Decoder, true>(
+                x_rot, streams, s_row_f16, sign_out_bits, y_tilde_scratch, y_bf16, y_f32,
+                M, N, K, unit, centre, rot_out, stream);
+            break;
+        case 4u:
+            rocm_quant::launch_quant_linear_tile16<rocm_quant::Fitq2Fq4Decoder, true>(
+                x_rot, streams, s_row_f16, sign_out_bits, y_tilde_scratch, y_bf16, y_f32,
+                M, N, K, unit, centre, rot_out, stream);
+            break;
+        case 10345u:
+            rocm_quant::launch_quant_linear_tile16<rocm_quant::Fitq2Fq4p5Decoder, true>(
+                x_rot, streams, s_row_f16, sign_out_bits, y_tilde_scratch, y_bf16, y_f32,
+                M, N, K, unit, centre, rot_out, stream);
+            break;
+        case 1035u:
+            rocm_quant::launch_quant_linear_tile16<rocm_quant::Fitq2Fq5Decoder, true>(
+                x_rot, streams, s_row_f16, sign_out_bits, y_tilde_scratch, y_bf16, y_f32,
+                M, N, K, unit, centre, rot_out, stream);
+            break;
+        case 10355u:
+            rocm_quant::launch_quant_linear_tile16<rocm_quant::Fitq2Fq5p5Decoder, true>(
+                x_rot, streams, s_row_f16, sign_out_bits, y_tilde_scratch, y_bf16, y_f32,
+                M, N, K, unit, centre, rot_out, stream);
+            break;
+        case 1046u:
+            rocm_quant::launch_quant_linear_tile16<rocm_quant::Fitq2Fq6Decoder, true>(
+                x_rot, streams, s_row_f16, sign_out_bits, y_tilde_scratch, y_bf16, y_f32,
+                M, N, K, unit, centre, rot_out, stream);
+            break;
+        default:
+            throw std::invalid_argument("Unsupported FITQ 2.0 code_id");
+    }
+}
 
 void dispatch_fitq_packed_linear(
     const float* x_rot,
@@ -522,6 +703,135 @@ void launch_fitq_qwen4_moe_bf16(
         dn_streams, dn_srow_f16, dn_osigns, dn_isigns,
         x_rot_scratch, gu_tilde_scratch, act_rot_scratch, dn_tilde_scratch, out_bf16,
         T, K_top, D, inter, gu_rot_in, gu_rot_out, dn_rot_in, dn_rot_out, stream);
+}
+
+void launch_fitq2_packed_linear_f32(
+    const float* x,
+    const uint32_t* streams,
+    const uint16_t* s_row_f16,
+    const uint32_t* sign_in_bits,
+    const uint32_t* sign_out_bits,
+    float* x_rot_scratch,
+    float* y_tilde_scratch,
+    float* y,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    uint32_t code_id,
+    float unit,
+    float centre,
+    uint32_t rot_in,
+    uint32_t rot_out,
+    hipStream_t stream) {
+    if (M == 0u || N == 0u || K == 0u) return;
+    const float* x_eff = x;
+    if (rot_in > 1u) {
+        launch_fitq_fwht_rot_f32(x, sign_in_bits, x_rot_scratch, M, K, rot_in, false, stream);
+        x_eff = x_rot_scratch;
+    }
+    dispatch_fitq2_packed_linear(
+        x_eff, streams, s_row_f16, sign_out_bits, y_tilde_scratch, nullptr, y,
+        M, N, K, code_id, unit, centre, rot_out, stream);
+}
+
+void launch_fitq2_packed_linear_bf16(
+    const __hip_bfloat16* x,
+    const uint32_t* streams,
+    const uint16_t* s_row_f16,
+    const uint32_t* sign_in_bits,
+    const uint32_t* sign_out_bits,
+    float* x_rot_scratch,
+    float* y_tilde_scratch,
+    __hip_bfloat16* y_bf16,
+    float* y_f32,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    uint32_t code_id,
+    float unit,
+    float centre,
+    uint32_t rot_in,
+    uint32_t rot_out,
+    hipStream_t stream,
+    bool skip_rot_in) {
+    if (M == 0u || N == 0u || K == 0u) return;
+    if (!skip_rot_in) {
+        rocm_quant::launch_fwht_rot_bf16_to_f32(x, sign_in_bits, x_rot_scratch, M, K, rot_in, stream);
+    }
+    dispatch_fitq2_packed_linear(
+        x_rot_scratch, streams, s_row_f16, sign_out_bits, y_tilde_scratch, y_bf16, y_f32,
+        M, N, K, code_id, unit, centre, rot_out, stream);
+}
+
+void launch_fitq2_qwen4_moe_bf16(
+    const __hip_bfloat16* x_bf16,
+    const int32_t* topk_ids,
+    const float* topk_w,
+    const ink::Qwen4FitqExpertDesc* descs,
+    const uint32_t* gu_streams,
+    const uint16_t* gu_srow_f16,
+    const uint32_t* gu_osigns,
+    const uint32_t* gu_isigns,
+    const uint32_t* dn_streams,
+    const uint16_t* dn_srow_f16,
+    const uint32_t* dn_osigns,
+    const uint32_t* dn_isigns,
+    float* x_rot_scratch,
+    float* gu_tilde_scratch,
+    float* act_rot_scratch,
+    float* dn_tilde_scratch,
+    __hip_bfloat16* out_bf16,
+    uint32_t T,
+    uint32_t K_top,
+    uint32_t D,
+    uint32_t inter,
+    uint32_t gu_rot_in,
+    uint32_t gu_rot_out,
+    uint32_t dn_rot_in,
+    uint32_t dn_rot_out,
+    hipStream_t stream) {
+    rocm_quant::launch_quant_moe_bf16<Fitq2MoeDispatcher, ink::Qwen4FitqExpertDesc>(
+        x_bf16, topk_ids, topk_w, descs,
+        gu_streams, gu_srow_f16, gu_osigns, gu_isigns,
+        dn_streams, dn_srow_f16, dn_osigns, dn_isigns,
+        x_rot_scratch, gu_tilde_scratch, act_rot_scratch, dn_tilde_scratch, out_bf16,
+        T, K_top, D, inter, gu_rot_in, gu_rot_out, dn_rot_in, dn_rot_out, stream);
+}
+
+void launch_fitq2_nemochonk_moe_bf16(
+    const __hip_bfloat16* x_bf16,
+    const int32_t* topk_ids,
+    const float* topk_w,
+    const ink::Qwen4FitqExpertDesc* descs,
+    const uint32_t* w1_streams,
+    const uint16_t* w1_srow_f16,
+    const uint32_t* w1_osigns,
+    const uint32_t* w1_isigns,
+    const uint32_t* w2_streams,
+    const uint16_t* w2_srow_f16,
+    const uint32_t* w2_osigns,
+    const uint32_t* w2_isigns,
+    float* x_rot_scratch,
+    float* w1_tilde_scratch,
+    float* act_rot_scratch,
+    float* w2_tilde_scratch,
+    __hip_bfloat16* out_bf16,
+    uint32_t T,
+    uint32_t K_top,
+    uint32_t D,
+    uint32_t inter,
+    uint32_t w1_rot_in,
+    uint32_t w1_rot_out,
+    uint32_t w2_rot_in,
+    uint32_t w2_rot_out,
+    float clamp_scale,
+    hipStream_t stream) {
+    rocm_quant::launch_quant_moe_relu2_bf16<Fitq2MoeDispatcher, ink::Qwen4FitqExpertDesc>(
+        x_bf16, topk_ids, topk_w, descs,
+        w1_streams, w1_srow_f16, w1_osigns, w1_isigns,
+        w2_streams, w2_srow_f16, w2_osigns, w2_isigns,
+        x_rot_scratch, w1_tilde_scratch, act_rot_scratch, w2_tilde_scratch, out_bf16,
+        T, K_top, D, inter, w1_rot_in, w1_rot_out, w2_rot_in, w2_rot_out, clamp_scale, stream);
 }
 
 }

@@ -4,6 +4,7 @@
 #include "expert_pool.hpp"
 #include "models/qwen4/config.hpp"
 #include "models/qwen4/fitq_weights.hpp"
+#include "fitq2_loader.hpp"
 #include "rocm/kernels_fitq.hpp"
 #include "models/qwen4/rocm/cold_moe_offload.hpp"
 #include "prefix_cache.hpp"
@@ -63,6 +64,7 @@ struct Qwen4Nvfp4Weight {
     int K = 0;
     float global_scale = 1.0f;
     bool is_fitq_packed = false;
+    bool is_fitq2_packed = false;
     bool is_fitq_plain8 = false;
     const uint32_t* fitq_streams = nullptr;
     const uint8_t* fitq_u8 = nullptr;
@@ -218,6 +220,7 @@ struct Qwen4LayerWeights {
     bool moe_cold = false;
     bool moe_is_fp8 = false;
     bool moe_is_fitq = false;
+    bool moe_is_fitq2 = false;
     uint32_t fitq_gu_rot_in = 1u;
     uint32_t fitq_gu_rot_out = 1u;
     uint32_t fitq_dn_rot_in = 1u;
@@ -524,7 +527,9 @@ public:
     // Weights
     __hip_bfloat16* embed_w = nullptr;
     FitqFile fitq_file;
+    fitq2::Fitq2Store fitq2_store;
     bool is_fitq_model = false;
+    bool is_fitq2_model = false;
     uint8_t* fitq_embed_u8 = nullptr;
     uint16_t* fitq_embed_scale = nullptr;
     float* d_fitq_x_rot = nullptr;
