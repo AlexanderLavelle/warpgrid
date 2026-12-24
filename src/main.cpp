@@ -1,4 +1,5 @@
 #include "models/muse_glimmer/config.hpp"
+#include "models/glm_loop/config.hpp"
 #if !defined(WARPGRID_NO_CUDA)
 #include "models/inkling/cuda/model.hpp"
 #if defined(WARPGRID_METAL)
@@ -18,6 +19,7 @@
 #include "models/ergo/cuda/model.hpp"
 #include "models/muse_glimmer/cuda/model.hpp"
 #include "models/nemochonk/cuda/model.hpp"
+#include "models/glm_loop/cuda/model.hpp"
 #include "cuda/deepseek_v41_cuda.hpp"
 #include "deepseek_server.hpp"
 #endif
@@ -3629,6 +3631,86 @@ int main(int argc, char** argv) {
             server.set_prefill_scout(scout_cfg);
             ink::SignalShutdownGuard sig_guard(server);
             server.run();
+            return 0;
+        }
+#endif
+#if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+        if (ink::GlmLoopConfig::is_glm_loop_model_dir(model_dir)) {
+            if (served_name == "Inkling-2-Mini") served_name = "GLM-5.4";
+            ink::Tokenizer tok;
+            tok.load(model_dir + "/tokenizer.json");
+            tok.set_chat_template(ink::Tokenizer::ChatTemplate::ChatML);
+
+            ink::GlmLoopModel gmodel;
+            gmodel.tp_size = tp_size;
+            gmodel.tp_rank = tp_rank;
+            gmodel.tp_master = tp_master;
+            int gl_chunk = max_chunk_explicit ? max_chunk : 512;
+            gmodel.load(model_dir, max_seq, gl_chunk, max_slots);
+            tok.eos_id = gmodel.cfg.eos_token_id;
+            tok.end_message_id = gmodel.cfg.eos_token_id;
+            tok.set_extra_eos_ids(gmodel.cfg.eos_token_ids);
+            if (tp_size > 1 && tp_rank > 0) {
+                gmodel.run_tp_worker_loop();
+                return 0;
+            }
+            if (bench_prefill > 0) {
+                std::vector<int32_t> ptoks(static_cast<size_t>(bench_prefill));
+                const int vocab = std::max(2, gmodel.cfg.vocab_size);
+                for (int i = 0; i < bench_prefill; ++i) ptoks[static_cast<size_t>(i)] = (1000 + i % 5000) % vocab;
+                gmodel.reset_cache(0);
+                auto t0 = std::chrono::steady_clock::now();
+                (void)gmodel.forward_and_greedy(ptoks.data(), bench_prefill, 0, 0);
+                auto t1 = std::chrono::steady_clock::now();
+                double s = std::chrono::duration<double>(t1 - t0).count();
+                printf("Prefill %d tokens (chunk=%d): %.3f s -> %.1f tok/s\n",
+                       bench_prefill, gmodel.max_chunk, s, bench_prefill / std::max(s, 1e-9));
+                gmodel.shutdown_tp_workers();
+                return 0;
+            }
+            if (bench_mode) {
+                std::vector<int32_t> prompt_ids = tok.encode(
+                    bench_prompt.empty() ? "What is the capital of France?" : bench_prompt);
+                if (prompt_ids.empty()) prompt_ids.push_back(1);
+                gmodel.reset_cache(0);
+                auto tp0 = std::chrono::steady_clock::now();
+                int32_t next_tok = gmodel.forward_and_greedy(
+                    prompt_ids.data(), static_cast<int>(prompt_ids.size()), 0, 0);
+                auto tp1 = std::chrono::steady_clock::now();
+                double ps = std::chrono::duration<double>(tp1 - tp0).count();
+                int pos = static_cast<int>(prompt_ids.size());
+                std::vector<int32_t> gen;
+                gen.push_back(next_tok);
+                auto td0 = std::chrono::steady_clock::now();
+                for (int step = 1; step < bench_tokens; ++step) {
+                    next_tok = gmodel.forward_and_greedy(&next_tok, 1, pos, 0);
+                    ++pos;
+                    gen.push_back(next_tok);
+                }
+                auto td1 = std::chrono::steady_clock::now();
+                double ds = std::chrono::duration<double>(td1 - td0).count();
+                fprintf(stderr,
+                        "[glm_loop bench] prefill=%zu tok in %.2f ms (%.1f tok/s), decode=%d tok in %.3f s (%.2f tok/s)\n",
+                        prompt_ids.size(), ps * 1e3, prompt_ids.size() / std::max(ps, 1e-9),
+                        static_cast<int>(gen.size()), ds, gen.size() / std::max(ds, 1e-9));
+                gmodel.shutdown_tp_workers();
+                return 0;
+            }
+
+            ink::OpenAIServer<ink::GlmLoopModel> server(
+                gmodel, tok, served_name, port, otlp_endpoint, api_key,
+                default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
+                default_min_p, default_dry_multiplier, default_dry_base,
+                default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
+                dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
+                default_top_k, default_reserve_answer_tokens);
+            server.set_bind_host(bind_host);
+            server.set_model_display_name(ink::resolve_dashboard_model_name(
+                served_name, served_name_explicit, model_dir));
+            server.set_prefill_scout(scout_cfg);
+            ink::SignalShutdownGuard sig_guard(server);
+            server.run();
+            gmodel.shutdown_tp_workers();
             return 0;
         }
 #endif

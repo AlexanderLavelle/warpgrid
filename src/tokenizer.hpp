@@ -1302,9 +1302,21 @@ public:
     int32_t muse_start_id = -1;
     int32_t muse_message_id = -1;
     int32_t muse_eom_id = -1;
+    std::vector<int32_t> extra_eos_ids;
+
+    void set_extra_eos_ids(const std::vector<int>& ids) {
+        extra_eos_ids.clear();
+        for (int id : ids) {
+            if (id >= 0) extra_eos_ids.push_back(static_cast<int32_t>(id));
+        }
+    }
 
     bool is_stop_token(int32_t id) const {
-        return id == eos_id || (eos_alt_id >= 0 && id == eos_alt_id);
+        if (id == eos_id || (eos_alt_id >= 0 && id == eos_alt_id)) return true;
+        for (int32_t e : extra_eos_ids) {
+            if (id == e) return true;
+        }
+        return false;
     }
 
     bool uses_think_tags() const {

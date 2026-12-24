@@ -138,6 +138,8 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #endif
 #include "dflash2/config.hpp"
 #include "models/nemochonk/config.hpp"
+#include "models/glm_loop/config.hpp"
+#include "models/glm_loop/reference.hpp"
 #include "models/nemochonk/mtp_shortlist.hpp"
 #include "models/ergo/hicache.hpp"
 #include "models/ergo/hot_experts.hpp"
@@ -17857,6 +17859,7 @@ static void test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip() {
 
 #include "test_expert_offload.inc"
 #include "test_fitq.inc"
+#include "test_glm_loop.inc"
 
 static void test_host_test_cli_flag_parsing() {
     ink::HostTestCli cfg;
@@ -17953,6 +17956,14 @@ int main(int argc, char** argv) {
     run_test("test_fitq2_swar_decoder_parity_all_15_trellis_codes", test_fitq2_swar_decoder_parity_all_15_trellis_codes);
     run_test("test_fitq2_store_multishard_and_expert_packing", test_fitq2_store_multishard_and_expert_packing);
     run_test("test_fitq2_cuda_helpers_and_tp_slicing", test_fitq2_cuda_helpers_and_tp_slicing);
+    run_test("glm_loop_config_defaults_and_layout", test_glm_loop_config_defaults_and_layout);
+    run_test("glm_loop_config_validation_errors", test_glm_loop_config_validation_errors);
+    run_test("glm_loop_config_parse_real_glm54_json", test_glm_loop_config_parse_real_glm54_json);
+    run_test("glm_loop_weight_name_remapping", test_glm_loop_weight_name_remapping);
+    run_test("glm_loop_damp_beta_and_commit_cycle", test_glm_loop_damp_beta_and_commit_cycle);
+    run_test("glm_loop_dual_bank_mla_unified_softmax_parity", test_glm_loop_dual_bank_mla_unified_softmax_parity);
+    run_test("glm_loop_indexer_scores_and_shared_reuse", test_glm_loop_indexer_scores_and_shared_reuse);
+    run_test("glm_loop_moe_noaux_tc_routing", test_glm_loop_moe_noaux_tc_routing);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
     run_test("test_safetensors_portable_read_into_and_errors", test_safetensors_portable_read_into_and_errors);
     run_test("test_tokenizer_render_chat_and_tools", test_tokenizer_render_chat_and_tools);
