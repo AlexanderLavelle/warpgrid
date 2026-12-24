@@ -43836,6 +43836,20 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(wg_mobile_tokenize_draft_text("alpha", tok_buf, 16) < 0);
         EXPECT_EQ(wg_mobile_set_spec_ngram(1, 5), 0);
     });
+    run_test("deepseek_dspark_batch_decode_indices", []() {
+        std::vector<int> dec_indices = {0, 2};
+        bool any_prefilling = true;
+        int max_batch_slots = 4;
+        bool can_batch = !dec_indices.empty() && (int)dec_indices.size() <= max_batch_slots && any_prefilling;
+        EXPECT_TRUE(can_batch);
+        // Verify reverse erase order stays in bounds for dec_indices
+        std::vector<int> active = {10, 20, 30};
+        for (int b = (int)dec_indices.size() - 1; b >= 0; --b) {
+            active.erase(active.begin() + (ptrdiff_t)dec_indices[b]);
+        }
+        EXPECT_EQ((int)active.size(), 1);
+        EXPECT_EQ(active[0], 20);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }
