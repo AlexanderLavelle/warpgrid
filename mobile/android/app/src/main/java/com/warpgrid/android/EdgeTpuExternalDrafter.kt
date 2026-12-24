@@ -2,6 +2,7 @@
 package com.warpgrid.android
 
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.util.Log
 import com.google.ai.edge.litertlm.Backend
 import com.google.ai.edge.litertlm.Content
@@ -109,7 +110,7 @@ class EdgeTpuExternalDrafter private constructor(
             session.runDecodeStream(
                 object : ResponseCallback {
                     override fun onNext(response: String) {
-                        if (isClosed() || cancelled.get()) return
+                        if (isClosed() || cancelled.get() || response.isEmpty()) return
                         val currentLen = synchronized(outBuf) {
                             outBuf.append(response)
                             outBuf.length
@@ -201,16 +202,17 @@ class EdgeTpuExternalDrafter private constructor(
     companion object {
         private const val TAG = "WarpGridTpuDrafter"
         const val DEFAULT_NGRAM_DRAFT_K = 5
-        const val DEFAULT_TPU_DRAFT_K = 4
-        const val DEFAULT_TIMEOUT_MS = 250L
+        const val DEFAULT_TPU_DRAFT_K = 6
+        const val DEFAULT_TIMEOUT_MS = 700L
         const val DEFAULT_MAX_NUM_TOKENS = 4096
-        const val DEFAULT_MAX_DRAFT_LATENCY_MS = 120L
+        const val DEFAULT_MAX_DRAFT_LATENCY_MS = 600L
         const val DEFAULT_MAX_CONSECUTIVE_ZERO_ACCEPTED = 3
         const val DEFAULT_CIRCUIT_BREAKER_COOLDOWN_STEPS = 64
         private const val CONTEXT_HEADROOM_TOKENS = 64
         private const val FALLBACK_CONTEXT_TAIL_TOKENS = 128
         private const val CANCEL_SETTLE_WAIT_MS = 50L
         private const val MIN_SLIDING_OVERLAP_TOKENS = 16
+        private const val DEBUG_TELEMETRY_STEPS = 5L
 
         fun findDrafterModelFile(targetModelPath: String, modelsDir: File?): File? {
             if (targetModelPath.isBlank() || LiteRtLmOpenAiServer.isLiteRtModelPath(targetModelPath)) {
@@ -399,6 +401,23 @@ class EdgeTpuExternalDrafter private constructor(
             }
             return matched
         }
+
+        private fun escapeForLog(text: String, maxChars: Int = 64): String {
+            val sb = StringBuilder(minOf(text.length, maxChars))
+            for (ch in text) {
+                if (sb.length >= maxChars) {
+                    sb.append("...")
+                    break
+                }
+                when (ch) {
+                    '\n' -> sb.append("\\n")
+                    '\r' -> sb.append("\\r")
+                    '\t' -> sb.append("\\t")
+                    else -> sb.append(ch)
+                }
+            }
+            return sb.toString()
+        }
     }
 
     private val lifecycleLock = Any()
@@ -414,8 +433,12 @@ class EdgeTpuExternalDrafter private constructor(
     private var lastPrefillHadReplacementChar: Boolean = false
     private var cloneSupported: Boolean = true
     private var draftStepCount: Long = 0L
+    private var acceptanceEvalCount: Long = 0L
+    private var consecutiveResetSteps: Int = 0
     private var acceptedTokenCount: Long = 0L
     private var draftedTokenCount: Long = 0L
+    private val debugTelemetryEnabled: Boolean =
+        ((context?.applicationInfo?.flags ?: 0) and ApplicationInfo.FLAG_DEBUGGABLE) != 0
     private var consecutiveZeroAccepted: Int = 0
     private var circuitBreakerCooldownSteps: Int = 0
     private var circuitBreakerTripCount: Int = 0
@@ -507,8 +530,9 @@ class EdgeTpuExternalDrafter private constructor(
         }
         val currentTail = extractContextTail(contextTokens)
         val currentHash = contextTokens.contentHashCode()
+        var ctxSyncDebugLog: String? = null
         val shouldBypass = synchronized(lifecycleLock) {
-            evaluateMatchingPendingDraftLocked(contextTokens)
+            ctxSyncDebugLog = evaluateMatchingPendingDraftLocked(contextTokens)
             val isDuplicateBypassStep = (lastBypassContextLength > 0 &&
                 contextTokens.size == lastBypassContextLength &&
                 currentHash == lastBypassContextHash &&
@@ -528,6 +552,7 @@ class EdgeTpuExternalDrafter private constructor(
                 false
             }
         }
+        ctxSyncDebugLog?.let { safeLogInfo(it) }
         if (shouldBypass) {
             return IntArray(0)
         }
@@ -557,9 +582,26 @@ class EdgeTpuExternalDrafter private constructor(
 
             val totalMs = (clockNanos() - draftStartNs) / 1_000_000L
             val outcome = sessionResult.outcome
-            val trippedByLatency = outcome.timedOut || totalMs > maxDraftLatencyMs
+            val exemptColdResetPrefill = synchronized(lifecycleLock) {
+                if (sessionResult.didReset) {
+                    val isFirstReset = consecutiveResetSteps == 0
+                    consecutiveResetSteps++
+                    isFirstReset
+                } else {
+                    consecutiveResetSteps = 0
+                    false
+                }
+            }
+            val latencyForBreakerMs = if (exemptColdResetPrefill) sessionResult.draftMs else totalMs
+            val trippedByLatency = outcome.timedOut || latencyForBreakerMs > maxDraftLatencyMs
             if (trippedByLatency) {
-                val reason = if (outcome.timedOut) "timeout (${totalMs}ms)" else "latency ${totalMs}ms > ${maxDraftLatencyMs}ms"
+                val reason = if (outcome.timedOut) {
+                    "timeout (${totalMs}ms)"
+                } else if (exemptColdResetPrefill) {
+                    "cold-reset decode latency ${sessionResult.draftMs}ms > ${maxDraftLatencyMs}ms"
+                } else {
+                    "latency ${totalMs}ms > ${maxDraftLatencyMs}ms"
+                }
                 synchronized(lifecycleLock) {
                     tripCircuitBreakerLocked(reason)
                 }
@@ -579,7 +621,7 @@ class EdgeTpuExternalDrafter private constructor(
             val (step, totalAcc, totalDrf) = synchronized(lifecycleLock) {
                 draftStepCount++
                 draftedTokenCount += result.size.toLong()
-                if (result.isNotEmpty() && !trippedByLatency) {
+                if (result.isNotEmpty()) {
                     if (pendingDrafts.size >= MAX_PENDING_DRAFTS) {
                         pendingDrafts.removeFirst()
                     }
@@ -594,6 +636,13 @@ class EdgeTpuExternalDrafter private constructor(
                     "draftMs=${sessionResult.draftMs} totalMs=$totalMs drafted=${result.size} " +
                     "accTotal=$totalAcc/$totalDrf"
             )
+            if (debugTelemetryEnabled && step <= DEBUG_TELEMETRY_STEPS) {
+                val tailPreview = currentTail.takeLast(minOf(currentTail.size, 6)).joinToString(prefix = "[", postfix = "]")
+                safeLogInfo(
+                    "draft debug step=$step draftText=\"${escapeForLog(draftText)}\" " +
+                        "draftedIds=${result.contentToString()} ctxTail=$tailPreview"
+                )
+            }
             result
         } catch (e: Throwable) {
             if (draftStartNs >= 0L) {
@@ -611,14 +660,24 @@ class EdgeTpuExternalDrafter private constructor(
 
     override fun onSync(acceptedTokens: IntArray) {
         if (closed.get() || permanentlyDisabled.get()) return
-        synchronized(lifecycleLock) {
+        val debugLog = synchronized(lifecycleLock) {
             if (pendingDrafts.isNotEmpty()) {
                 val entry = pendingDrafts.removeLast()
                 val matched = countAcceptedPrefix(entry.draftedTokens, acceptedTokens)
                 acceptedTokenCount += matched.toLong()
                 recordAcceptanceLocked(matched)
+                acceptanceEvalCount++
+                if (debugTelemetryEnabled && acceptanceEvalCount <= DEBUG_TELEMETRY_STEPS) {
+                    "sync debug eval=$acceptanceEvalCount source=onSync matched=$matched/${entry.draftedTokens.size} " +
+                        "draftedIds=${entry.draftedTokens.contentToString()} actualIds=${acceptedTokens.contentToString()}"
+                } else {
+                    null
+                }
+            } else {
+                null
             }
         }
+        debugLog?.let { safeLogInfo(it) }
     }
 
     override fun onReset() {
@@ -628,6 +687,8 @@ class EdgeTpuExternalDrafter private constructor(
         }
         synchronized(lifecycleLock) {
             draftStepCount = 0L
+            acceptanceEvalCount = 0L
+            consecutiveResetSteps = 0
             acceptedTokenCount = 0L
             draftedTokenCount = 0L
             consecutiveZeroAccepted = 0
@@ -655,6 +716,8 @@ class EdgeTpuExternalDrafter private constructor(
             }
             engine = null
             draftStepCount = 0L
+            acceptanceEvalCount = 0L
+            consecutiveResetSteps = 0
             acceptedTokenCount = 0L
             draftedTokenCount = 0L
             consecutiveZeroAccepted = 0
@@ -870,7 +933,7 @@ class EdgeTpuExternalDrafter private constructor(
         }
     }
 
-    private fun evaluateMatchingPendingDraftLocked(contextTokens: IntArray) {
+    private fun evaluateMatchingPendingDraftLocked(contextTokens: IntArray): String? {
         for (idx in pendingDrafts.indices.reversed()) {
             val entry = pendingDrafts[idx]
             val offset = findContinuationOffset(
@@ -883,16 +946,26 @@ class EdgeTpuExternalDrafter private constructor(
                 val matched = countAcceptedPrefix(entry.draftedTokens, contextTokens, offset)
                 acceptedTokenCount += matched.toLong()
                 recordAcceptanceLocked(matched)
-                return
+                acceptanceEvalCount++
+                if (debugTelemetryEnabled && acceptanceEvalCount <= DEBUG_TELEMETRY_STEPS) {
+                    val endIdx = minOf(contextTokens.size, offset + entry.draftedTokens.size + 1)
+                    val observed = contextTokens.copyOfRange(offset, endIdx)
+                    return "sync debug eval=$acceptanceEvalCount source=ctx matched=$matched/${entry.draftedTokens.size} " +
+                        "draftedIds=${entry.draftedTokens.contentToString()} actualIds=${observed.contentToString()}"
+                }
+                return null
             }
         }
+        return null
     }
 
     private fun recordAcceptanceLocked(matchedDraftTokens: Int) {
         if (matchedDraftTokens <= 0) {
-            consecutiveZeroAccepted++
-            if (consecutiveZeroAccepted >= maxConsecutiveZeroAccepted) {
-                tripCircuitBreakerLocked("$consecutiveZeroAccepted consecutive zero-accepted drafts")
+            if (circuitBreakerCooldownSteps <= 0) {
+                consecutiveZeroAccepted++
+                if (consecutiveZeroAccepted >= maxConsecutiveZeroAccepted) {
+                    tripCircuitBreakerLocked("$consecutiveZeroAccepted consecutive zero-accepted drafts")
+                }
             }
         } else {
             consecutiveZeroAccepted = 0

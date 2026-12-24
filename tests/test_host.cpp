@@ -43567,6 +43567,23 @@ int main(int argc, char** argv) {
         EXPECT_EQ(wg_mobile_tokenize_draft_text("alpha beta gamma", tok_cap, 1), 1);
         EXPECT_EQ(tok_cap[0], tok_buf[0]);
 
+        int32_t special_ids[16];
+        const int n_special = wg_mobile_tokenize_draft_text(
+            "<|begin_of_text|><|start_header_id|>alpha<|end_header_id|><|eot_id|>",
+            special_ids, 16);
+        EXPECT_TRUE(n_special >= 4);
+        int32_t eot_ids[4];
+        EXPECT_EQ(wg_mobile_tokenize_draft_text("<|eot_id|>", eot_ids, 4), 1);
+        EXPECT_EQ(special_ids[n_special - 1], eot_ids[0]);
+        char detok_buf[512];
+        const int detok_n = wg_mobile_detokenize_tokens(special_ids, n_special, detok_buf, sizeof(detok_buf));
+        EXPECT_TRUE(detok_n > 0);
+        const std::string detok_str(detok_buf, static_cast<size_t>(detok_n));
+        EXPECT_TRUE(detok_str.find("<|begin_of_text|>") == std::string::npos);
+        EXPECT_TRUE(detok_str.find("<|start_header_id|>") != std::string::npos);
+        EXPECT_TRUE(detok_str.find("<|end_header_id|>") != std::string::npos);
+        EXPECT_TRUE(detok_str.find("<|eot_id|>") != std::string::npos);
+
         auto collect = [](const char* piece, void* ud) -> int {
             if (piece) *static_cast<std::string*>(ud) += piece;
             return 0;
