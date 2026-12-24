@@ -438,7 +438,7 @@ class LiteRtLmOpenAiServer(
                     if (stream && !hasTools) {
                         writeSseHeaders(out)
                     }
-                    conv.sendMessageAsync(
+                    conv.sendMessageStream(
                         Message.user(userBuf.toString()),
                         object : MessageCallback {
                             override fun onMessage(message: Message) {

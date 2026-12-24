@@ -342,11 +342,11 @@ class EdgeTpuExternalDrafterTest {
         val id: Int,
         private val throwOnClone: (() -> Throwable)? = null,
         private val throwOnPrefill: ((String) -> Throwable?)? = null,
-        private val streamHandler: (prefilledHistory: List<String>, triggerText: String, maxDraftK: Int) -> EdgeTpuExternalDrafter.LiteRtDraftOutcome
+        private val decodeHandler: (prefilledHistory: List<String>, maxDraftK: Int) -> EdgeTpuExternalDrafter.LiteRtDraftOutcome
     ) : EdgeTpuExternalDrafter.DraftSession {
         val prefillCalls = mutableListOf<String>()
         val clones = mutableListOf<FakeDraftSession>()
-        val streamTriggers = mutableListOf<String>()
+        val decodeCallMaxKs = mutableListOf<Int>()
         var closed = false
         var cancelled = false
 
@@ -361,21 +361,20 @@ class EdgeTpuExternalDrafterTest {
                 id = id * 100 + clones.size + 1,
                 throwOnClone = throwOnClone,
                 throwOnPrefill = throwOnPrefill,
-                streamHandler = streamHandler
+                decodeHandler = decodeHandler
             )
             copy.prefillCalls.addAll(prefillCalls)
             clones.add(copy)
             return copy
         }
 
-        override fun generateStream(
-            inputText: String,
+        override fun decodeStream(
             maxDraftK: Int,
             timeoutMs: Long,
             isClosed: () -> Boolean
         ): EdgeTpuExternalDrafter.LiteRtDraftOutcome {
-            streamTriggers.add(inputText)
-            return streamHandler(prefillCalls.toList(), inputText, maxDraftK)
+            decodeCallMaxKs.add(maxDraftK)
+            return decodeHandler(prefillCalls.toList(), maxDraftK)
         }
 
         override fun cancel() {
@@ -392,7 +391,7 @@ class EdgeTpuExternalDrafterTest {
         val createdSessions = mutableListOf<FakeDraftSession>()
         val factory = object : EdgeTpuExternalDrafter.DraftSessionFactory {
             override fun createSession(): EdgeTpuExternalDrafter.DraftSession {
-                val session = FakeDraftSession(createdSessions.size + 1) { _, _, _ ->
+                val session = FakeDraftSession(createdSessions.size + 1) { _, _ ->
                     EdgeTpuExternalDrafter.LiteRtDraftOutcome("draft_ok", timedOut = false)
                 }
                 createdSessions.add(session)
@@ -411,18 +410,18 @@ class EdgeTpuExternalDrafterTest {
         assertArrayEquals(intArrayOf(5, 6, 7, 8), step1)
         assertEquals(1, createdSessions.size)
         val base = createdSessions[0]
-        assertEquals(listOf("t1 t2 t3"), base.prefillCalls)
+        assertEquals(listOf("t1 t2 t3 t4"), base.prefillCalls)
         assertEquals(1, base.clones.size)
-        assertEquals(listOf("t4"), base.clones[0].streamTriggers)
+        assertEquals(listOf(4), base.clones[0].decodeCallMaxKs)
         assertTrue(base.clones[0].closed)
         assertTrue(!base.closed)
 
         val step2 = drafter.draft(intArrayOf(1, 2, 3, 4, 5, 6), 4)
         assertArrayEquals(intArrayOf(5, 6, 7, 8), step2)
         assertEquals(1, createdSessions.size)
-        assertEquals(listOf("t1 t2 t3", "t4 t5"), base.prefillCalls)
+        assertEquals(listOf("t1 t2 t3 t4", "t5 t6"), base.prefillCalls)
         assertEquals(2, base.clones.size)
-        assertEquals(listOf("t6"), base.clones[1].streamTriggers)
+        assertEquals(listOf(4), base.clones[1].decodeCallMaxKs)
         assertTrue(base.clones[1].closed)
         assertTrue(!base.closed)
         assertTrue(drafter.isCloneSupported)
@@ -436,7 +435,7 @@ class EdgeTpuExternalDrafterTest {
         val createdSessions = mutableListOf<FakeDraftSession>()
         val factory = object : EdgeTpuExternalDrafter.DraftSessionFactory {
             override fun createSession(): EdgeTpuExternalDrafter.DraftSession {
-                val session = FakeDraftSession(createdSessions.size + 1) { _, _, _ ->
+                val session = FakeDraftSession(createdSessions.size + 1) { _, _ ->
                     EdgeTpuExternalDrafter.LiteRtDraftOutcome("next", timedOut = false)
                 }
                 createdSessions.add(session)
@@ -453,13 +452,13 @@ class EdgeTpuExternalDrafterTest {
 
         assertArrayEquals(intArrayOf(21, 22), drafter.draft(intArrayOf(1, 2, 3, 4), 2))
         assertEquals(1, createdSessions.size)
-        assertEquals(listOf("t1 t2 t3"), createdSessions[0].prefillCalls)
+        assertEquals(listOf("t1 t2 t3 t4"), createdSessions[0].prefillCalls)
 
         assertArrayEquals(intArrayOf(21, 22), drafter.draft(intArrayOf(9, 8, 7, 6), 2))
         assertEquals(2, createdSessions.size)
         assertTrue(createdSessions[0].closed)
-        assertEquals(listOf("t9 t8 t7"), createdSessions[1].prefillCalls)
-        assertEquals(listOf("t6"), createdSessions[1].clones[0].streamTriggers)
+        assertEquals(listOf("t9 t8 t7 t6"), createdSessions[1].prefillCalls)
+        assertEquals(listOf(2), createdSessions[1].clones[0].decodeCallMaxKs)
         assertTrue(!createdSessions[1].closed)
 
         drafter.close()
@@ -471,7 +470,7 @@ class EdgeTpuExternalDrafterTest {
         val createdSessions = mutableListOf<FakeDraftSession>()
         val factory = object : EdgeTpuExternalDrafter.DraftSessionFactory {
             override fun createSession(): EdgeTpuExternalDrafter.DraftSession {
-                val session = FakeDraftSession(createdSessions.size + 1) { _, _, _ ->
+                val session = FakeDraftSession(createdSessions.size + 1) { _, _ ->
                     EdgeTpuExternalDrafter.LiteRtDraftOutcome("ok", timedOut = false)
                 }
                 createdSessions.add(session)
@@ -491,19 +490,19 @@ class EdgeTpuExternalDrafterTest {
         assertArrayEquals(intArrayOf(301, 302), drafter.draft(ctx1, 2))
         assertEquals(1, createdSessions.size)
         val prefilled1 = createdSessions[0].prefillCalls.single().split(" ")
-        assertEquals(135, prefilled1.size)
+        assertEquals(136, prefilled1.size)
         assertEquals("t15", prefilled1.first())
-        assertEquals("t149", prefilled1.last())
-        assertEquals(listOf("t150"), createdSessions[0].clones[0].streamTriggers)
+        assertEquals("t150", prefilled1.last())
+        assertEquals(listOf(2), createdSessions[0].clones[0].decodeCallMaxKs)
 
         val ctx2 = IntArray(151) { it + 1 }
         assertArrayEquals(intArrayOf(301, 302), drafter.draft(ctx2, 2))
         assertEquals(2, createdSessions.size)
         assertTrue(createdSessions[0].closed)
         val prefilled2 = createdSessions[1].prefillCalls.single().split(" ")
-        assertEquals(135, prefilled2.size)
+        assertEquals(136, prefilled2.size)
         assertEquals("t16", prefilled2.first())
-        assertEquals("t150", prefilled2.last())
+        assertEquals("t151", prefilled2.last())
 
         drafter.close()
     }
@@ -513,7 +512,7 @@ class EdgeTpuExternalDrafterTest {
         val createdSessions = mutableListOf<FakeDraftSession>()
         val factory = object : EdgeTpuExternalDrafter.DraftSessionFactory {
             override fun createSession(): EdgeTpuExternalDrafter.DraftSession {
-                val session = FakeDraftSession(createdSessions.size + 1) { _, _, _ ->
+                val session = FakeDraftSession(createdSessions.size + 1) { _, _ ->
                     EdgeTpuExternalDrafter.LiteRtDraftOutcome("ok", timedOut = false)
                 }
                 createdSessions.add(session)
@@ -533,22 +532,22 @@ class EdgeTpuExternalDrafterTest {
         assertArrayEquals(intArrayOf(130, 131, 132), drafter.draft(window1, 3))
         assertEquals(1, createdSessions.size)
         assertEquals(1, createdSessions[0].prefillCalls.size)
-        assertEquals(128, createdSessions[0].prefillCalls[0].split(" ").size)
-        assertEquals(listOf("t129"), createdSessions[0].clones[0].streamTriggers)
+        assertEquals(129, createdSessions[0].prefillCalls[0].split(" ").size)
+        assertEquals(listOf(3), createdSessions[0].clones[0].decodeCallMaxKs)
 
         val window2 = IntArray(129) { it + 2 }
         assertArrayEquals(intArrayOf(130, 131, 132), drafter.draft(window2, 3))
         assertEquals(1, createdSessions.size)
         assertEquals(2, createdSessions[0].prefillCalls.size)
-        assertEquals("t129", createdSessions[0].prefillCalls[1])
-        assertEquals(listOf("t130"), createdSessions[0].clones[1].streamTriggers)
+        assertEquals("t130", createdSessions[0].prefillCalls[1])
+        assertEquals(listOf(3), createdSessions[0].clones[1].decodeCallMaxKs)
 
         val window3 = IntArray(129) { it + 5 }
         assertArrayEquals(intArrayOf(130, 131, 132), drafter.draft(window3, 3))
         assertEquals(1, createdSessions.size)
         assertEquals(3, createdSessions[0].prefillCalls.size)
-        assertEquals("t130 t131 t132", createdSessions[0].prefillCalls[2])
-        assertEquals(listOf("t133"), createdSessions[0].clones[2].streamTriggers)
+        assertEquals("t131 t132 t133", createdSessions[0].prefillCalls[2])
+        assertEquals(listOf(3), createdSessions[0].clones[2].decodeCallMaxKs)
         assertTrue(!createdSessions[0].closed)
 
         drafter.close()
@@ -559,7 +558,7 @@ class EdgeTpuExternalDrafterTest {
         val createdSessions = mutableListOf<FakeDraftSession>()
         val factory = object : EdgeTpuExternalDrafter.DraftSessionFactory {
             override fun createSession(): EdgeTpuExternalDrafter.DraftSession {
-                val session = FakeDraftSession(createdSessions.size + 1) { _, _, _ ->
+                val session = FakeDraftSession(createdSessions.size + 1) { _, _ ->
                     EdgeTpuExternalDrafter.LiteRtDraftOutcome("ok", timedOut = false)
                 }
                 createdSessions.add(session)
@@ -593,8 +592,8 @@ class EdgeTpuExternalDrafterTest {
         assertArrayEquals(intArrayOf(6, 7), drafter.draft(intArrayOf(1, 2, 3, 4, 5, 6), 2))
         assertEquals(2, createdSessions.size)
         assertTrue(createdSessions[0].closed)
-        assertEquals(listOf("A😀"), createdSessions[1].prefillCalls)
-        assertEquals(listOf("!"), createdSessions[1].clones[0].streamTriggers)
+        assertEquals(listOf("A😀!"), createdSessions[1].prefillCalls)
+        assertEquals(listOf(2), createdSessions[1].clones[0].decodeCallMaxKs)
 
         drafter.close()
     }
@@ -612,7 +611,7 @@ class EdgeTpuExternalDrafterTest {
                             "Failed to clone session: UNIMPLEMENTED: GetRuntimeConfig not implemented for backend: LiteRT NPU Compiled Model"
                         )
                     }
-                ) { _, _, _ ->
+                ) { _, _ ->
                     EdgeTpuExternalDrafter.LiteRtDraftOutcome("unreachable", timedOut = false)
                 }
                 createdSessions.add(session)
@@ -666,7 +665,7 @@ class EdgeTpuExternalDrafterTest {
                 val session = FakeDraftSession(
                     id = createdSessions.size + 1,
                     throwOnClone = { UnsupportedOperationException("NPU session clone unsupported") }
-                ) { _, _, _ ->
+                ) { _, _ ->
                     EdgeTpuExternalDrafter.LiteRtDraftOutcome("unreachable", timedOut = false)
                 }
                 createdSessions.add(session)
@@ -711,7 +710,7 @@ class EdgeTpuExternalDrafterTest {
                             null
                         }
                     }
-                ) { _, _, _ ->
+                ) { _, _ ->
                     EdgeTpuExternalDrafter.LiteRtDraftOutcome("recovered", timedOut = false)
                 }
                 createdSessions.add(session)
@@ -735,7 +734,7 @@ class EdgeTpuExternalDrafterTest {
 
         assertArrayEquals(intArrayOf(51, 52), drafter.draft(intArrayOf(1, 2, 3, 51, 52, 53), 2))
         assertEquals(2, createdSessions.size)
-        assertEquals(listOf("t1 t2 t3 t51 t52"), createdSessions[1].prefillCalls)
+        assertEquals(listOf("t1 t2 t3 t51 t52 t53"), createdSessions[1].prefillCalls)
         assertTrue(!createdSessions[1].closed)
 
         drafter.close()
@@ -746,7 +745,7 @@ class EdgeTpuExternalDrafterTest {
         val createdSessions = mutableListOf<FakeDraftSession>()
         val factory = object : EdgeTpuExternalDrafter.DraftSessionFactory {
             override fun createSession(): EdgeTpuExternalDrafter.DraftSession {
-                val session = FakeDraftSession(createdSessions.size + 1) { _, _, _ ->
+                val session = FakeDraftSession(createdSessions.size + 1) { _, _ ->
                     EdgeTpuExternalDrafter.LiteRtDraftOutcome("single", timedOut = false)
                 }
                 createdSessions.add(session)
@@ -763,19 +762,44 @@ class EdgeTpuExternalDrafterTest {
 
         assertArrayEquals(intArrayOf(77, 78), drafter.draft(intArrayOf(42), 2))
         assertEquals(1, createdSessions.size)
-        assertTrue(createdSessions[0].prefillCalls.isEmpty())
-        assertEquals(listOf("t42"), createdSessions[0].clones[0].streamTriggers)
+        assertEquals(listOf("t42"), createdSessions[0].prefillCalls)
+        assertEquals(listOf(2), createdSessions[0].clones[0].decodeCallMaxKs)
 
         drafter.onReset()
         assertTrue(createdSessions[0].closed)
 
         assertArrayEquals(intArrayOf(77, 78), drafter.draft(intArrayOf(42, 77), 2))
         assertEquals(2, createdSessions.size)
-        assertEquals(listOf("t42"), createdSessions[1].prefillCalls)
-        assertEquals(listOf("t77"), createdSessions[1].clones[0].streamTriggers)
+        assertEquals(listOf("t42 t77"), createdSessions[1].prefillCalls)
+        assertEquals(listOf(2), createdSessions[1].clones[0].decodeCallMaxKs)
 
         drafter.close()
         assertTrue(createdSessions[1].closed)
+    }
+
+    @Test
+    fun statefulSessionSkipsEmptyDetokenizedContextWithoutCreatingSession() {
+        val createdSessions = mutableListOf<FakeDraftSession>()
+        val factory = object : EdgeTpuExternalDrafter.DraftSessionFactory {
+            override fun createSession(): EdgeTpuExternalDrafter.DraftSession {
+                val session = FakeDraftSession(createdSessions.size + 1) { _, _ ->
+                    EdgeTpuExternalDrafter.LiteRtDraftOutcome("unused", timedOut = false)
+                }
+                createdSessions.add(session)
+                return session
+            }
+        }
+
+        val drafter = EdgeTpuExternalDrafter.createForSessionTesting(
+            sessionFactory = factory,
+            detokenizer = { "" },
+            tokenizer = { intArrayOf(1, 2) },
+            clockNanos = { 1_000_000_000L }
+        )
+
+        assertArrayEquals(IntArray(0), drafter.draft(intArrayOf(10, 20), 2))
+        assertEquals(0, createdSessions.size)
+        drafter.close()
     }
 
     @Test
@@ -783,7 +807,7 @@ class EdgeTpuExternalDrafterTest {
         val createdSessions = mutableListOf<FakeDraftSession>()
         val factory = object : EdgeTpuExternalDrafter.DraftSessionFactory {
             override fun createSession(): EdgeTpuExternalDrafter.DraftSession {
-                val session = FakeDraftSession(createdSessions.size + 1) { _, _, _ ->
+                val session = FakeDraftSession(createdSessions.size + 1) { _, _ ->
                     EdgeTpuExternalDrafter.LiteRtDraftOutcome("toks", timedOut = false)
                 }
                 createdSessions.add(session)
