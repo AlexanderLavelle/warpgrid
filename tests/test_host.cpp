@@ -152,6 +152,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/safetensors.hpp"
 #include "../src/fitq_format.hpp"
 #include "../src/fitq2_format.hpp"
+#include "../src/fitq2_loader.hpp"
 #include "../src/fitq_loader.hpp"
 #include "../src/models/qwen4/fitq_weights.hpp"
 #include "../src/sampling.hpp"
@@ -17949,6 +17950,8 @@ int main(int argc, char** argv) {
     run_test("test_fitq2_decode_all_7_families_and_16_codes", test_fitq2_decode_all_7_families_and_16_codes);
     run_test("test_fitq2_manifest_parse_and_dir_detection", test_fitq2_manifest_parse_and_dir_detection);
     run_test("test_fitq2_malformed_and_bounds_rejection", test_fitq2_malformed_and_bounds_rejection);
+    run_test("test_fitq2_swar_decoder_parity_all_15_trellis_codes", test_fitq2_swar_decoder_parity_all_15_trellis_codes);
+    run_test("test_fitq2_store_multishard_and_expert_packing", test_fitq2_store_multishard_and_expert_packing);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
     run_test("test_safetensors_portable_read_into_and_errors", test_safetensors_portable_read_into_and_errors);
     run_test("test_tokenizer_render_chat_and_tools", test_tokenizer_render_chat_and_tools);

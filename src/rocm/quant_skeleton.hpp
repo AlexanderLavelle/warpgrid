@@ -265,14 +265,19 @@ __device__ __forceinline__ void load_tile_words_wave32(
     uint32_t* __restrict__ s_dst,
     const uint32_t* __restrict__ g_src,
     uint32_t lane) {
-    constexpr uint32_t kVec4 = kWords >> 2u;
-    if (lane < kVec4) {
-        reinterpret_cast<uint4*>(s_dst)[lane] = reinterpret_cast<const uint4*>(g_src)[lane];
-    }
-    constexpr uint32_t kTailStart = kVec4 << 2u;
-    if constexpr (kTailStart < kWords) {
-        if (lane < (kWords - kTailStart)) {
-            s_dst[kTailStart + lane] = g_src[kTailStart + lane];
+    if constexpr ((kWords & 3u) == 0u) {
+        constexpr uint32_t kVec4 = kWords >> 2u;
+        if (lane < kVec4) {
+            reinterpret_cast<uint4*>(s_dst)[lane] = reinterpret_cast<const uint4*>(g_src)[lane];
+        }
+    } else if constexpr ((kWords & 1u) == 0u) {
+        constexpr uint32_t kVec2 = kWords >> 1u;
+        if (lane < kVec2) {
+            reinterpret_cast<uint2*>(s_dst)[lane] = reinterpret_cast<const uint2*>(g_src)[lane];
+        }
+    } else {
+        for (uint32_t i = lane; i < kWords; i += 32u) {
+            s_dst[i] = g_src[i];
         }
     }
 }
@@ -288,7 +293,7 @@ struct Tile16BatchConfig {
     static constexpr uint32_t kLdsWords = kW * kBatch;
 };
 
-template <typename Decoder>
+template <typename Decoder, bool kInputMajor = false>
 __device__ __forceinline__ void tile16_dot_range_wave32(
     const float* __restrict__ xm,
     const uint32_t* __restrict__ base_st,
@@ -300,10 +305,11 @@ __device__ __forceinline__ void tile16_dot_range_wave32(
     uint32_t lane,
     float centre,
     float& acc0,
-    float& acc1) {
+    float& acc1,
+    uint32_t nt_n = 0u) {
     constexpr uint32_t kW = Decoder::kTileWords;
     constexpr uint32_t kVec4 = kW >> 2u;
-    constexpr uint32_t kBatch = Tile16BatchConfig<Decoder>::kBatch;
+    constexpr uint32_t kBatch = kInputMajor ? 1u : Tile16BatchConfig<Decoder>::kBatch;
     constexpr uint32_t kBatchVec4 = kBatch * kVec4;
     const uint32_t lc = (lane & 3u) << 2u;
     const typename Decoder::StepState st0 = Decoder::prepare(lane);
@@ -314,7 +320,7 @@ __device__ __forceinline__ void tile16_dot_range_wave32(
     float sum_x = 0.0f;
     if (tj_start >= tj_end) return;
 
-    if constexpr (kBatch > 1u) {
+    if constexpr (!kInputMajor && kBatch > 1u) {
         uint32_t tj = tj_start;
         const uint32_t tj_vec_end = tj_start + ((tj_end - tj_start) & ~(kBatch - 1u));
         if (tj < tj_vec_end) {
@@ -365,7 +371,10 @@ __device__ __forceinline__ void tile16_dot_range_wave32(
         }
     } else {
         for (uint32_t tj = tj_start; tj < tj_end; ++tj) {
-            load_tile_words_wave32<kW>(s_tw, base_st + (tile_base + tj) * kW, lane);
+            const size_t tidx = kInputMajor
+                ? (static_cast<size_t>(tj) * nt_n + ti)
+                : (tile_base + tj);
+            load_tile_words_wave32<kW>(s_tw, base_st + tidx * kW, lane);
             wave_lds_fence();
             const float4 xv = *reinterpret_cast<const float4*>(xm + (tj << 4u) + lc);
             const uint32_t r0 = Decoder::decode4_u8(s_tw, st0);
@@ -390,7 +399,7 @@ __device__ __forceinline__ void tile16_dot_range_wave32(
     acc1 += __shfl_xor(acc1, 2, 4);
 }
 
-template <typename Decoder>
+template <typename Decoder, bool kInputMajor = false>
 __global__ void quant_linear_tile16_rot128_kernel(
     const float* __restrict__ x_rot,
     const uint32_t* __restrict__ streams,
@@ -403,7 +412,7 @@ __global__ void quant_linear_tile16_rot128_kernel(
     uint32_t K,
     float unit,
     float centre) {
-    constexpr uint32_t kLdsW = Tile16BatchConfig<Decoder>::kLdsWords;
+    constexpr uint32_t kLdsW = kInputMajor ? Decoder::kTileWords : Tile16BatchConfig<Decoder>::kLdsWords;
     __shared__ uint32_t s_tw[8][kLdsW];
     __shared__ float s_y[128];
 
@@ -421,7 +430,7 @@ __global__ void quant_linear_tile16_rot128_kernel(
         const float* xm = x_rot + static_cast<size_t>(m) * K;
         float acc0 = 0.0f;
         float acc1 = 0.0f;
-        tile16_dot_range_wave32<Decoder>(xm, streams, s_tw[sw], ti, nt_k, 0u, nt_k, lane, centre, acc0, acc1);
+        tile16_dot_range_wave32<Decoder, kInputMajor>(xm, streams, s_tw[sw], ti, nt_k, 0u, nt_k, lane, centre, acc0, acc1, nt_n);
         if ((lane & 3u) == 0u) {
             const uint32_t lr0 = lane >> 2u;
             const uint32_t lr1 = lr0 + 8u;
@@ -465,7 +474,7 @@ __global__ void quant_linear_tile16_rot128_kernel(
     }
 }
 
-template <typename Decoder, uint32_t kSplitK>
+template <typename Decoder, uint32_t kSplitK, bool kInputMajor = false>
 __global__ void quant_linear_tile16_splitk_kernel(
     const float* __restrict__ x_rot,
     const uint32_t* __restrict__ streams,
@@ -479,7 +488,7 @@ __global__ void quant_linear_tile16_splitk_kernel(
     float unit,
     float centre,
     uint32_t direct_out) {
-    constexpr uint32_t kLdsW = Tile16BatchConfig<Decoder>::kLdsWords;
+    constexpr uint32_t kLdsW = kInputMajor ? Decoder::kTileWords : Tile16BatchConfig<Decoder>::kLdsWords;
     __shared__ uint32_t s_tw[kSplitK][kLdsW];
     __shared__ float s_part[kSplitK][16];
 
@@ -499,7 +508,7 @@ __global__ void quant_linear_tile16_splitk_kernel(
     float acc0 = 0.0f;
     float acc1 = 0.0f;
     if (tj_start < tj_end) {
-        tile16_dot_range_wave32<Decoder>(xm, streams, s_tw[sw], ti, nt_k, tj_start, tj_end, lane, centre, acc0, acc1);
+        tile16_dot_range_wave32<Decoder, kInputMajor>(xm, streams, s_tw[sw], ti, nt_k, tj_start, tj_end, lane, centre, acc0, acc1, nt_n);
     }
     if ((lane & 3u) == 0u) {
         const uint32_t lr0 = lane >> 2u;
@@ -522,7 +531,7 @@ __global__ void quant_linear_tile16_splitk_kernel(
     }
 }
 
-template <typename Decoder, uint32_t kTilesPerBlock>
+template <typename Decoder, uint32_t kTilesPerBlock, bool kInputMajor = false>
 __global__ void quant_linear_tile16_gemv_kernel(
     const float* __restrict__ x_rot,
     const uint32_t* __restrict__ streams,
@@ -536,7 +545,7 @@ __global__ void quant_linear_tile16_gemv_kernel(
     float unit,
     float centre,
     uint32_t direct_out) {
-    constexpr uint32_t kLdsW = Tile16BatchConfig<Decoder>::kLdsWords;
+    constexpr uint32_t kLdsW = kInputMajor ? Decoder::kTileWords : Tile16BatchConfig<Decoder>::kLdsWords;
     __shared__ uint32_t s_tw[kTilesPerBlock][kLdsW];
 
     const uint32_t tid = threadIdx.x;
@@ -551,7 +560,7 @@ __global__ void quant_linear_tile16_gemv_kernel(
     const float* xm = x_rot + static_cast<size_t>(m) * K;
     float acc0 = 0.0f;
     float acc1 = 0.0f;
-    tile16_dot_range_wave32<Decoder>(xm, streams, s_tw[sw], ti, nt_k, 0u, nt_k, lane, centre, acc0, acc1);
+    tile16_dot_range_wave32<Decoder, kInputMajor>(xm, streams, s_tw[sw], ti, nt_k, 0u, nt_k, lane, centre, acc0, acc1, nt_n);
     if ((lane & 3u) == 0u) {
         const uint32_t lr0 = lane >> 2u;
         const uint32_t lr1 = lr0 + 8u;
@@ -572,6 +581,120 @@ __global__ void quant_linear_tile16_gemv_kernel(
         } else {
             y_bf16[base + row0] = __float2bfloat16(v0);
             y_bf16[base + row1] = __float2bfloat16(v1);
+        }
+    }
+}
+
+template <typename Decoder, uint32_t kTilesPerBlock, bool kInputMajor = false>
+__global__ void quant_linear_tile16_gemm_m4_kernel(
+    const float* __restrict__ x_rot,
+    const uint32_t* __restrict__ streams,
+    const uint16_t* __restrict__ s_row_f16,
+    const uint32_t* __restrict__ sign_out_bits,
+    __hip_bfloat16* __restrict__ y_bf16,
+    float* __restrict__ y_f32,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    float unit,
+    float centre,
+    uint32_t direct_out) {
+    constexpr uint32_t kW = Decoder::kTileWords;
+    __shared__ uint32_t s_tw[kTilesPerBlock][kW];
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t sw = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t ti = blockIdx.x * kTilesPerBlock + sw;
+    const uint32_t m_base = blockIdx.y << 2u;
+    const uint32_t nt_n = N >> 4u;
+    const uint32_t nt_k = K >> 4u;
+    if (m_base >= M || ti >= nt_n) return;
+
+    const uint32_t m_cnt = (m_base + 4u <= M) ? 4u : (M - m_base);
+    const uint32_t lc = (lane & 3u) << 2u;
+    const typename Decoder::StepState st0 = Decoder::prepare(lane);
+    const typename Decoder::StepState st1 = Decoder::prepare(lane + 32u);
+    const size_t tile_base = static_cast<size_t>(ti) * nt_k;
+
+    float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float sum_x[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (uint32_t tj = 0u; tj < nt_k; ++tj) {
+        const size_t tidx = kInputMajor
+            ? (static_cast<size_t>(tj) * nt_n + ti)
+            : (tile_base + tj);
+        load_tile_words_wave32<kW>(s_tw[sw], streams + tidx * kW, lane);
+        wave_lds_fence();
+        const uint32_t r0 = Decoder::decode4_u8(s_tw[sw], st0);
+        const uint32_t r1 = Decoder::decode4_u8(s_tw[sw], st1);
+        const float w00 = static_cast<float>(r0 & 0xFFu);
+        const float w01 = static_cast<float>((r0 >> 8u) & 0xFFu);
+        const float w02 = static_cast<float>((r0 >> 16u) & 0xFFu);
+        const float w03 = static_cast<float>((r0 >> 24u) & 0xFFu);
+        const float w10 = static_cast<float>(r1 & 0xFFu);
+        const float w11 = static_cast<float>((r1 >> 8u) & 0xFFu);
+        const float w12 = static_cast<float>((r1 >> 16u) & 0xFFu);
+        const float w13 = static_cast<float>((r1 >> 24u) & 0xFFu);
+        const uint32_t k_off = (tj << 4u) + lc;
+#pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            if (i < m_cnt) {
+                const float4 xv = *reinterpret_cast<const float4*>(x_rot + static_cast<size_t>(m_base + i) * K + k_off);
+                sum_x[i] += (xv.x + xv.y) + (xv.z + xv.w);
+                acc0[i] = fmaf(w00, xv.x, acc0[i]);
+                acc0[i] = fmaf(w01, xv.y, acc0[i]);
+                acc0[i] = fmaf(w02, xv.z, acc0[i]);
+                acc0[i] = fmaf(w03, xv.w, acc0[i]);
+                acc1[i] = fmaf(w10, xv.x, acc1[i]);
+                acc1[i] = fmaf(w11, xv.y, acc1[i]);
+                acc1[i] = fmaf(w12, xv.z, acc1[i]);
+                acc1[i] = fmaf(w13, xv.w, acc1[i]);
+            }
+        }
+        wave_lds_fence();
+    }
+
+#pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        if (i < m_cnt) {
+            acc0[i] = fmaf(-centre, sum_x[i], acc0[i]);
+            acc1[i] = fmaf(-centre, sum_x[i], acc1[i]);
+            acc0[i] += __shfl_xor(acc0[i], 1, 4);
+            acc0[i] += __shfl_xor(acc0[i], 2, 4);
+            acc1[i] += __shfl_xor(acc1[i], 1, 4);
+            acc1[i] += __shfl_xor(acc1[i], 2, 4);
+        }
+    }
+
+    if ((lane & 3u) == 0u) {
+        const uint32_t lr0 = lane >> 2u;
+        const uint32_t lr1 = lr0 + 8u;
+        const uint32_t row0 = (ti << 4u) + lr0;
+        const uint32_t row1 = (ti << 4u) + lr1;
+        __half hs0 = *reinterpret_cast<const __half*>(&s_row_f16[row0]);
+        __half hs1 = *reinterpret_cast<const __half*>(&s_row_f16[row1]);
+        const float sc0 = unit * __half2float(hs0);
+        const float sc1 = unit * __half2float(hs1);
+        const bool neg0 = (direct_out != 0u && sign_out_bits != nullptr && read_sign_bit(sign_out_bits, row0));
+        const bool neg1 = (direct_out != 0u && sign_out_bits != nullptr && read_sign_bit(sign_out_bits, row1));
+#pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            if (i < m_cnt) {
+                float v0 = acc0[i] * sc0;
+                float v1 = acc1[i] * sc1;
+                if (neg0) v0 = -v0;
+                if (neg1) v1 = -v1;
+                const size_t base = static_cast<size_t>(m_base + i) * N;
+                if (y_f32 != nullptr) {
+                    y_f32[base + row0] = v0;
+                    y_f32[base + row1] = v1;
+                } else {
+                    y_bf16[base + row0] = __float2bfloat16(v0);
+                    y_bf16[base + row1] = __float2bfloat16(v1);
+                }
+            }
         }
     }
 }
@@ -889,7 +1012,7 @@ inline void launch_fwht_rot_f32_to_out(
 /**
  * Policy-based ROCm QuantLinear launcher for 16x16 tiled weight formats.
  */
-template <typename Decoder>
+template <typename Decoder, bool kInputMajor = false>
 inline void launch_quant_linear_tile16(
     const float* x_rot,
     const uint32_t* streams,
@@ -911,40 +1034,52 @@ inline void launch_quant_linear_tile16(
     const uint32_t nt_k = K >> 4u;
 
     if (rout == 1u) {
-        if (M <= 2u && nt_n <= 256u && nt_k >= 128u) {
+        if (M >= 4u) {
+            constexpr uint32_t kTiles = 2u;
+            dim3 grid((nt_n + kTiles - 1u) / kTiles, (M + 3u) >> 2u, 1u);
+            hipLaunchKernelGGL(
+                (quant_linear_tile16_gemm_m4_kernel<Decoder, kTiles, kInputMajor>), grid, dim3(kTiles * 32u), 0, stream,
+                x_rot, streams, s_row_f16, sign_out_bits, y_bf16, y_f32, M, N, K, unit, centre, 1u);
+        } else if (M <= 2u && nt_n <= 256u && nt_k >= 128u) {
             constexpr uint32_t kSplit = 4u;
             hipLaunchKernelGGL(
-                (quant_linear_tile16_splitk_kernel<Decoder, kSplit>), dim3(nt_n, M, 1u), dim3(kSplit * 32u), 0, stream,
+                (quant_linear_tile16_splitk_kernel<Decoder, kSplit, kInputMajor>), dim3(nt_n, M, 1u), dim3(kSplit * 32u), 0, stream,
                 x_rot, streams, s_row_f16, sign_out_bits, y_bf16, y_f32, M, N, K, unit, centre, 1u);
         } else {
             constexpr uint32_t kTiles = 2u;
             dim3 grid((nt_n + kTiles - 1u) / kTiles, M, 1u);
             hipLaunchKernelGGL(
-                (quant_linear_tile16_gemv_kernel<Decoder, kTiles>), grid, dim3(kTiles * 32u), 0, stream,
+                (quant_linear_tile16_gemv_kernel<Decoder, kTiles, kInputMajor>), grid, dim3(kTiles * 32u), 0, stream,
                 x_rot, streams, s_row_f16, sign_out_bits, y_bf16, y_f32, M, N, K, unit, centre, 1u);
         }
         return;
     }
 
     const uint32_t rot128_blocks = (N >> 7u) * M;
-    if (rout == 128u && (N & 127u) == 0u && rot128_blocks >= 40u) {
+    if (rout == 128u && (N & 127u) == 0u && M < 4u && rot128_blocks >= 40u) {
         dim3 grid(N >> 7u, M, 1u);
         hipLaunchKernelGGL(
-            (quant_linear_tile16_rot128_kernel<Decoder>), grid, dim3(256u), 0, stream,
+            (quant_linear_tile16_rot128_kernel<Decoder, kInputMajor>), grid, dim3(256u), 0, stream,
             x_rot, streams, s_row_f16, sign_out_bits, y_bf16, y_f32, M, N, K, unit, centre);
         return;
     }
 
-    if (M <= 2u && nt_n <= 256u && nt_k >= 128u) {
+    if (M >= 4u) {
+        constexpr uint32_t kTiles = 2u;
+        dim3 grid((nt_n + kTiles - 1u) / kTiles, (M + 3u) >> 2u, 1u);
+        hipLaunchKernelGGL(
+            (quant_linear_tile16_gemm_m4_kernel<Decoder, kTiles, kInputMajor>), grid, dim3(kTiles * 32u), 0, stream,
+            x_rot, streams, s_row_f16, nullptr, nullptr, y_tilde_scratch, M, N, K, unit, centre, 0u);
+    } else if (M <= 2u && nt_n <= 256u && nt_k >= 128u) {
         constexpr uint32_t kSplit = 4u;
         hipLaunchKernelGGL(
-            (quant_linear_tile16_splitk_kernel<Decoder, kSplit>), dim3(nt_n, M, 1u), dim3(kSplit * 32u), 0, stream,
+            (quant_linear_tile16_splitk_kernel<Decoder, kSplit, kInputMajor>), dim3(nt_n, M, 1u), dim3(kSplit * 32u), 0, stream,
             x_rot, streams, s_row_f16, nullptr, nullptr, y_tilde_scratch, M, N, K, unit, centre, 0u);
     } else {
         constexpr uint32_t kTiles = 2u;
         dim3 grid((nt_n + kTiles - 1u) / kTiles, M, 1u);
         hipLaunchKernelGGL(
-            (quant_linear_tile16_gemv_kernel<Decoder, kTiles>), grid, dim3(kTiles * 32u), 0, stream,
+            (quant_linear_tile16_gemv_kernel<Decoder, kTiles, kInputMajor>), grid, dim3(kTiles * 32u), 0, stream,
             x_rot, streams, s_row_f16, nullptr, nullptr, y_tilde_scratch, M, N, K, unit, centre, 0u);
     }
     launch_fwht_rot_f32_to_out(y_tilde_scratch, sign_out_bits, y_bf16, y_f32, M, N, rout, stream);
@@ -999,7 +1134,7 @@ inline void launch_quant_linear_plain8(
     launch_fwht_rot_f32_to_out(y_tilde_scratch, sign_out_bits, y_bf16, y_f32, M, N, rout, stream);
 }
 
-template <typename Decoder>
+template <typename Decoder, bool kInputMajor = false>
 __device__ __forceinline__ void moe_tile16_dot_wave32(
     const float* __restrict__ xm,
     const uint32_t* __restrict__ base_st,
@@ -1011,14 +1146,15 @@ __device__ __forceinline__ void moe_tile16_dot_wave32(
     float centre,
     bool valid_tile,
     float& acc0,
-    float& acc1) {
+    float& acc1,
+    uint32_t nt_n = 0u) {
     (void)s_tw1;
     if (!valid_tile) {
         acc0 = 0.0f;
         acc1 = 0.0f;
         return;
     }
-    tile16_dot_range_wave32<Decoder>(xm, base_st, s_tw0, ti, nt_k, 0u, nt_k, lane, centre, acc0, acc1);
+    tile16_dot_range_wave32<Decoder, kInputMajor>(xm, base_st, s_tw0, ti, nt_k, 0u, nt_k, lane, centre, acc0, acc1, nt_n);
 }
 
 template <typename DecoderDispatcher, typename ExpertDesc>
@@ -1064,7 +1200,7 @@ __global__ void quant_moe_gate_up_tile16_kernel(
     float acc0 = 0.0f;
     float acc1 = 0.0f;
     DecoderDispatcher::dispatch_dot(
-        d.gu_code_id, xm, base_st, s_tw[sw], nullptr, ti, nt_k, lane, d.gu_centre, true, acc0, acc1);
+        d.gu_code_id, xm, base_st, s_tw[sw], nullptr, ti, nt_k, lane, d.gu_centre, true, acc0, acc1, nt_n);
 
     if ((lane & 3u) == 0u) {
         const uint32_t row0 = (ti << 4u) + lr0;
@@ -1204,8 +1340,9 @@ __global__ void quant_moe_down_rot128_store_kernel(
     const uint32_t* base_st = dn_streams + d.dn_streams_off;
     float acc0 = 0.0f;
     float acc1 = 0.0f;
+    const uint32_t nt_n = D >> 4u;
     DecoderDispatcher::dispatch_dot(
-        d.dn_code_id, xm, base_st, s_tw[sw], nullptr, ti, nt_k, lane, d.dn_centre, (ti << 4u) < D, acc0, acc1);
+        d.dn_code_id, xm, base_st, s_tw[sw], nullptr, ti, nt_k, lane, d.dn_centre, (ti << 4u) < D, acc0, acc1, nt_n);
 
     const uint32_t lr0 = lane >> 2u;
     const uint32_t lr1 = lr0 + 8u;
@@ -1284,7 +1421,7 @@ __global__ void quant_moe_down_tile16_kernel(
     float acc0 = 0.0f;
     float acc1 = 0.0f;
     DecoderDispatcher::dispatch_dot(
-        d.dn_code_id, xm, base_st, s_tw[sw], nullptr, ti, nt_k, lane, d.dn_centre, true, acc0, acc1);
+        d.dn_code_id, xm, base_st, s_tw[sw], nullptr, ti, nt_k, lane, d.dn_centre, true, acc0, acc1, nt_n);
 
     if ((lane & 3u) == 0u) {
         const uint32_t row0 = (ti << 4u) + lr0;
@@ -2103,6 +2240,301 @@ __device__ __forceinline__ void quant_moe_tile16_f16_grouped_active_body(
         if (m_off + 4u < count) {
             __syncthreads();
         }
+    }
+}
+
+enum Fitq2FamilyTag : uint32_t {
+    kFitq2V16Lin = 0u,
+    kFitq2V16Tern = 1u,
+    kFitq2U4V8 = 2u,
+    kFitq2Q2 = 3u,
+    kFitq2Q3 = 4u,
+    kFitq2Q4 = 5u,
+};
+
+__device__ __forceinline__ uint32_t fitq2_k0_for_phase(uint32_t p) {
+    constexpr uint32_t kC[4] = {0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u};
+    return kC[p & 3u];
+}
+
+__device__ __forceinline__ uint32_t fitq2_k1_for_phase(uint32_t p) {
+    constexpr uint32_t kC[4] = {0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u};
+    return kC[p & 3u];
+}
+
+template <
+    uint32_t kFamily,
+    uint32_t kV,
+    uint32_t kL,
+    uint32_t kKs,
+    uint32_t kFineBits,
+    uint32_t kSc,
+    uint32_t kDelta>
+struct Fitq2TrellisDecoder {
+    static constexpr uint32_t kCoarseWords = (8u * kKs) / kV;
+    static constexpr uint32_t kTileWords = kCoarseWords + 8u * kFineBits;
+
+    struct StepState {
+        uint32_t w_prev;
+        uint32_t w_cur;
+        uint32_t sh;
+        uint32_t k0;
+        uint32_t k1;
+        uint32_t group;
+        uint32_t f_idx0;
+        uint32_t f_sh0;
+        uint32_t f_m0;
+        uint32_t f_idx1;
+        uint32_t f_sh1;
+        uint32_t f_m1;
+    };
+
+    __device__ __forceinline__ static StepState prepare(uint32_t step) {
+        const uint32_t t = (step << 2u) / kV;
+        const uint32_t group = ((step << 2u) % kV) >> 2u;
+        const uint32_t end = kKs * (t + 1u);
+        const uint32_t w = (end - 1u) >> 5u;
+        const uint32_t w_prev = (w > 0u) ? (w - 1u) : (kCoarseWords - 1u);
+        const uint32_t sh = ((w + 1u) << 5u) - end;
+        const uint32_t k0 = (kFamily == kFitq2Q2 && group != 0u)
+            ? fitq2_k1_for_phase(t)
+            : fitq2_k0_for_phase(t);
+        const uint32_t k1 = fitq2_k1_for_phase(t);
+        uint32_t idx0 = kCoarseWords;
+        uint32_t sh0 = 0u;
+        uint32_t m0 = 0u;
+        uint32_t idx1 = kCoarseWords;
+        uint32_t sh1 = 0u;
+        uint32_t m1 = 0u;
+        if constexpr (kFineBits == 1u) {
+            idx0 = kCoarseWords + (t >> 3u);
+            sh0 = t & 7u;
+            m0 = 0x01010101u;
+        } else if constexpr (kFineBits == 2u) {
+            idx0 = kCoarseWords + (t >> 2u);
+            sh0 = (t & 3u) << 1u;
+            m0 = 0x03030303u;
+        } else if constexpr (kFineBits == 3u) {
+            const uint32_t base = kCoarseWords + 3u * (t >> 3u);
+            const uint32_t s = t & 7u;
+            if (s < 6u) {
+                idx0 = base + (s >> 1u);
+                sh0 = (s & 1u) ? 3u : 0u;
+                m0 = 0x07070707u;
+            } else if (s == 6u) {
+                idx0 = base;
+                sh0 = 6u;
+                m0 = 0x03030303u;
+                idx1 = base + 1u;
+                sh1 = 4u;
+                m1 = 0x04040404u;
+            } else {
+                idx0 = base + 1u;
+                sh0 = 7u;
+                m0 = 0x01010101u;
+                idx1 = base + 2u;
+                sh1 = 5u;
+                m1 = 0x06060606u;
+            }
+        } else if constexpr (kFineBits == 4u) {
+            idx0 = kCoarseWords + (t >> 1u);
+            sh0 = (t & 1u) << 2u;
+            m0 = 0x0F0F0F0Fu;
+        }
+        return {w_prev, w, sh, k0, k1, group, idx0, sh0, m0, idx1, sh1, m1};
+    }
+
+    __device__ __forceinline__ static uint32_t decode4_u8(
+        const uint32_t* __restrict__ s_tw,
+        const StepState& st) {
+        const uint32_t prev = s_tw[st.w_prev];
+        const uint32_t cur = s_tw[st.w_cur];
+        uint32_t x = (st.sh == 0u) ? cur : ((prev << (32u - st.sh)) | (cur >> st.sh));
+        if constexpr (kL < 32u) {
+            x &= (0xFFFFFFFFu >> (32u - kL));
+        }
+        if constexpr (kFamily == kFitq2V16Lin) {
+            return ((x * st.k0) >> (st.group << 1u)) & 0x03030303u;
+        } else if constexpr (kFamily == kFitq2V16Tern) {
+            const uint32_t q = ((x * st.k0) >> (st.group << 1u)) & 0x03030303u;
+            return (q & 0x01010101u) + ((q >> 1u) & 0x01010101u);
+        } else if constexpr (kFamily == kFitq2U4V8) {
+            return ((x * st.k0) >> (st.group << 2u)) & 0x0F0F0F0Fu;
+        } else {
+            const uint32_t A = x * st.k0;
+            uint32_t cv = (A & 0x0F0F0F0Fu) + ((A >> 4u) & 0x0F0F0F0Fu);
+            if constexpr (kFamily == kFitq2Q3 || kFamily == kFitq2Q4) {
+                const uint32_t B = x * st.k1;
+                cv += (B & 0x0F0F0F0Fu);
+                if constexpr (kFamily == kFitq2Q4) {
+                    cv += ((B >> 4u) & 0x0F0F0F0Fu);
+                }
+            }
+            if constexpr (kFineBits == 0u) {
+                return cv;
+            } else if constexpr (kFineBits == 3u) {
+                uint32_t fv = (s_tw[st.f_idx0] >> st.f_sh0) & st.f_m0;
+                if (st.f_m1 != 0u) {
+                    fv |= (s_tw[st.f_idx1] >> st.f_sh1) & st.f_m1;
+                }
+                return kSc * cv + kDelta * fv;
+            } else {
+                const uint32_t fv = (s_tw[st.f_idx0] >> st.f_sh0) & st.f_m0;
+                return kSc * cv + kDelta * fv;
+            }
+        }
+    }
+};
+
+using Fitq2Fq0p5Decoder = Fitq2TrellisDecoder<kFitq2V16Lin, 16u, 32u, 8u, 0u, 1u, 0u>;
+using Fitq2Fq0p75Decoder = Fitq2TrellisDecoder<kFitq2V16Tern, 16u, 32u, 12u, 0u, 1u, 0u>;
+using Fitq2Fq1Decoder = Fitq2TrellisDecoder<kFitq2U4V8, 8u, 32u, 8u, 0u, 1u, 0u>;
+using Fitq2Fq1p25Decoder = Fitq2TrellisDecoder<kFitq2Q2, 8u, 32u, 10u, 0u, 1u, 0u>;
+using Fitq2Fq1p5Decoder = Fitq2TrellisDecoder<kFitq2Q2, 8u, 32u, 12u, 0u, 1u, 0u>;
+using Fitq2Fq1p75Decoder = Fitq2TrellisDecoder<kFitq2Q2, 4u, 32u, 7u, 0u, 1u, 0u>;
+using Fitq2Fq2Decoder = Fitq2TrellisDecoder<kFitq2Q3, 4u, 32u, 8u, 0u, 1u, 0u>;
+using Fitq2Fq2p5Decoder = Fitq2TrellisDecoder<kFitq2Q3, 4u, 32u, 10u, 0u, 1u, 0u>;
+using Fitq2Fq3Decoder = Fitq2TrellisDecoder<kFitq2Q2, 4u, 32u, 8u, 1u, 1u, 8u>;
+using Fitq2Fq3p5Decoder = Fitq2TrellisDecoder<kFitq2Q2, 4u, 24u, 6u, 2u, 1u, 4u>;
+using Fitq2Fq4Decoder = Fitq2TrellisDecoder<kFitq2Q3, 4u, 32u, 8u, 2u, 1u, 4u>;
+using Fitq2Fq4p5Decoder = Fitq2TrellisDecoder<kFitq2Q3, 4u, 32u, 10u, 2u, 1u, 4u>;
+using Fitq2Fq5Decoder = Fitq2TrellisDecoder<kFitq2Q3, 4u, 32u, 8u, 3u, 4u, 7u>;
+using Fitq2Fq5p5Decoder = Fitq2TrellisDecoder<kFitq2Q3, 4u, 24u, 6u, 4u, 3u, 4u>;
+using Fitq2Fq6Decoder = Fitq2TrellisDecoder<kFitq2Q4, 4u, 32u, 8u, 4u, 3u, 4u>;
+
+template <typename ExpertDesc>
+__global__ void quant_moe_mid_relu2_kernel(
+    const float* __restrict__ w1_tilde,
+    const int32_t* __restrict__ topk_ids,
+    const ExpertDesc* __restrict__ descs,
+    const uint32_t* __restrict__ w1_osigns,
+    const uint32_t* __restrict__ w2_isigns,
+    float* __restrict__ act_rot,
+    uint32_t slots,
+    uint32_t inter,
+    uint32_t w1_rot_out,
+    uint32_t w2_rot_in,
+    float clamp_scale) {
+    extern __shared__ float sbuf[];
+    const uint32_t slot = blockIdx.x;
+    if (slot >= slots) return;
+    const int32_t eid = topk_ids[slot];
+    float* dst = act_rot + static_cast<size_t>(slot) * inter;
+    if (eid < 0) {
+        for (uint32_t i = threadIdx.x; i < inter; i += blockDim.x) dst[i] = 0.0f;
+        return;
+    }
+    const ExpertDesc d = descs[static_cast<uint32_t>(eid)];
+    const float* src = w1_tilde + static_cast<size_t>(slot) * inter;
+    for (uint32_t i = threadIdx.x; i < inter; i += blockDim.x) sbuf[i] = src[i];
+    __syncthreads();
+
+    if (w1_rot_out > 1u) {
+        const uint32_t n_blk = inter / w1_rot_out;
+        const float inv_sqrt = rsqrtf(static_cast<float>(w1_rot_out));
+        const uint32_t* os = (w1_osigns != nullptr) ? (w1_osigns + d.gu_osigns_off) : nullptr;
+        for (uint32_t b = 0u; b < n_blk; ++b) {
+            fwht_sbuf_inplace(sbuf + b * w1_rot_out, w1_rot_out);
+        }
+        for (uint32_t i = threadIdx.x; i < inter; i += blockDim.x) {
+            float v = sbuf[i] * inv_sqrt;
+            if (read_sign_bit(os, i)) v = -v;
+            sbuf[i] = v;
+        }
+        __syncthreads();
+    }
+
+    const uint32_t* is = (w2_isigns != nullptr) ? (w2_isigns + d.dn_isigns_off) : nullptr;
+    for (uint32_t i = threadIdx.x; i < inter; i += blockDim.x) {
+        float a = clamped_relu2_f32(sbuf[i], clamp_scale);
+        if (w2_rot_in > 1u && read_sign_bit(is, i)) a = -a;
+        sbuf[i] = a;
+    }
+    __syncthreads();
+
+    if (w2_rot_in > 1u) {
+        const uint32_t n_blk = inter / w2_rot_in;
+        const float inv_sqrt = rsqrtf(static_cast<float>(w2_rot_in));
+        for (uint32_t b = 0u; b < n_blk; ++b) {
+            fwht_sbuf_inplace(sbuf + b * w2_rot_in, w2_rot_in);
+        }
+        for (uint32_t i = threadIdx.x; i < inter; i += blockDim.x) dst[i] = sbuf[i] * inv_sqrt;
+    } else {
+        for (uint32_t i = threadIdx.x; i < inter; i += blockDim.x) dst[i] = sbuf[i];
+    }
+}
+
+template <typename DecoderDispatcher, typename ExpertDesc>
+inline void launch_quant_moe_relu2_bf16(
+    const __hip_bfloat16* x_bf16,
+    const int32_t* topk_ids,
+    const float* topk_w,
+    const ExpertDesc* descs,
+    const uint32_t* w1_streams,
+    const uint16_t* w1_srow_f16,
+    const uint32_t* w1_osigns,
+    const uint32_t* w1_isigns,
+    const uint32_t* w2_streams,
+    const uint16_t* w2_srow_f16,
+    const uint32_t* w2_osigns,
+    const uint32_t* w2_isigns,
+    float* x_rot_scratch,
+    float* w1_tilde_scratch,
+    float* act_rot_scratch,
+    float* w2_tilde_scratch,
+    __hip_bfloat16* out_bf16,
+    uint32_t T,
+    uint32_t K_top,
+    uint32_t D,
+    uint32_t inter,
+    uint32_t w1_rot_in,
+    uint32_t w1_rot_out,
+    uint32_t w2_rot_in,
+    uint32_t w2_rot_out,
+    float clamp_scale,
+    hipStream_t stream) {
+    if (T == 0u || K_top == 0u) return;
+    const uint32_t slots = T * K_top;
+    launch_fwht_rot_bf16_to_f32(x_bf16, w1_isigns, x_rot_scratch, T, D, w1_rot_in, stream);
+
+    {
+        const uint32_t nt_n = inter >> 4u;
+        dim3 grid((nt_n + 1u) >> 1u, slots, 1u);
+        hipLaunchKernelGGL(
+            (quant_moe_gate_up_tile16_kernel<DecoderDispatcher, ExpertDesc>), grid, dim3(64u), 0, stream,
+            x_rot_scratch, topk_ids, descs, w1_streams, w1_srow_f16, w1_tilde_scratch, T, K_top, D, inter);
+    }
+    {
+        hipLaunchKernelGGL(
+            (quant_moe_mid_relu2_kernel<ExpertDesc>), dim3(slots), dim3(256u),
+            static_cast<size_t>(inter) * sizeof(float), stream,
+            w1_tilde_scratch, topk_ids, descs, w1_osigns, w2_isigns, act_rot_scratch,
+            slots, inter, w1_rot_out, w2_rot_in, clamp_scale);
+    }
+    if (w2_rot_out == 128u && (D & 127u) == 0u) {
+        dim3 grid(D >> 7u, slots, 1u);
+        hipLaunchKernelGGL(
+            (quant_moe_down_rot128_store_kernel<DecoderDispatcher, ExpertDesc>), grid, dim3(256u), 0, stream,
+            act_rot_scratch, topk_ids, descs, w2_streams, w2_srow_f16, w2_osigns,
+            w2_tilde_scratch, slots, D, inter);
+        const uint32_t vecs = D >> 2u;
+        hipLaunchKernelGGL(
+            quant_moe_weighted_sum_bf16_kernel, dim3((vecs + 63u) >> 6u, T, 1u), dim3(64u), 0, stream,
+            w2_tilde_scratch, topk_ids, topk_w, out_bf16, T, K_top, D);
+    } else {
+        const uint32_t nt_n = D >> 4u;
+        dim3 grid((nt_n + 1u) >> 1u, slots, 1u);
+        hipLaunchKernelGGL(
+            (quant_moe_down_tile16_kernel<DecoderDispatcher, ExpertDesc>), grid, dim3(64u), 0, stream,
+            act_rot_scratch, topk_ids, descs, w2_streams, w2_srow_f16, w2_tilde_scratch, slots, D, inter);
+        const uint32_t drout = std::max(1u, w2_rot_out);
+        dim3 rgrid(D / drout, T, 1u);
+        uint32_t threads = (drout >= 128u) ? std::min<uint32_t>(drout >> 2u, 256u) : std::min<uint32_t>(drout, 256u);
+        if (drout >= 128u) threads = (threads < 32u) ? 32u : (threads & ~31u);
+        hipLaunchKernelGGL(
+            (quant_moe_reduce_bf16_kernel<ExpertDesc>), rgrid, dim3(threads),
+            static_cast<size_t>(drout * 2u) * sizeof(float), stream,
+            w2_tilde_scratch, topk_ids, topk_w, descs, w2_osigns, out_bf16, T, K_top, D, drout);
     }
 }
 

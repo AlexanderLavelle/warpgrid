@@ -7,6 +7,8 @@
 #include "models/nemochonk/rocm/kernels.hpp"
 #include "models/nemochonk/rocm/dsa_kernels.hpp"
 #include "rocm/kernels_exl3.hpp"
+#include "rocm/kernels_fitq.hpp"
+#include "fitq2_loader.hpp"
 #include "ngram_suffix_drafter.hpp"
 #include "prefix_cache.hpp"
 #include "safetensors.hpp"
@@ -37,11 +39,24 @@ struct NemoChonkLinearWeight {
     uint32_t exl3_bits_x2 = 0;
     uint8_t* mxfp4 = nullptr;
     uint8_t* mxfp4_scale = nullptr;
+    bool is_fitq2_packed = false;
+    bool is_fitq2_plain8 = false;
+    const uint32_t* fitq2_streams = nullptr;
+    const uint8_t* fitq2_u8 = nullptr;
+    const uint16_t* fitq2_srow = nullptr;
+    const uint32_t* fitq2_in_signs = nullptr;
+    const uint32_t* fitq2_out_signs = nullptr;
+    uint32_t fitq2_code_id = 0u;
+    uint32_t fitq2_rot_in = 1u;
+    uint32_t fitq2_rot_out = 1u;
+    float fitq2_unit = 0.0f;
+    float fitq2_centre = 0.0f;
     int rows = 0;
     int cols = 0;
     bool is_mxfp8() const { return fp8 != nullptr && (scale_f32 != nullptr || scale_u8 != nullptr); }
     bool is_exl3() const { return exl3_trellis != nullptr && exl3_bits_x2 > 0u; }
     bool is_mxfp4() const { return mxfp4 != nullptr && mxfp4_scale != nullptr; }
+    bool is_fitq2() const { return is_fitq2_packed || is_fitq2_plain8; }
 };
 
 struct NemoChonkColdExpertSpans {
@@ -141,7 +156,22 @@ struct NemoChonkBlockWeights {
     bool exp_w1_mixed = false;
     bool exp_w2_mixed = false;
     bool exp_var_inter = false;
+    bool moe_is_fitq2 = false;
+    uint32_t fitq2_w1_rot_in = 1u;
+    uint32_t fitq2_w1_rot_out = 1u;
+    uint32_t fitq2_w2_rot_in = 1u;
+    uint32_t fitq2_w2_rot_out = 1u;
+    Qwen4FitqExpertDesc* fitq2_descs = nullptr;
+    uint32_t* fitq2_w1_streams = nullptr;
+    uint16_t* fitq2_w1_srow = nullptr;
+    uint32_t* fitq2_w1_osigns = nullptr;
+    uint32_t* fitq2_w1_isigns = nullptr;
+    uint32_t* fitq2_w2_streams = nullptr;
+    uint16_t* fitq2_w2_srow = nullptr;
+    uint32_t* fitq2_w2_osigns = nullptr;
+    uint32_t* fitq2_w2_isigns = nullptr;
     bool has_exl3_experts() const { return exp_w1_trellis != nullptr && (exp_w1_bits_x2 > 0u || exp_w1_mixed || exp_var_inter); }
+    bool has_fitq2_experts() const { return moe_is_fitq2 && fitq2_descs != nullptr; }
     NemoChonkColdLayerCache cold_cache;
 };
 
@@ -331,6 +361,14 @@ public:
     std::vector<void*> owned_allocs;
     std::unordered_map<void*, size_t> alloc_sizes;
     size_t total_gpu_alloc_bytes = 0;
+    fitq2::Fitq2Store fitq2_store;
+    bool is_fitq2_model = false;
+    std::unordered_map<std::string, const uint32_t*> fitq2_sign_cache;
+    float* d_fitq2_x_rot = nullptr;
+    float* d_fitq2_y_tilde = nullptr;
+    float* d_fitq2_moe_w1_tilde = nullptr;
+    float* d_fitq2_moe_act_rot = nullptr;
+    float* d_fitq2_moe_w2_tilde = nullptr;
 
     std::vector<uint8_t*> kv_pool_dsa_idx_k;
     std::vector<uint8_t*> kv_pool_dsa_kv;
@@ -630,6 +668,7 @@ private:
     __hip_bfloat16* upload_bf16_from_tensor(const SafetensorsFile& st, const std::string& name, int row_start = 0, int row_count = -1, int row_cols = 0);
     NemoChonkLinearWeight upload_linear_rows(const SafetensorsFile& st, const std::string& base_name, int total_rows, int cols, int row_start, int local_rows, bool allow_fast_fp8 = true);
     NemoChonkLinearWeight upload_linear_cols(const SafetensorsFile& st, const std::string& base_name, int rows, int total_cols, int col_start, int local_cols, bool allow_fast_fp8 = true);
+    NemoChonkLinearWeight upload_fitq2_linear(const std::string& base_name);
     NemoChonkLinearWeight concat_linear_rows(const std::vector<const NemoChonkLinearWeight*>& parts);
     void read_cold_experts_parallel(const std::vector<std::pair<NemoChonkColdExpertSpans, uint8_t*>>& reqs);
     bool resolve_cold_slots(NemoChonkBlockWeights& bw, int tok_offset, int T_sub, bool ids_already_copied = false);
