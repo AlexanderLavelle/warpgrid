@@ -1332,7 +1332,16 @@ kernel void fitq_qwen4_moe_mid_fast128_f32(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint B_in = p.dn_rot_in;
-    if (B_in == 256u && inter == 512u) {
+    if (B_in == 128u) {
+        uint n_in = inter >> 7u;
+        for (uint b = sg_id; b < n_in; b += 8u) {
+            uint off = (b << 7u) + (lane << 2u);
+            float4 v = *reinterpret_cast<threadgroup float4*>(sbuf + off);
+            float v0 = v.x, v1 = v.y, v2 = v.z, v3 = v.w;
+            qs_fwht128_f4(v0, v1, v2, v3, lane);
+            *reinterpret_cast<device float4*>(dst + off) = float4(v0, v1, v2, v3);
+        }
+    } else if (B_in == 256u && inter == 512u) {
         if (sg_id < 4u) {
             uint off = (sg_id << 7u) + (lane << 2u);
             float4 v = *reinterpret_cast<threadgroup float4*>(sbuf + off);
@@ -2004,6 +2013,37 @@ kernel void fitq2_packed_gemv_splitk8_sc(
     else QuantLinearTile16<Fitq2TrellisDecoder<14u>, true>::gemv_tile16_splitk8(x_rot, streams, s_row, y_tilde, ti, nt_k, p.unit, p.centre, sg_id, lane, s_part, nt_n);
 }
 
+kernel void fitq2_packed_gemv_splitk16_sc(
+    device const float* x_rot [[buffer(0)]],
+    device const uint* streams [[buffer(1)]],
+    device const half* s_row [[buffer(2)]],
+    device float* y_tilde [[buffer(3)]],
+    constant FitqPackedParams& p [[buffer(4)]],
+    uint ti [[threadgroup_position_in_grid]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint nt_n = p.N >> 4u;
+    uint nt_k = p.K >> 4u;
+    if (ti >= nt_n) return;
+    threadgroup float s_part[256];
+    if (kFitq2CodeIdx == 0u) QuantLinearTile16<Fitq2TrellisDecoder<0u>, true>::gemv_tile16_splitk16(x_rot, streams, s_row, y_tilde, ti, nt_k, p.unit, p.centre, sg_id, lane, s_part, nt_n);
+    else if (kFitq2CodeIdx == 1u) QuantLinearTile16<Fitq2TrellisDecoder<1u>, true>::gemv_tile16_splitk16(x_rot, streams, s_row, y_tilde, ti, nt_k, p.unit, p.centre, sg_id, lane, s_part, nt_n);
+    else if (kFitq2CodeIdx == 2u) QuantLinearTile16<Fitq2TrellisDecoder<2u>, true>::gemv_tile16_splitk16(x_rot, streams, s_row, y_tilde, ti, nt_k, p.unit, p.centre, sg_id, lane, s_part, nt_n);
+    else if (kFitq2CodeIdx == 3u) QuantLinearTile16<Fitq2TrellisDecoder<3u>, true>::gemv_tile16_splitk16(x_rot, streams, s_row, y_tilde, ti, nt_k, p.unit, p.centre, sg_id, lane, s_part, nt_n);
+    else if (kFitq2CodeIdx == 4u) QuantLinearTile16<Fitq2TrellisDecoder<4u>, true>::gemv_tile16_splitk16(x_rot, streams, s_row, y_tilde, ti, nt_k, p.unit, p.centre, sg_id, lane, s_part, nt_n);
+    else if (kFitq2CodeIdx == 5u) QuantLinearTile16<Fitq2TrellisDecoder<5u>, true>::gemv_tile16_splitk16(x_rot, streams, s_row, y_tilde, ti, nt_k, p.unit, p.centre, sg_id, lane, s_part, nt_n);
+    else if (kFitq2CodeIdx == 6u) QuantLinearTile16<Fitq2TrellisDecoder<6u>, true>::gemv_tile16_splitk16(x_rot, streams, s_row, y_tilde, ti, nt_k, p.unit, p.centre, sg_id, lane, s_part, nt_n);
+    else if (kFitq2CodeIdx == 7u) QuantLinearTile16<Fitq2TrellisDecoder<7u>, true>::gemv_tile16_splitk16(x_rot, streams, s_row, y_tilde, ti, nt_k, p.unit, p.centre, sg_id, lane, s_part, nt_n);
+    else if (kFitq2CodeIdx == 8u) QuantLinearTile16<Fitq2TrellisDecoder<8u>, true>::gemv_tile16_splitk16(x_rot, streams, s_row, y_tilde, ti, nt_k, p.unit, p.centre, sg_id, lane, s_part, nt_n);
+    else if (kFitq2CodeIdx == 9u) QuantLinearTile16<Fitq2TrellisDecoder<9u>, true>::gemv_tile16_splitk16(x_rot, streams, s_row, y_tilde, ti, nt_k, p.unit, p.centre, sg_id, lane, s_part, nt_n);
+    else if (kFitq2CodeIdx == 10u) QuantLinearTile16<Fitq2TrellisDecoder<10u>, true>::gemv_tile16_splitk16(x_rot, streams, s_row, y_tilde, ti, nt_k, p.unit, p.centre, sg_id, lane, s_part, nt_n);
+    else if (kFitq2CodeIdx == 11u) QuantLinearTile16<Fitq2TrellisDecoder<11u>, true>::gemv_tile16_splitk16(x_rot, streams, s_row, y_tilde, ti, nt_k, p.unit, p.centre, sg_id, lane, s_part, nt_n);
+    else if (kFitq2CodeIdx == 12u) QuantLinearTile16<Fitq2TrellisDecoder<12u>, true>::gemv_tile16_splitk16(x_rot, streams, s_row, y_tilde, ti, nt_k, p.unit, p.centre, sg_id, lane, s_part, nt_n);
+    else if (kFitq2CodeIdx == 13u) QuantLinearTile16<Fitq2TrellisDecoder<13u>, true>::gemv_tile16_splitk16(x_rot, streams, s_row, y_tilde, ti, nt_k, p.unit, p.centre, sg_id, lane, s_part, nt_n);
+    else QuantLinearTile16<Fitq2TrellisDecoder<14u>, true>::gemv_tile16_splitk16(x_rot, streams, s_row, y_tilde, ti, nt_k, p.unit, p.centre, sg_id, lane, s_part, nt_n);
+}
+
 kernel void fitq2_packed_gemv_rot128_sc(
     device const float* x_rot [[buffer(0)]],
     device const uint* streams [[buffer(1)]],
@@ -2038,6 +2078,224 @@ kernel void fitq2_packed_gemv_rot128_sc(
     else if (kFitq2CodeIdx == 12u) QuantLinearTile16<Fitq2TrellisDecoder<12u>, true>::gemv_rot128(xm, streams, s_row, out_signs, dst_bf, dst_f32, p.N, p.K, p.unit, p.centre, p.has_out_signs, p.out_fp32, blk128, sg_id, lane, s_yh);
     else if (kFitq2CodeIdx == 13u) QuantLinearTile16<Fitq2TrellisDecoder<13u>, true>::gemv_rot128(xm, streams, s_row, out_signs, dst_bf, dst_f32, p.N, p.K, p.unit, p.centre, p.has_out_signs, p.out_fp32, blk128, sg_id, lane, s_yh);
     else QuantLinearTile16<Fitq2TrellisDecoder<14u>, true>::gemv_rot128(xm, streams, s_row, out_signs, dst_bf, dst_f32, p.N, p.K, p.unit, p.centre, p.has_out_signs, p.out_fp32, blk128, sg_id, lane, s_yh);
+}
+
+kernel void fitq2_packed_gemv_splitk2_rot128_sc(
+    device const float* x_rot [[buffer(0)]],
+    device const uint* streams [[buffer(1)]],
+    device const half* s_row [[buffer(2)]],
+    device const uint* out_signs [[buffer(3)]],
+    device bfloat* y_bf [[buffer(4)]],
+    device float* y_f32 [[buffer(5)]],
+    constant FitqPackedRotParams& p [[buffer(6)]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint blk128 = tg_pos.x;
+    uint m = tg_pos.y;
+    if ((blk128 << 7u) >= p.N || m >= p.M) return;
+    threadgroup float s_part[256];
+    device const float* xm = x_rot + ulong(m) * ulong(p.K);
+    device bfloat* dst_bf = y_bf + ulong(m) * ulong(p.N);
+    device float* dst_f32 = y_f32 + ulong(m) * ulong(p.N);
+    if (kFitq2CodeIdx == 0u) QuantLinearTile16<Fitq2TrellisDecoder<0u>, true>::gemv_splitk2_rot128(xm, streams, s_row, out_signs, dst_bf, dst_f32, p.N, p.K, p.unit, p.centre, p.has_out_signs, p.out_fp32, blk128, sg_id, lane, s_part);
+    else if (kFitq2CodeIdx == 1u) QuantLinearTile16<Fitq2TrellisDecoder<1u>, true>::gemv_splitk2_rot128(xm, streams, s_row, out_signs, dst_bf, dst_f32, p.N, p.K, p.unit, p.centre, p.has_out_signs, p.out_fp32, blk128, sg_id, lane, s_part);
+    else if (kFitq2CodeIdx == 2u) QuantLinearTile16<Fitq2TrellisDecoder<2u>, true>::gemv_splitk2_rot128(xm, streams, s_row, out_signs, dst_bf, dst_f32, p.N, p.K, p.unit, p.centre, p.has_out_signs, p.out_fp32, blk128, sg_id, lane, s_part);
+    else if (kFitq2CodeIdx == 3u) QuantLinearTile16<Fitq2TrellisDecoder<3u>, true>::gemv_splitk2_rot128(xm, streams, s_row, out_signs, dst_bf, dst_f32, p.N, p.K, p.unit, p.centre, p.has_out_signs, p.out_fp32, blk128, sg_id, lane, s_part);
+    else if (kFitq2CodeIdx == 4u) QuantLinearTile16<Fitq2TrellisDecoder<4u>, true>::gemv_splitk2_rot128(xm, streams, s_row, out_signs, dst_bf, dst_f32, p.N, p.K, p.unit, p.centre, p.has_out_signs, p.out_fp32, blk128, sg_id, lane, s_part);
+    else if (kFitq2CodeIdx == 5u) QuantLinearTile16<Fitq2TrellisDecoder<5u>, true>::gemv_splitk2_rot128(xm, streams, s_row, out_signs, dst_bf, dst_f32, p.N, p.K, p.unit, p.centre, p.has_out_signs, p.out_fp32, blk128, sg_id, lane, s_part);
+    else if (kFitq2CodeIdx == 6u) QuantLinearTile16<Fitq2TrellisDecoder<6u>, true>::gemv_splitk2_rot128(xm, streams, s_row, out_signs, dst_bf, dst_f32, p.N, p.K, p.unit, p.centre, p.has_out_signs, p.out_fp32, blk128, sg_id, lane, s_part);
+    else if (kFitq2CodeIdx == 7u) QuantLinearTile16<Fitq2TrellisDecoder<7u>, true>::gemv_splitk2_rot128(xm, streams, s_row, out_signs, dst_bf, dst_f32, p.N, p.K, p.unit, p.centre, p.has_out_signs, p.out_fp32, blk128, sg_id, lane, s_part);
+    else if (kFitq2CodeIdx == 8u) QuantLinearTile16<Fitq2TrellisDecoder<8u>, true>::gemv_splitk2_rot128(xm, streams, s_row, out_signs, dst_bf, dst_f32, p.N, p.K, p.unit, p.centre, p.has_out_signs, p.out_fp32, blk128, sg_id, lane, s_part);
+    else if (kFitq2CodeIdx == 9u) QuantLinearTile16<Fitq2TrellisDecoder<9u>, true>::gemv_splitk2_rot128(xm, streams, s_row, out_signs, dst_bf, dst_f32, p.N, p.K, p.unit, p.centre, p.has_out_signs, p.out_fp32, blk128, sg_id, lane, s_part);
+    else if (kFitq2CodeIdx == 10u) QuantLinearTile16<Fitq2TrellisDecoder<10u>, true>::gemv_splitk2_rot128(xm, streams, s_row, out_signs, dst_bf, dst_f32, p.N, p.K, p.unit, p.centre, p.has_out_signs, p.out_fp32, blk128, sg_id, lane, s_part);
+    else if (kFitq2CodeIdx == 11u) QuantLinearTile16<Fitq2TrellisDecoder<11u>, true>::gemv_splitk2_rot128(xm, streams, s_row, out_signs, dst_bf, dst_f32, p.N, p.K, p.unit, p.centre, p.has_out_signs, p.out_fp32, blk128, sg_id, lane, s_part);
+    else if (kFitq2CodeIdx == 12u) QuantLinearTile16<Fitq2TrellisDecoder<12u>, true>::gemv_splitk2_rot128(xm, streams, s_row, out_signs, dst_bf, dst_f32, p.N, p.K, p.unit, p.centre, p.has_out_signs, p.out_fp32, blk128, sg_id, lane, s_part);
+    else if (kFitq2CodeIdx == 13u) QuantLinearTile16<Fitq2TrellisDecoder<13u>, true>::gemv_splitk2_rot128(xm, streams, s_row, out_signs, dst_bf, dst_f32, p.N, p.K, p.unit, p.centre, p.has_out_signs, p.out_fp32, blk128, sg_id, lane, s_part);
+    else QuantLinearTile16<Fitq2TrellisDecoder<14u>, true>::gemv_splitk2_rot128(xm, streams, s_row, out_signs, dst_bf, dst_f32, p.N, p.K, p.unit, p.centre, p.has_out_signs, p.out_fp32, blk128, sg_id, lane, s_part);
+}
+
+struct Fitq2DequantParams {
+    uint n0;
+    uint chunk_n;
+    uint N;
+    uint K;
+    uint code_id;
+    float unit;
+    float centre;
+};
+
+struct Fitq2GemmHalfParams {
+    uint M;
+    uint N;
+    uint K;
+    uint n0;
+    uint chunk_n;
+    float unit;
+};
+
+kernel void fitq2_dequant_half_sc(
+    device const uint* streams [[buffer(0)]],
+    device const half* s_row [[buffer(1)]],
+    device half* w_half [[buffer(2)]],
+    constant Fitq2DequantParams& p [[buffer(3)]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    (void)s_row;
+    uint local_ti = tg_pos.x;
+    uint tj = tg_pos.y;
+    uint nt_n = p.N >> 4u;
+    uint nt_k = p.K >> 4u;
+    uint ti = (p.n0 >> 4u) + local_ti;
+    if ((local_ti << 4u) >= p.chunk_n || ti >= nt_n || tj >= nt_k) return;
+    if (kFitq2CodeIdx == 0u) QuantLinearTile16<Fitq2TrellisDecoder<0u>, true>::dequant_tile16_half(streams, w_half, ti, local_ti, tj, nt_n, nt_k, p.K, p.centre, lane);
+    else if (kFitq2CodeIdx == 1u) QuantLinearTile16<Fitq2TrellisDecoder<1u>, true>::dequant_tile16_half(streams, w_half, ti, local_ti, tj, nt_n, nt_k, p.K, p.centre, lane);
+    else if (kFitq2CodeIdx == 2u) QuantLinearTile16<Fitq2TrellisDecoder<2u>, true>::dequant_tile16_half(streams, w_half, ti, local_ti, tj, nt_n, nt_k, p.K, p.centre, lane);
+    else if (kFitq2CodeIdx == 3u) QuantLinearTile16<Fitq2TrellisDecoder<3u>, true>::dequant_tile16_half(streams, w_half, ti, local_ti, tj, nt_n, nt_k, p.K, p.centre, lane);
+    else if (kFitq2CodeIdx == 4u) QuantLinearTile16<Fitq2TrellisDecoder<4u>, true>::dequant_tile16_half(streams, w_half, ti, local_ti, tj, nt_n, nt_k, p.K, p.centre, lane);
+    else if (kFitq2CodeIdx == 5u) QuantLinearTile16<Fitq2TrellisDecoder<5u>, true>::dequant_tile16_half(streams, w_half, ti, local_ti, tj, nt_n, nt_k, p.K, p.centre, lane);
+    else if (kFitq2CodeIdx == 6u) QuantLinearTile16<Fitq2TrellisDecoder<6u>, true>::dequant_tile16_half(streams, w_half, ti, local_ti, tj, nt_n, nt_k, p.K, p.centre, lane);
+    else if (kFitq2CodeIdx == 7u) QuantLinearTile16<Fitq2TrellisDecoder<7u>, true>::dequant_tile16_half(streams, w_half, ti, local_ti, tj, nt_n, nt_k, p.K, p.centre, lane);
+    else if (kFitq2CodeIdx == 8u) QuantLinearTile16<Fitq2TrellisDecoder<8u>, true>::dequant_tile16_half(streams, w_half, ti, local_ti, tj, nt_n, nt_k, p.K, p.centre, lane);
+    else if (kFitq2CodeIdx == 9u) QuantLinearTile16<Fitq2TrellisDecoder<9u>, true>::dequant_tile16_half(streams, w_half, ti, local_ti, tj, nt_n, nt_k, p.K, p.centre, lane);
+    else if (kFitq2CodeIdx == 10u) QuantLinearTile16<Fitq2TrellisDecoder<10u>, true>::dequant_tile16_half(streams, w_half, ti, local_ti, tj, nt_n, nt_k, p.K, p.centre, lane);
+    else if (kFitq2CodeIdx == 11u) QuantLinearTile16<Fitq2TrellisDecoder<11u>, true>::dequant_tile16_half(streams, w_half, ti, local_ti, tj, nt_n, nt_k, p.K, p.centre, lane);
+    else if (kFitq2CodeIdx == 12u) QuantLinearTile16<Fitq2TrellisDecoder<12u>, true>::dequant_tile16_half(streams, w_half, ti, local_ti, tj, nt_n, nt_k, p.K, p.centre, lane);
+    else if (kFitq2CodeIdx == 13u) QuantLinearTile16<Fitq2TrellisDecoder<13u>, true>::dequant_tile16_half(streams, w_half, ti, local_ti, tj, nt_n, nt_k, p.K, p.centre, lane);
+    else QuantLinearTile16<Fitq2TrellisDecoder<14u>, true>::dequant_tile16_half(streams, w_half, ti, local_ti, tj, nt_n, nt_k, p.K, p.centre, lane);
+}
+
+kernel void fitq2_gemm_f32_half_mpp(
+    device const float* x_rot [[buffer(0)]],
+    device const half* w_half [[buffer(1)]],
+    device const half* s_row [[buffer(2)]],
+    device float* y_tilde [[buffer(3)]],
+    constant Fitq2GemmHalfParams& p [[buffer(4)]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]])
+{
+    uint local_n0 = tg_pos.x * 64u;
+    uint m0 = tg_pos.y * 32u;
+    if (local_n0 >= p.chunk_n || m0 >= p.M) return;
+
+    threadgroup half sA[32 * 64];
+    threadgroup half sB[64 * 64];
+
+#if __METAL_VERSION__ >= 400
+    auto tA = tensor<threadgroup half, extents<int32_t, 64, 32>, tensor_inline>(sA, extents<int32_t, 64, 32>());
+    auto tB = tensor<threadgroup half, extents<int32_t, 64, 64>, tensor_inline>(sB, extents<int32_t, 64, 64>());
+    constexpr auto desc = matmul2d_descriptor(32, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto cOut = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+    for (uint i = 0u; i < cOut.get_capacity(); ++i) {
+        if (cOut.is_valid_element(i)) cOut[i] = 0.0f;
+    }
+#else
+    threadgroup float sC[32 * 64];
+    simdgroup_float8x8 acc[2][4];
+    for (uint ri = 0u; ri < 2u; ++ri) {
+        for (uint ci = 0u; ci < 4u; ++ci) {
+            acc[ri][ci] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
+#endif
+
+    uint a_r = tid >> 2u;
+    uint a_c = (tid & 3u) * 16u;
+    uint b_r0 = tid >> 2u;
+    uint b_c = (tid & 3u) * 16u;
+
+    for (uint k0 = 0u; k0 < p.K; k0 += 64u) {
+        uint gm = m0 + a_r;
+        uint gk = k0 + a_c;
+        threadgroup half4* da = reinterpret_cast<threadgroup half4*>(sA + a_r * 64u + a_c);
+        if (gm < p.M && gk < p.K) {
+            device const float4* xp = reinterpret_cast<device const float4*>(x_rot + ulong(gm) * ulong(p.K) + ulong(gk));
+            da[0] = half4(xp[0]);
+            da[1] = half4(xp[1]);
+            da[2] = half4(xp[2]);
+            da[3] = half4(xp[3]);
+        } else {
+            da[0] = half4(0.0h);
+            da[1] = half4(0.0h);
+            da[2] = half4(0.0h);
+            da[3] = half4(0.0h);
+        }
+
+        uint b_gk = k0 + b_c;
+        for (uint p2 = 0u; p2 < 2u; ++p2) {
+            uint br = b_r0 + p2 * 32u;
+            uint ln = local_n0 + br;
+            threadgroup half4* db = reinterpret_cast<threadgroup half4*>(sB + br * 64u + b_c);
+            if (ln < p.chunk_n && b_gk < p.K) {
+                device const half4* wp = reinterpret_cast<device const half4*>(w_half + ulong(ln) * ulong(p.K) + ulong(b_gk));
+                db[0] = wp[0];
+                db[1] = wp[1];
+                db[2] = wp[2];
+                db[3] = wp[3];
+            } else {
+                db[0] = half4(0.0h);
+                db[1] = half4(0.0h);
+                db[2] = half4(0.0h);
+                db[3] = half4(0.0h);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+#if __METAL_VERSION__ >= 400
+        op.run(tA, tB, cOut);
+#else
+        uint sg_r = (sg_id >> 1u) * 16u;
+        uint sg_c = (sg_id & 1u) * 32u;
+        for (uint ks = 0u; ks < 64u; ks += 8u) {
+            simdgroup_half8x8 a0, a1;
+            simdgroup_load(a0, sA + (sg_r + 0u) * 64u + ks, 64u);
+            simdgroup_load(a1, sA + (sg_r + 8u) * 64u + ks, 64u);
+            for (uint ci = 0u; ci < 4u; ++ci) {
+                simdgroup_half8x8 b0;
+                simdgroup_load(b0, sB + (sg_c + ci * 8u) * 64u + ks, 64u, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc[0][ci], a0, b0, acc[0][ci]);
+                simdgroup_multiply_accumulate(acc[1][ci], a1, b0, acc[1][ci]);
+            }
+        }
+#endif
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+#if __METAL_VERSION__ >= 400
+    for (uint i = 0u; i < cOut.get_capacity(); ++i) {
+        if (cOut.is_valid_element(i)) {
+            auto idx = cOut.get_multidimensional_index(i);
+            uint ln = local_n0 + uint(idx[0]);
+            uint gm = m0 + uint(idx[1]);
+            if (gm < p.M && ln < p.chunk_n) {
+                uint gn = p.n0 + ln;
+                y_tilde[ulong(gm) * ulong(p.N) + ulong(gn)] = cOut[i] * p.unit * float(s_row[gn]);
+            }
+        }
+    }
+#else
+    uint sg_r = (sg_id >> 1u) * 16u;
+    uint sg_c = (sg_id & 1u) * 32u;
+    for (uint ci = 0u; ci < 4u; ++ci) {
+        simdgroup_store(acc[0][ci], sC + (sg_r + 0u) * 64u + sg_c + ci * 8u, 64u);
+        simdgroup_store(acc[1][ci], sC + (sg_r + 8u) * 64u + sg_c + ci * 8u, 64u);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = tid; idx < 32u * 64u; idx += 128u) {
+        uint mr = idx >> 6u;
+        uint nc = idx & 63u;
+        uint gm = m0 + mr;
+        uint ln = local_n0 + nc;
+        if (gm < p.M && ln < p.chunk_n) {
+            uint gn = p.n0 + ln;
+            y_tilde[ulong(gm) * ulong(p.N) + ulong(gn)] = sC[idx] * p.unit * float(s_row[gn]);
+        }
+    }
+#endif
 }
 
 kernel void fitq2_packed_gemm_mpp_sc(
@@ -2433,6 +2691,519 @@ kernel void fitq2_qwen4_moe_dn_unrot128_weighted_f32(
         lane,
         s_yh,
         p.D >> 4u);
+}
+
+kernel void fitq2_qwen4_moe_gu_splitk4_f32(
+    device const float* x_rot [[buffer(0)]],
+    device const int* topk_ids [[buffer(1)]],
+    device const FitqExpertDesc* descs [[buffer(2)]],
+    device const uint* gu_streams [[buffer(3)]],
+    device const half* gu_srow [[buffer(4)]],
+    device float* y_tilde [[buffer(5)]],
+    constant FitqMoeGuParams& p [[buffer(6)]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint ti = tg_pos.x;
+    uint slot = tg_pos.y;
+    uint nt_n = p.inter2 >> 4u;
+    uint nt_k = p.D >> 4u;
+    if (ti >= nt_n || slot >= p.T * p.K_top) return;
+    int eid = topk_ids[slot];
+    if (eid < 0) {
+        if (sg_id == 0u && lane < 16u) {
+            y_tilde[ulong(slot) * ulong(p.inter2) + (ti << 4u) + lane] = 0.0f;
+        }
+        return;
+    }
+    FitqExpertDesc d = descs[uint(eid)];
+    uint tok = slot / p.K_top;
+    device const float* xm = x_rot + ulong(tok) * ulong(p.D);
+    uint chunk = (nt_k + 3u) >> 2u;
+    uint t0 = sg_id * chunk;
+    uint t1 = min(t0 + chunk, nt_k);
+    float acc = Fitq2DynamicTrellisDecoder::gemv_tile16_acc_range_ti_qwen4(
+        xm, gu_streams + d.gu_streams_off, ti, nt_n, nt_k, t0, t1, d.gu_code_id, d.gu_centre, lane);
+    threadgroup float s_part[64];
+    if ((lane & 1u) == 0u) {
+        s_part[(sg_id << 4u) + (lane >> 1u)] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg_id == 0u && lane < 16u) {
+        float sum = s_part[lane] + s_part[16u + lane] + s_part[32u + lane] + s_part[48u + lane];
+        uint row = (ti << 4u) + lane;
+        y_tilde[ulong(slot) * ulong(p.inter2) + row] = sum * d.gu_unit * float(gu_srow[d.gu_srow_off + row]);
+    }
+}
+
+kernel void fitq2_qwen4_moe_dn_splitk2_f32(
+    device const float* act_rot [[buffer(0)]],
+    device const int* topk_ids [[buffer(1)]],
+    device const FitqExpertDesc* descs [[buffer(2)]],
+    device const uint* dn_streams [[buffer(3)]],
+    device const half* dn_srow [[buffer(4)]],
+    device float* dn_tilde [[buffer(5)]],
+    constant FitqMoeDnParams& p [[buffer(6)]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint ti = tg_pos.x;
+    uint slot = tg_pos.y;
+    uint nt_n = p.D >> 4u;
+    uint nt_k = p.inter >> 4u;
+    if (ti >= nt_n || slot >= p.slots) return;
+    int eid = topk_ids[slot];
+    if (eid < 0) {
+        if (sg_id == 0u && lane < 16u) {
+            dn_tilde[ulong(slot) * ulong(p.D) + (ti << 4u) + lane] = 0.0f;
+        }
+        return;
+    }
+    FitqExpertDesc d = descs[uint(eid)];
+    device const float* xm = act_rot + ulong(slot) * ulong(p.inter);
+    uint chunk = (nt_k + 1u) >> 1u;
+    uint t0 = sg_id * chunk;
+    uint t1 = min(t0 + chunk, nt_k);
+    float acc = Fitq2DynamicTrellisDecoder::gemv_tile16_acc_range_ti_qwen4(
+        xm, dn_streams + d.dn_streams_off, ti, nt_n, nt_k, t0, t1, d.dn_code_id, d.dn_centre, lane);
+    threadgroup float s_part[32];
+    if ((lane & 1u) == 0u) {
+        s_part[(sg_id << 4u) + (lane >> 1u)] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg_id == 0u && lane < 16u) {
+        float sum = s_part[lane] + s_part[16u + lane];
+        uint row = (ti << 4u) + lane;
+        dn_tilde[ulong(slot) * ulong(p.D) + row] = sum * d.dn_unit * float(dn_srow[d.dn_srow_off + row]);
+    }
+}
+
+struct Fitq2MoeGroupedParams {
+    uint T;
+    uint K_top;
+    uint E;
+    uint K_in;
+    uint N_out;
+};
+
+template <bool IsGateUp, bool Only5Code = false>
+inline void fitq2_qwen4_moe_grouped_mpp64_impl(
+    device const float* x_rot,
+    device const uint* expert_off,
+    device const uint* expert_cnt,
+    device const int* sorted_tk,
+    device const FitqExpertDesc* descs,
+    device const uint* streams,
+    device const half* s_row,
+    device float* y_tilde,
+    constant Fitq2MoeGroupedParams& p,
+    uint2 tg_pos,
+    uint tid,
+    uint sg_id,
+    uint lane,
+    threadgroup half* sA,
+    threadgroup half* sB,
+    threadgroup uint* s_tk,
+    threadgroup float* sC)
+{
+    (void)sC;
+    uint e = tg_pos.x;
+    if (e >= p.E) return;
+    uint cnt = expert_cnt[e];
+    if (cnt == 0u) return;
+    uint off = expert_off[e];
+    uint n0 = tg_pos.y * 64u;
+    if (n0 >= p.N_out) return;
+
+    FitqExpertDesc d = descs[e];
+    uint code_id = IsGateUp ? d.gu_code_id : d.dn_code_id;
+    float unit = IsGateUp ? d.gu_unit : d.dn_unit;
+    float centre = IsGateUp ? d.gu_centre : d.dn_centre;
+    device const uint* e_streams = streams + (IsGateUp ? d.gu_streams_off : d.dn_streams_off);
+    device const half* e_srow = s_row + (IsGateUp ? d.gu_srow_off : d.dn_srow_off);
+
+    uint nt_n = p.N_out >> 4u;
+    uint nt_k = p.K_in >> 4u;
+    uint lr = lane >> 1u;
+    uint kc_base = (lane & 1u) << 3u;
+    uint ti = (n0 >> 4u) + sg_id;
+    uint nb = sg_id << 4u;
+    half4 c4h = half4(half(centre));
+
+#if __METAL_VERSION__ >= 400
+    auto tA = tensor<threadgroup half, extents<int32_t, 64, 32>, tensor_inline>(sA, extents<int32_t, 64, 32>());
+    auto tB = tensor<threadgroup half, extents<int32_t, 64, 64>, tensor_inline>(sB, extents<int32_t, 64, 64>());
+    constexpr auto desc = matmul2d_descriptor(32, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+#endif
+
+    uint a_r = tid >> 2u;
+    uint a_c = (tid & 3u) * 16u;
+
+    for (uint m0 = 0u; m0 < cnt; m0 += 32u) {
+        uint m_cnt = min(32u, cnt - m0);
+        if (tid < m_cnt) {
+            s_tk[tid] = uint(sorted_tk[off + m0 + tid]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+#if __METAL_VERSION__ >= 400
+        auto cOut = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+        for (uint i = 0u; i < cOut.get_capacity(); ++i) {
+            if (cOut.is_valid_element(i)) cOut[i] = 0.0f;
+        }
+#else
+        simdgroup_float8x8 acc[2][4];
+        for (uint ri = 0u; ri < 2u; ++ri) {
+            for (uint ci = 0u; ci < 4u; ++ci) {
+                acc[ri][ci] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            }
+        }
+#endif
+
+        for (uint k0 = 0u; k0 < p.K_in; k0 += 64u) {
+            threadgroup half4* da = reinterpret_cast<threadgroup half4*>(sA + a_r * 64u + a_c);
+            uint gk = k0 + a_c;
+            if (a_r < m_cnt && gk < p.K_in) {
+                uint row_idx = IsGateUp ? (s_tk[a_r] / p.K_top) : s_tk[a_r];
+                device const float4* xp = reinterpret_cast<device const float4*>(x_rot + ulong(row_idx) * ulong(p.K_in) + ulong(gk));
+                da[0] = half4(xp[0]);
+                da[1] = half4(xp[1]);
+                da[2] = half4(xp[2]);
+                da[3] = half4(xp[3]);
+            } else {
+                da[0] = half4(0.0h);
+                da[1] = half4(0.0h);
+                da[2] = half4(0.0h);
+                da[3] = half4(0.0h);
+            }
+
+            uint col = nb + lr;
+            for (uint ksub = 0u; ksub < 4u; ++ksub) {
+                uint tj = (k0 >> 4u) + ksub;
+                uint kr = (ksub << 4u) + kc_base;
+                threadgroup half4* db = reinterpret_cast<threadgroup half4*>(sB + col * 64u + kr);
+                if (ti < nt_n && tj < nt_k) {
+                    ulong tile_idx = ulong(tj) * ulong(nt_n) + ulong(ti);
+                    uint r0, r1;
+                    if (Only5Code) {
+                        Fitq2DynamicTrellisDecoder::decode_pair_tile_5code(e_streams, tile_idx, code_id, lane, r0, r1);
+                    } else {
+                        Fitq2DynamicTrellisDecoder::decode_pair_tile_dyn(e_streams, tile_idx, code_id, lane, r0, r1);
+                    }
+                    db[0] = half4(as_type<uchar4>(r0)) - c4h;
+                    db[1] = half4(as_type<uchar4>(r1)) - c4h;
+                } else {
+                    db[0] = half4(0.0h);
+                    db[1] = half4(0.0h);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+#if __METAL_VERSION__ >= 400
+            op.run(tA, tB, cOut);
+#else
+            uint sg_r = (sg_id >> 1u) * 16u;
+            uint sg_c = (sg_id & 1u) * 32u;
+            for (uint ks = 0u; ks < 64u; ks += 8u) {
+                simdgroup_half8x8 a0, a1;
+                simdgroup_load(a0, sA + (sg_r + 0u) * 64u + ks, 64u);
+                simdgroup_load(a1, sA + (sg_r + 8u) * 64u + ks, 64u);
+                for (uint ci = 0u; ci < 4u; ++ci) {
+                    simdgroup_half8x8 b0;
+                    simdgroup_load(b0, sB + (sg_c + ci * 8u) * 64u + ks, 64u, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(acc[0][ci], a0, b0, acc[0][ci]);
+                    simdgroup_multiply_accumulate(acc[1][ci], a1, b0, acc[1][ci]);
+                }
+            }
+#endif
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+#if __METAL_VERSION__ >= 400
+        for (uint i = 0u; i < cOut.get_capacity(); ++i) {
+            if (cOut.is_valid_element(i)) {
+                auto idx = cOut.get_multidimensional_index(i);
+                uint gn = n0 + uint(idx[0]);
+                uint lm = uint(idx[1]);
+                if (lm < m_cnt && gn < p.N_out) {
+                    y_tilde[ulong(s_tk[lm]) * ulong(p.N_out) + ulong(gn)] = cOut[i] * unit * float(e_srow[gn]);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+#else
+        uint sg_r = (sg_id >> 1u) * 16u;
+        uint sg_c = (sg_id & 1u) * 32u;
+        for (uint ci = 0u; ci < 4u; ++ci) {
+            simdgroup_store(acc[0][ci], sC + (sg_r + 0u) * 64u + sg_c + ci * 8u, 64u);
+            simdgroup_store(acc[1][ci], sC + (sg_r + 8u) * 64u + sg_c + ci * 8u, 64u);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint idx = tid; idx < 32u * 64u; idx += 128u) {
+            uint lm = idx >> 6u;
+            uint nc = idx & 63u;
+            uint gn = n0 + nc;
+            if (lm < m_cnt && gn < p.N_out) {
+                y_tilde[ulong(s_tk[lm]) * ulong(p.N_out) + ulong(gn)] = sC[idx] * unit * float(e_srow[gn]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
+    }
+}
+
+kernel void fitq2_qwen4_moe_grouped_gu_mpp64_f32(
+    device const float* x_rot [[buffer(0)]],
+    device const uint* expert_off [[buffer(1)]],
+    device const uint* expert_cnt [[buffer(2)]],
+    device const int* sorted_tk [[buffer(3)]],
+    device const FitqExpertDesc* descs [[buffer(4)]],
+    device const uint* gu_streams [[buffer(5)]],
+    device const half* gu_srow [[buffer(6)]],
+    device float* gu_tilde [[buffer(7)]],
+    constant Fitq2MoeGroupedParams& p [[buffer(8)]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup half sA[32 * 64];
+    threadgroup half sB[64 * 64];
+    threadgroup uint s_tk[32];
+#if __METAL_VERSION__ < 400
+    threadgroup float sC[32 * 64];
+#else
+    threadgroup float sC[1];
+#endif
+    fitq2_qwen4_moe_grouped_mpp64_impl<true>(
+        x_rot, expert_off, expert_cnt, sorted_tk, descs, gu_streams, gu_srow, gu_tilde, p, tg_pos, tid, sg_id, lane, sA, sB, s_tk, sC);
+}
+
+kernel void fitq2_qwen4_moe_grouped_dn_mpp64_f32(
+    device const float* act_rot [[buffer(0)]],
+    device const uint* expert_off [[buffer(1)]],
+    device const uint* expert_cnt [[buffer(2)]],
+    device const int* sorted_tk [[buffer(3)]],
+    device const FitqExpertDesc* descs [[buffer(4)]],
+    device const uint* dn_streams [[buffer(5)]],
+    device const half* dn_srow [[buffer(6)]],
+    device float* dn_tilde [[buffer(7)]],
+    constant Fitq2MoeGroupedParams& p [[buffer(8)]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup half sA[32 * 64];
+    threadgroup half sB[64 * 64];
+    threadgroup uint s_tk[32];
+#if __METAL_VERSION__ < 400
+    threadgroup float sC[32 * 64];
+#else
+    threadgroup float sC[1];
+#endif
+    fitq2_qwen4_moe_grouped_mpp64_impl<false, false>(
+        act_rot, expert_off, expert_cnt, sorted_tk, descs, dn_streams, dn_srow, dn_tilde, p, tg_pos, tid, sg_id, lane, sA, sB, s_tk, sC);
+}
+
+kernel void fitq2_qwen4_moe_gu_splitk4_5code_f32(
+    device const float* x_rot [[buffer(0)]],
+    device const int* topk_ids [[buffer(1)]],
+    device const FitqExpertDesc* descs [[buffer(2)]],
+    device const uint* gu_streams [[buffer(3)]],
+    device const half* gu_srow [[buffer(4)]],
+    device float* y_tilde [[buffer(5)]],
+    constant FitqMoeGuParams& p [[buffer(6)]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint ti = tg_pos.x;
+    uint slot = tg_pos.y;
+    uint nt_n = p.inter2 >> 4u;
+    uint nt_k = p.D >> 4u;
+    if (ti >= nt_n || slot >= p.T * p.K_top) return;
+    int eid = topk_ids[slot];
+    if (eid < 0) {
+        if (sg_id == 0u && lane < 16u) {
+            y_tilde[ulong(slot) * ulong(p.inter2) + (ti << 4u) + lane] = 0.0f;
+        }
+        return;
+    }
+    FitqExpertDesc d = descs[uint(eid)];
+    uint tok = slot / p.K_top;
+    device const float* xm = x_rot + ulong(tok) * ulong(p.D);
+    uint chunk = (nt_k + 3u) >> 2u;
+    uint t0 = sg_id * chunk;
+    uint t1 = min(t0 + chunk, nt_k);
+    float acc = Fitq2DynamicTrellisDecoder::gemv_tile16_acc_range_ti_5code(
+        xm, gu_streams + d.gu_streams_off, ti, nt_n, nt_k, t0, t1, d.gu_code_id, d.gu_centre, lane);
+    threadgroup float s_part[64];
+    if ((lane & 1u) == 0u) {
+        s_part[(sg_id << 4u) + (lane >> 1u)] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg_id == 0u && lane < 16u) {
+        float sum = s_part[lane] + s_part[16u + lane] + s_part[32u + lane] + s_part[48u + lane];
+        uint row = (ti << 4u) + lane;
+        y_tilde[ulong(slot) * ulong(p.inter2) + row] = sum * d.gu_unit * float(gu_srow[d.gu_srow_off + row]);
+    }
+}
+
+kernel void fitq2_qwen4_moe_dn_splitk2_5code_f32(
+    device const float* act_rot [[buffer(0)]],
+    device const int* topk_ids [[buffer(1)]],
+    device const FitqExpertDesc* descs [[buffer(2)]],
+    device const uint* dn_streams [[buffer(3)]],
+    device const half* dn_srow [[buffer(4)]],
+    device float* dn_tilde [[buffer(5)]],
+    constant FitqMoeDnParams& p [[buffer(6)]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint ti = tg_pos.x;
+    uint slot = tg_pos.y;
+    uint nt_n = p.D >> 4u;
+    uint nt_k = p.inter >> 4u;
+    if (ti >= nt_n || slot >= p.slots) return;
+    int eid = topk_ids[slot];
+    if (eid < 0) {
+        if (sg_id == 0u && lane < 16u) {
+            dn_tilde[ulong(slot) * ulong(p.D) + (ti << 4u) + lane] = 0.0f;
+        }
+        return;
+    }
+    FitqExpertDesc d = descs[uint(eid)];
+    device const float* xm = act_rot + ulong(slot) * ulong(p.inter);
+    uint chunk = (nt_k + 1u) >> 1u;
+    uint t0 = sg_id * chunk;
+    uint t1 = min(t0 + chunk, nt_k);
+    float acc = Fitq2DynamicTrellisDecoder::gemv_tile16_acc_range_ti_5code(
+        xm, dn_streams + d.dn_streams_off, ti, nt_n, nt_k, t0, t1, d.dn_code_id, d.dn_centre, lane);
+    threadgroup float s_part[32];
+    if ((lane & 1u) == 0u) {
+        s_part[(sg_id << 4u) + (lane >> 1u)] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg_id == 0u && lane < 16u) {
+        float sum = s_part[lane] + s_part[16u + lane];
+        uint row = (ti << 4u) + lane;
+        dn_tilde[ulong(slot) * ulong(p.D) + row] = sum * d.dn_unit * float(dn_srow[d.dn_srow_off + row]);
+    }
+}
+
+kernel void fitq2_qwen4_moe_grouped_gu_mpp64_5code_f32(
+    device const float* x_rot [[buffer(0)]],
+    device const uint* expert_off [[buffer(1)]],
+    device const uint* expert_cnt [[buffer(2)]],
+    device const int* sorted_tk [[buffer(3)]],
+    device const FitqExpertDesc* descs [[buffer(4)]],
+    device const uint* gu_streams [[buffer(5)]],
+    device const half* gu_srow [[buffer(6)]],
+    device float* gu_tilde [[buffer(7)]],
+    constant Fitq2MoeGroupedParams& p [[buffer(8)]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup half sA[32 * 64];
+    threadgroup half sB[64 * 64];
+    threadgroup uint s_tk[32];
+#if __METAL_VERSION__ < 400
+    threadgroup float sC[32 * 64];
+#else
+    threadgroup float sC[1];
+#endif
+    fitq2_qwen4_moe_grouped_mpp64_impl<true, true>(
+        x_rot, expert_off, expert_cnt, sorted_tk, descs, gu_streams, gu_srow, gu_tilde, p, tg_pos, tid, sg_id, lane, sA, sB, s_tk, sC);
+}
+
+kernel void fitq2_qwen4_moe_grouped_dn_mpp64_5code_f32(
+    device const float* act_rot [[buffer(0)]],
+    device const uint* expert_off [[buffer(1)]],
+    device const uint* expert_cnt [[buffer(2)]],
+    device const int* sorted_tk [[buffer(3)]],
+    device const FitqExpertDesc* descs [[buffer(4)]],
+    device const uint* dn_streams [[buffer(5)]],
+    device const half* dn_srow [[buffer(6)]],
+    device float* dn_tilde [[buffer(7)]],
+    constant Fitq2MoeGroupedParams& p [[buffer(8)]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup half sA[32 * 64];
+    threadgroup half sB[64 * 64];
+    threadgroup uint s_tk[32];
+#if __METAL_VERSION__ < 400
+    threadgroup float sC[32 * 64];
+#else
+    threadgroup float sC[1];
+#endif
+    fitq2_qwen4_moe_grouped_mpp64_impl<false, true>(
+        act_rot, expert_off, expert_cnt, sorted_tk, descs, dn_streams, dn_srow, dn_tilde, p, tg_pos, tid, sg_id, lane, sA, sB, s_tk, sC);
+}
+
+struct Fitq2SharedMidParams {
+    uint inter;
+    uint has_g_osigns;
+    uint has_u_osigns;
+    uint has_dn_isigns;
+};
+
+kernel void fitq2_shared_mid_rot128_f32(
+    device const float* gu_tilde [[buffer(0)]],
+    device const uint* g_osigns [[buffer(1)]],
+    device const uint* u_osigns [[buffer(2)]],
+    device const uint* dn_isigns [[buffer(3)]],
+    device float* act_rot [[buffer(4)]],
+    constant Fitq2SharedMidParams& p [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint inter = p.inter;
+    uint inter2 = inter << 1u;
+    threadgroup float sbuf[1024];
+    uint n_blk = inter2 >> 7u;
+    for (uint b = sg_id; b < n_blk; b += 8u) {
+        uint off = (b << 7u) + (lane << 2u);
+        float4 v = *reinterpret_cast<device const float4*>(gu_tilde + off);
+        float v0 = v.x, v1 = v.y, v2 = v.z, v3 = v.w;
+        qs_fwht128_f4(v0, v1, v2, v3, lane);
+        float4 outv = float4(v0, v1, v2, v3);
+        if (off < inter) {
+            if (p.has_g_osigns != 0u) outv = qs_apply_sign4(outv, g_osigns, off);
+        } else {
+            if (p.has_u_osigns != 0u) outv = qs_apply_sign4(outv, u_osigns, off - inter);
+        }
+        *reinterpret_cast<threadgroup float4*>(sbuf + off) = outv;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = tid; i < inter; i += 256u) {
+        float g = sbuf[i];
+        float u = sbuf[inter + i];
+        float a = (g / (1.0f + exp(-g))) * u;
+        if (p.has_dn_isigns != 0u && (((dn_isigns[i >> 5u] >> (i & 31u)) & 1u) != 0u)) a = -a;
+        sbuf[i] = a;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint n_in = inter >> 7u;
+    for (uint b = sg_id; b < n_in; b += 8u) {
+        uint off = (b << 7u) + (lane << 2u);
+        float4 v = *reinterpret_cast<threadgroup float4*>(sbuf + off);
+        float v0 = v.x, v1 = v.y, v2 = v.z, v3 = v.w;
+        qs_fwht128_f4(v0, v1, v2, v3, lane);
+        *reinterpret_cast<device float4*>(act_rot + off) = float4(v0, v1, v2, v3);
+    }
 }
 
 kernel void fitq2_nc_moe_w1_f32(
