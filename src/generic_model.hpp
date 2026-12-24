@@ -885,6 +885,11 @@ public:
     // prompt-lookup N-gram drafting (--spec-ngram). draft_k is clamped to [0, 7].
     std::string draft_model_path;
     bool spec_ngram = false;
+    std::function<int(const int32_t*, int32_t, int32_t, int32_t*)> external_drafter_fn;
+    void set_external_drafter(std::function<int(const int32_t*, int32_t, int32_t, int32_t*)> fn) {
+        std::lock_guard<std::mutex> lk(mu_);
+        external_drafter_fn = std::move(fn);
+    }
     // Optional C99 Accelerator / NPU plugin (--plugin <lib.so|lib.dll> [--plugin-config <str>]).
     std::string plugin_path;
     std::string plugin_config;
@@ -2560,13 +2565,45 @@ public:
     }
 
     int try_draft_tokens(int32_t anchor_tok, int pos, int k, int32_t* out_drafts, int slot_id = 0) {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (pp_comm && pp_cfg.role == PpRole::Head && !pp_comm->is_failed_over() &&
-            pp_wan_cfg.effective_spec_batch(true, true)) {
-            k = pp_spec_gate.effective_draft_k(slot_id, k);
-            if (k <= 0) return 0;
+        std::function<int(const int32_t*, int32_t, int32_t, int32_t*)> ext_fn;
+        std::vector<int32_t> ext_ctx;
+        int eff_k = k;
+        int32_t vocab_limit = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (pp_comm && pp_cfg.role == PpRole::Head && !pp_comm->is_failed_over() &&
+                pp_wan_cfg.effective_spec_batch(true, true)) {
+                eff_k = pp_spec_gate.effective_draft_k(slot_id, eff_k);
+                if (eff_k <= 0) return 0;
+            }
+            if (!external_drafter_fn) {
+                return draft_tokens_unlocked(anchor_tok, pos, eff_k, out_drafts, slot_id, true);
+            }
+            ext_fn = external_drafter_fn;
+            vocab_limit = (cfg.n_vocab_tokens > 0) ? cfg.n_vocab_tokens : cfg.vocab_size;
+            if (slot_id >= 0 && slot_id < (int)slot_history_.size()) {
+                const auto& hist = slot_history_[(size_t)slot_id];
+                const int avail = std::min((int)hist.size(), std::max(0, pos));
+                const int tail = std::min(avail, 128);
+                ext_ctx.reserve((size_t)tail + 1);
+                ext_ctx.insert(ext_ctx.end(), hist.begin() + (avail - tail), hist.begin() + avail);
+            }
+            ext_ctx.push_back(anchor_tok);
         }
-        return draft_tokens_unlocked(anchor_tok, pos, k, out_drafts, slot_id, /*allow_gate=*/true);
+        if (ext_fn && eff_k > 0 && out_drafts) {
+            const int raw_n = ext_fn(ext_ctx.data(), static_cast<int32_t>(ext_ctx.size()), eff_k, out_drafts);
+            if (raw_n > 0) {
+                const int capped = std::min(raw_n, eff_k);
+                int valid = 0;
+                for (int j = 0; j < capped; ++j) {
+                    if (out_drafts[j] < 0 || out_drafts[j] >= vocab_limit) break;
+                    valid = j + 1;
+                }
+                if (valid > 0) return valid;
+            }
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        return draft_tokens_unlocked(anchor_tok, pos, eff_k, out_drafts, slot_id, true);
     }
 
     void draft_tokens(int32_t anchor_tok, int pos, int k, int32_t* out_drafts, int slot_id = 0,

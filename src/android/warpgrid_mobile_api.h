@@ -150,6 +150,11 @@ WG_MOBILE_API int wg_mobile_tokenize_draft_text(const char* text,
                                                 int32_t* out_tokens,
                                                 int32_t max_tokens);
 
+WG_MOBILE_API int wg_mobile_detokenize_tokens(const int32_t* tokens,
+                                              int32_t len,
+                                              char* out_buf,
+                                              int32_t max_bytes);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif
@@ -483,6 +488,29 @@ struct ExternalDrafterConfig {
     void* user_data = nullptr;
     int draft_k = 4;
 };
+
+inline void sync_model_external_drafter(ink::GenericTransformerModel& m,
+                                        const ExternalDrafterConfig& cfg,
+                                        bool spec_ngram_enabled,
+                                        int spec_draft_k) {
+    if (cfg.draft_fn != nullptr) {
+        auto fn = cfg.draft_fn;
+        void* ud = cfg.user_data;
+        const int max_k = cfg.draft_k;
+        m.set_external_drafter([fn, ud, max_k](const int32_t* ctx, int32_t ctx_len, int32_t req_k, int32_t* out) -> int {
+            const int lim = std::min({static_cast<int>(req_k), max_k, 7});
+            if (lim <= 0 || !out) return 0;
+            int32_t raw_len = 0;
+            const int rc = fn(ud, ctx, ctx_len, static_cast<int32_t>(lim), out, &raw_len);
+            if (rc != 0 || raw_len <= 0) return 0;
+            return std::min(static_cast<int>(raw_len), lim);
+        });
+        m.draft_k = std::max(spec_ngram_enabled ? spec_draft_k : 0, max_k);
+    } else {
+        m.set_external_drafter(nullptr);
+        m.draft_k = spec_ngram_enabled ? spec_draft_k : 0;
+    }
+}
 
 // Immutable snapshot metadata + owned model/tokenizer stored behind std::shared_ptr.
 // Allows wg_mobile_generate() to release engine mutex before running prefill/decode/callbacks
@@ -1147,7 +1175,10 @@ WG_MOBILE_API int wg_mobile_load_model(const char* model_path,
 #endif
             m->use_vulkan = enable_vk;
             m->spec_ngram = use_spec_ngram;
-            m->draft_k = use_spec_ngram ? eff_draft_k : 0;
+            {
+                std::lock_guard<std::mutex> dlk(eng.mu);
+                sync_model_external_drafter(*m, eng.external_drafter, use_spec_ngram, eff_draft_k);
+            }
             m->ram_budget_gb = static_cast<double>(mem_plan.safe_budget_bytes) / 1e9;
             // Honor eff_seq already approved by plan_mobile_memory without double-shrinking
             // via kv_pool_max_bytes on Gemma 3/4/5 sliding-window layer tables.
@@ -1702,7 +1733,8 @@ WG_MOBILE_API int wg_mobile_set_spec_ngram(int enabled, int draft_k) {
     eng.spec_draft_k = k;
     if (eng.active_model && eng.active_model->model) {
         eng.active_model->model->spec_ngram = en;
-        eng.active_model->model->draft_k = en ? k : 0;
+        warpgrid::mobile::detail::sync_model_external_drafter(
+            *eng.active_model->model, eng.external_drafter, en, k);
     }
     eng.set_error("");
     return WG_MOBILE_OK;
@@ -1737,6 +1769,10 @@ WG_MOBILE_API int wg_mobile_set_external_drafter(wg_mobile_draft_fn draft_fn,
     eng.external_drafter.reset_fn = reset_fn;
     eng.external_drafter.user_data = user_data;
     eng.external_drafter.draft_k = k;
+    if (eng.active_model && eng.active_model->model) {
+        warpgrid::mobile::detail::sync_model_external_drafter(
+            *eng.active_model->model, eng.external_drafter, eng.spec_ngram_enabled, eng.spec_draft_k);
+    }
     eng.set_error("");
     return WG_MOBILE_OK;
 }
@@ -1750,6 +1786,10 @@ WG_MOBILE_API int wg_mobile_clear_external_drafter(void) {
     }
     eng.clear_drafter_pending.store(false, std::memory_order_relaxed);
     eng.external_drafter = warpgrid::mobile::detail::ExternalDrafterConfig{};
+    if (eng.active_model && eng.active_model->model) {
+        warpgrid::mobile::detail::sync_model_external_drafter(
+            *eng.active_model->model, eng.external_drafter, eng.spec_ngram_enabled, eng.spec_draft_k);
+    }
     eng.set_error("");
     return WG_MOBILE_OK;
 }
@@ -1790,6 +1830,56 @@ WG_MOBILE_API int wg_mobile_tokenize_draft_text(const char* text,
         return WG_MOBILE_ERR_RUNTIME;
     } catch (...) {
         eng.set_error("unknown error in wg_mobile_tokenize_draft_text");
+        return WG_MOBILE_ERR_RUNTIME;
+    }
+}
+
+WG_MOBILE_API int wg_mobile_detokenize_tokens(const int32_t* tokens,
+                                              int32_t len,
+                                              char* out_buf,
+                                              int32_t max_bytes) {
+    auto& eng = warpgrid::mobile::detail::engine();
+    if (len < 0 || (len > 0 && !tokens) || max_bytes <= 0 || !out_buf) {
+        eng.set_error("invalid arguments to wg_mobile_detokenize_tokens");
+        return WG_MOBILE_ERR_INVALID;
+    }
+    out_buf[0] = '\0';
+    if (len == 0) {
+        return 0;
+    }
+    std::shared_ptr<warpgrid::mobile::detail::LoadedModel> lm;
+    {
+        std::lock_guard<std::mutex> lk(eng.mu);
+        if (!eng.active_model || eng.unload_pending.load(std::memory_order_acquire)) {
+            eng.set_error("no model loaded");
+            return WG_MOBILE_ERR_INVALID;
+        }
+        lm = eng.active_model;
+    }
+    if (!lm || !lm->tok) {
+        eng.set_error("no tokenizer loaded");
+        return WG_MOBILE_ERR_INVALID;
+    }
+    try {
+        warpgrid::mobile::detail::Utf8StreamBuffer utf8;
+        std::string out;
+        out.reserve(static_cast<size_t>(len) * 4);
+        for (int32_t i = 0; i < len; ++i) {
+            out += utf8.push(lm->tok->decode_token(tokens[i], true));
+            if (static_cast<int32_t>(out.size()) >= max_bytes - 1) break;
+        }
+        out += utf8.flush();
+        const int32_t copy_n = std::min<int32_t>(static_cast<int32_t>(out.size()), max_bytes - 1);
+        if (copy_n > 0) {
+            std::memcpy(out_buf, out.data(), static_cast<size_t>(copy_n));
+        }
+        out_buf[copy_n] = '\0';
+        return static_cast<int>(copy_n);
+    } catch (const std::exception& e) {
+        eng.set_error(e.what());
+        return WG_MOBILE_ERR_RUNTIME;
+    } catch (...) {
+        eng.set_error("unknown error in wg_mobile_detokenize_tokens");
         return WG_MOBILE_ERR_RUNTIME;
     }
 }
