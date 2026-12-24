@@ -1263,7 +1263,10 @@ public:
 
     bool is_spm_bpe() const {
         return is_sentencepiece_ || chat_template == ChatTemplate::Ergo ||
-               (chat_template == ChatTemplate::Gemma4 && vocab_.find("\xC4\x8A") == vocab_.end());
+               (chat_template == ChatTemplate::Gemma4 &&
+                (vocab_.find("\xE2\x96\x81") != vocab_.end() ||
+                 vocab_.find("\n") != vocab_.end() ||
+                 vocab_.find("\xC4\x8A") == vocab_.end()));
     }
 
     // True when the loaded vocabulary defines this exact token (special or BPE).
