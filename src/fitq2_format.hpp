@@ -91,11 +91,16 @@ inline constexpr Fitq2CodeDesc FITQ2_CODE_TABLE[kFitq2CodeCount] = {
     {"plain8", "fitq_plain8",      8, Family::plain8,   32u,  0,  0,  0, 0, 1, 0, 128.0f, 0x3F800000u},
 };
 
-inline const Fitq2CodeDesc* lookup_by_id(int code_id) noexcept {
+inline int code_index_by_id(int code_id) noexcept {
     for (size_t i = 0; i < kFitq2CodeCount; ++i) {
-        if (FITQ2_CODE_TABLE[i].code_id == code_id) return &FITQ2_CODE_TABLE[i];
+        if (FITQ2_CODE_TABLE[i].code_id == code_id) return static_cast<int>(i);
     }
-    return nullptr;
+    return -1;
+}
+
+inline const Fitq2CodeDesc* lookup_by_id(int code_id) noexcept {
+    const int idx = code_index_by_id(code_id);
+    return (idx >= 0) ? &FITQ2_CODE_TABLE[static_cast<size_t>(idx)] : nullptr;
 }
 
 inline const Fitq2CodeDesc* lookup_by_name(std::string_view name) noexcept {
@@ -128,7 +133,7 @@ inline constexpr bool is_power_of_two(size_t x) noexcept {
 inline bool is_valid_rotation(uint32_t block, size_t length, bool has_signs) noexcept {
     if ((block == 1u) != (!has_signs)) return false;
     if (block == 1u) return true;
-    if (block < 128u || !is_power_of_two(static_cast<size_t>(block))) return false;
+    if (block < 16u || !is_power_of_two(static_cast<size_t>(block))) return false;
     return length > 0u && (length % static_cast<size_t>(block)) == 0u;
 }
 
@@ -165,6 +170,57 @@ inline size_t packed_stream_bytes(const Fitq2CodeDesc& c, size_t N, size_t K) {
         throw std::overflow_error("FITQ 2.0 tile count exceeds INT32_MAX");
     }
     return checked_mul(tiles, tile_bytes(c), "stream byte size");
+}
+
+inline void slice_packed_rows(
+    const Fitq2CodeDesc& c,
+    const uint8_t* src,
+    size_t full_N,
+    size_t K,
+    size_t row_start,
+    size_t local_rows,
+    std::vector<uint8_t>& out) {
+    if (src == nullptr) throw std::invalid_argument("FITQ 2.0 slice_packed_rows null source");
+    if ((row_start & 15u) != 0u || (local_rows & 15u) != 0u || local_rows == 0u ||
+        row_start + local_rows > full_N) {
+        throw std::invalid_argument("FITQ 2.0 invalid row slice range");
+    }
+    (void)packed_stream_bytes(c, full_N, K);
+    const size_t out_bytes = packed_stream_bytes(c, local_rows, K);
+    out.resize(out_bytes);
+    const size_t full_tn = full_N / 16u;
+    const size_t loc_tn = local_rows / 16u;
+    const size_t tn0 = row_start / 16u;
+    const size_t tiles_k = K / 16u;
+    const size_t tb = tile_bytes(c);
+    const size_t row_strip_bytes = loc_tn * tb;
+    for (size_t tk = 0; tk < tiles_k; ++tk) {
+        const uint8_t* s = src + (tk * full_tn + tn0) * tb;
+        uint8_t* d = out.data() + tk * row_strip_bytes;
+        std::memcpy(d, s, row_strip_bytes);
+    }
+}
+
+inline void slice_packed_cols(
+    const Fitq2CodeDesc& c,
+    const uint8_t* src,
+    size_t N,
+    size_t full_K,
+    size_t col_start,
+    size_t local_cols,
+    std::vector<uint8_t>& out) {
+    if (src == nullptr) throw std::invalid_argument("FITQ 2.0 slice_packed_cols null source");
+    if ((col_start & 15u) != 0u || (local_cols & 15u) != 0u || local_cols == 0u ||
+        col_start + local_cols > full_K) {
+        throw std::invalid_argument("FITQ 2.0 invalid col slice range");
+    }
+    (void)packed_stream_bytes(c, N, full_K);
+    const size_t out_bytes = packed_stream_bytes(c, N, local_cols);
+    out.resize(out_bytes);
+    const size_t tiles_n = N / 16u;
+    const size_t tk0 = col_start / 16u;
+    const size_t tb = tile_bytes(c);
+    std::memcpy(out.data(), src + tk0 * tiles_n * tb, out_bytes);
 }
 
 inline uint32_t load_u32_le(const uint8_t* src, int i) noexcept {

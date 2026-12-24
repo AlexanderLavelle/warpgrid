@@ -8,6 +8,8 @@
 #include "models/nemochonk/cuda/kernels.cuh"
 #include "models/nemochonk/cuda/dsa_kernels.cuh"
 #include "cuda/kernels_exl3.cuh"
+#include "cuda/kernels_fitq.cuh"
+#include "fitq2_format.hpp"
 #include "ngram_suffix_drafter.hpp"
 #include "prefix_cache.hpp"
 #include "reap_profile.hpp"
@@ -39,11 +41,23 @@ struct NemoChonkLinearWeight {
     bool exl3_n_major = false;
     uint8_t* nvfp4 = nullptr;
     uint8_t* nvfp4_scale = nullptr;
+    uint32_t* fitq2_streams = nullptr;
+    uint8_t* fitq2_u8 = nullptr;
+    uint16_t* fitq2_srow = nullptr;
+    uint32_t* fitq2_in_signs = nullptr;
+    uint32_t* fitq2_out_signs = nullptr;
+    uint32_t fitq2_code_idx = 0u;
+    uint32_t fitq2_rot_in = 1u;
+    uint32_t fitq2_rot_out = 1u;
+    float fitq2_unit = 0.0f;
+    float fitq2_centre = 0.0f;
     int rows = 0;
     int cols = 0;
     bool is_mxfp8() const { return fp8 != nullptr && (scale_f32 != nullptr || scale_u8 != nullptr); }
     bool is_exl3() const { return exl3_trellis != nullptr && exl3_bits > 0; }
     bool is_nvfp4() const { return nvfp4 != nullptr && nvfp4_scale != nullptr; }
+    bool is_fitq2_packed() const { return fitq2_streams != nullptr && fitq2_srow != nullptr; }
+    bool is_fitq2_plain8() const { return fitq2_u8 != nullptr && fitq2_srow != nullptr; }
 };
 
 struct NemoChonkColdLayerCache {
@@ -124,6 +138,21 @@ struct NemoChonkBlockWeights {
     bool exp_w2_mixed = false;
     bool exp_var_inter = false;
     bool has_exl3_experts() const { return exp_w1_trellis != nullptr && (exp_w1_bits > 0 || exp_w1_mixed || exp_var_inter); }
+    bool moe_is_fitq2 = false;
+    uint32_t fitq2_w1_rot_in = 1u;
+    uint32_t fitq2_w1_rot_out = 1u;
+    uint32_t fitq2_w2_rot_in = 1u;
+    uint32_t fitq2_w2_rot_out = 1u;
+    cuda_fitq::Fitq2NemoChonkExpertDesc* fitq2_descs = nullptr;
+    uint32_t* fitq2_w1_streams = nullptr;
+    uint16_t* fitq2_w1_srow = nullptr;
+    uint32_t* fitq2_w1_osigns = nullptr;
+    uint32_t* fitq2_w1_isigns = nullptr;
+    uint32_t* fitq2_w2_streams = nullptr;
+    uint16_t* fitq2_w2_srow = nullptr;
+    uint32_t* fitq2_w2_osigns = nullptr;
+    uint32_t* fitq2_w2_isigns = nullptr;
+    bool has_fitq2_experts() const { return moe_is_fitq2 && fitq2_descs != nullptr; }
     NemoChonkColdMoePlan cold_plan;
     size_t cold_file_base_offset = 0;
     NemoChonkColdLayerCache cold_cache;
@@ -407,6 +436,15 @@ public:
     bool has_skipped_peer_exl3_layers = false;
     float* d_exl3_xh = nullptr;
     float* d_exl3_y_f32 = nullptr;
+    bool is_fitq2_model = false;
+    bool has_fitq2_weights = false;
+    fitq2::Fitq2Manifest fitq2_manifest;
+    float* d_fitq2_x_rot = nullptr;
+    float* d_fitq2_y_tilde = nullptr;
+    float* d_fitq2_moe_x_rot = nullptr;
+    float* d_fitq2_moe_w1_tilde = nullptr;
+    float* d_fitq2_moe_act_rot = nullptr;
+    float* d_fitq2_moe_w2_tilde = nullptr;
     int32_t* d_mtp_tok = nullptr;
     int32_t* d_chain_acc = nullptr;
     int32_t* d_chain_emitted = nullptr;

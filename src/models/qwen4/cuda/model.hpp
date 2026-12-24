@@ -5,6 +5,7 @@
 #include "ngram_suffix_drafter.hpp"
 #include "models/qwen4/config.hpp"
 #include "models/qwen4/fitq_weights.hpp"
+#include "fitq2_format.hpp"
 #include "cuda/kernels_fitq.cuh"
 #include "models/qwen4/hicache_policy.hpp"
 #include "models/qwen4/loop_sidecar.hpp"
@@ -57,6 +58,7 @@ struct Qwen4Nvfp4Weight {
     int K = 0;
     bool prequant = false;
     bool is_fitq_packed = false;
+    bool is_fitq2_packed = false;
     bool is_fitq_plain8 = false;
     const uint32_t* fitq_streams = nullptr;
     const uint8_t* fitq_u8 = nullptr;
@@ -114,6 +116,8 @@ struct Qwen4PLEWeights {
     // NVMe / Host-RAM PLE mode (0 VRAM for 19.3 GiB FP8 n-gram shards)
     bool nvme_mode = false;
     bool fitq_mode = false;
+    bool fitq2_mode = false;
+    bool fitq2_bf16_shards = false;
     int64_t h_layer_multipliers[3] = {0, 0, 0};
     int64_t h_head_vocab_sizes[16] = {};
     int64_t h_head_offsets[16] = {};
@@ -398,6 +402,7 @@ struct Qwen4LayerWeights {
     uint8_t* w_down_sc = nullptr; // [256, 2048, 32]
     float*   w_down_gs = nullptr; // [256]
     bool moe_is_fitq = false;
+    bool moe_is_fitq2 = false;
     uint32_t fitq_gu_rot_in = 1u;
     uint32_t fitq_gu_rot_out = 1u;
     uint32_t fitq_dn_rot_in = 1u;
