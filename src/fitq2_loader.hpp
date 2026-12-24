@@ -371,6 +371,112 @@ public:
         read_int8row_as_bf16(name, out_bf16);
     }
 
+    void read_ple_rows_to_bf16(
+        const std::string& name,
+        const int64_t* row_indices,
+        size_t n_rows,
+        uint16_t* out_bf16,
+        float weight_scale = 1.0f) const {
+        const auto& rec = require(name);
+        if (rec.kind == Fitq2Kind::Int8Row) {
+            dequant_int8row_rows_to_bf16(name, row_indices, n_rows, out_bf16);
+            return;
+        }
+        if (rec.kind != Fitq2Kind::Exact || rec.shape.size() != 2u) {
+            throw std::runtime_error("Expected int8row or exact 2D FITQ 2.0 tensor: " + name);
+        }
+        const int64_t total_rows = rec.shape[0];
+        const size_t d = static_cast<size_t>(rec.shape[1]);
+        const uint8_t* data_base = part_ptr(name, "data");
+        if (rec.dtype == Fitq2Dtype::F8_E4M3) {
+            std::vector<uint8_t> tmp;
+            if (!data_base) tmp.resize(d);
+            for (size_t i = 0u; i < n_rows; ++i) {
+                const int64_t r = row_indices[i];
+                uint16_t* dst = out_bf16 + i * d;
+                if (r < 0 || r >= total_rows) {
+                    std::memset(dst, 0, d * sizeof(uint16_t));
+                    continue;
+                }
+                const uint8_t* src = nullptr;
+                if (data_base) {
+                    src = data_base + static_cast<size_t>(r) * d;
+                } else {
+                    read_part(name, "data", tmp.data(), d, static_cast<size_t>(r) * d);
+                    src = tmp.data();
+                }
+                for (size_t c = 0u; c < d; ++c) {
+                    dst[c] = f32_to_bf16_rn(fitq_f8_e4m3_to_f32(src[c]) * weight_scale);
+                }
+            }
+            return;
+        }
+        if (rec.dtype == Fitq2Dtype::BF16) {
+            const size_t row_bytes = d * sizeof(uint16_t);
+            for (size_t i = 0u; i < n_rows; ++i) {
+                const int64_t r = row_indices[i];
+                uint16_t* dst = out_bf16 + i * d;
+                if (r < 0 || r >= total_rows) {
+                    std::memset(dst, 0, row_bytes);
+                    continue;
+                }
+                if (data_base) {
+                    std::memcpy(dst, data_base + static_cast<size_t>(r) * row_bytes, row_bytes);
+                } else {
+                    read_part(name, "data", dst, row_bytes, static_cast<size_t>(r) * row_bytes);
+                }
+            }
+            return;
+        }
+        if (rec.dtype == Fitq2Dtype::F16) {
+            const size_t row_bytes = d * sizeof(uint16_t);
+            std::vector<uint16_t> tmp;
+            if (!data_base) tmp.resize(d);
+            for (size_t i = 0u; i < n_rows; ++i) {
+                const int64_t r = row_indices[i];
+                uint16_t* dst = out_bf16 + i * d;
+                if (r < 0 || r >= total_rows) {
+                    std::memset(dst, 0, row_bytes);
+                    continue;
+                }
+                if (data_base) {
+                    const uint8_t* src = data_base + static_cast<size_t>(r) * row_bytes;
+                    for (size_t c = 0u; c < d; ++c) {
+                        dst[c] = f32_to_bf16_rn(f16_to_f32(load_u16_unaligned(src, c)));
+                    }
+                } else {
+                    read_part(name, "data", tmp.data(), row_bytes, static_cast<size_t>(r) * row_bytes);
+                    for (size_t c = 0u; c < d; ++c) {
+                        dst[c] = f32_to_bf16_rn(f16_to_f32(tmp[c]));
+                    }
+                }
+            }
+            return;
+        }
+        if (rec.dtype == Fitq2Dtype::F32) {
+            const size_t row_bytes = d * sizeof(float);
+            std::vector<float> tmp(d);
+            for (size_t i = 0u; i < n_rows; ++i) {
+                const int64_t r = row_indices[i];
+                uint16_t* dst = out_bf16 + i * d;
+                if (r < 0 || r >= total_rows) {
+                    std::memset(dst, 0, d * sizeof(uint16_t));
+                    continue;
+                }
+                if (data_base) {
+                    std::memcpy(tmp.data(), data_base + static_cast<size_t>(r) * row_bytes, row_bytes);
+                } else {
+                    read_part(name, "data", tmp.data(), row_bytes, static_cast<size_t>(r) * row_bytes);
+                }
+                for (size_t c = 0u; c < d; ++c) {
+                    dst[c] = f32_to_bf16_rn(tmp[c]);
+                }
+            }
+            return;
+        }
+        throw std::runtime_error("Unsupported exact FITQ 2.0 PLE shard dtype for " + name);
+    }
+
     void dequant_int8row_rows_to_bf16(
         const std::string& name,
         const int64_t* row_indices,
@@ -424,50 +530,41 @@ inline void ple_lookup_bf16(
     const int32_t* tok_hist_in,
     const int32_t* tokens,
     uint32_t T,
-    uint16_t* out_bf16) {
+    uint16_t* out_bf16,
+    float weight_scale = 1.0f) {
     const uint64_t m0 = static_cast<uint64_t>(h_multipliers[0]);
     const uint64_t m1 = static_cast<uint64_t>(h_multipliers[1]);
     const uint64_t m2 = static_cast<uint64_t>(h_multipliers[2]);
-    const uint64_t eos = static_cast<uint64_t>(eos_token_id);
+    const int64_t eos = static_cast<int64_t>(eos_token_id);
     const size_t n_shards = shard_names.size();
-    uint8_t tmp_row[128];
+    auto get_hist = [&](int idx) noexcept -> int64_t {
+        if (idx == 0) return (tok_hist_in[0] >= 0) ? static_cast<int64_t>(tok_hist_in[0]) : eos;
+        if (idx == 1) return (tok_hist_in[1] >= 0) ? static_cast<int64_t>(tok_hist_in[1]) : eos;
+        return static_cast<int64_t>(tokens[idx - 2]);
+    };
     for (uint32_t t = 0u; t < T; ++t) {
-        const uint64_t x0 = static_cast<uint64_t>(tokens[t]);
-        const uint64_t x1 = (t >= 1u) ? static_cast<uint64_t>(tokens[t - 1u])
-                                      : ((tok_hist_in[1] >= 0) ? static_cast<uint64_t>(tok_hist_in[1]) : eos);
-        const uint64_t x2 = (t >= 2u) ? static_cast<uint64_t>(tokens[t - 2u])
-                                      : ((t == 1u) ? ((tok_hist_in[1] >= 0) ? static_cast<uint64_t>(tok_hist_in[1]) : eos)
-                                                   : ((tok_hist_in[0] >= 0) ? static_cast<uint64_t>(tok_hist_in[0]) : eos));
-        const uint64_t h2 = (x0 * m0) ^ (x1 * m1);
-        const uint64_t h3 = h2 ^ (x2 * m2);
+        const int cur_idx = static_cast<int>(t) + 2;
+        const int64_t s0 = get_hist(cur_idx);
+        const int64_t prev1 = get_hist(cur_idx - 1);
+        const int64_t prev2 = get_hist(cur_idx - 2);
+        const int64_t s1 = (prev1 == eos) ? eos : prev1;
+        const int64_t s2 = (prev1 == eos || prev2 == eos) ? eos : prev2;
+        const uint64_t h2 = (static_cast<uint64_t>(s0) * m0) ^ (static_cast<uint64_t>(s1) * m1);
+        const uint64_t h3 = h2 ^ (static_cast<uint64_t>(s2) * m2);
         for (uint32_t head = 0u; head < 16u; ++head) {
-            const uint64_t raw_h = (head < 8u) ? h2 : h3;
-            const uint64_t vs = static_cast<uint64_t>(h_head_vocab_sizes[head]);
-            const int64_t global_row = h_head_offsets[head] + static_cast<int64_t>(raw_h % vs);
+            const int64_t mixed = static_cast<int64_t>((head < 8u) ? h2 : h3);
+            const int64_t vs = h_head_vocab_sizes[head];
+            int64_t r = mixed % vs;
+            if (r < 0) r += vs;
+            const int64_t global_row = h_head_offsets[head] + r;
             const size_t shard_idx = static_cast<size_t>(global_row / rows_per_shard);
             const int64_t local_row = global_row % rows_per_shard;
             uint16_t* dst = out_bf16 + (static_cast<size_t>(t) * 16u + static_cast<size_t>(head)) * 128u;
-            if (shard_idx >= n_shards) {
+            if (global_row < 0 || shard_idx >= n_shards) {
                 std::memset(dst, 0, 128u * sizeof(uint16_t));
                 continue;
             }
-            const std::string& sname = shard_names[shard_idx];
-            const uint8_t* u8_base = ar.part_ptr(sname, "u8");
-            const uint8_t* sc_base = ar.part_ptr(sname, "scale");
-            uint16_t sc_bits = 0u;
-            const uint8_t* src = nullptr;
-            if (u8_base && sc_base) {
-                sc_bits = load_u16_unaligned(sc_base, static_cast<size_t>(local_row));
-                src = u8_base + static_cast<size_t>(local_row) * 128u;
-            } else {
-                ar.read_part(sname, "scale", &sc_bits, sizeof(uint16_t), static_cast<size_t>(local_row) * sizeof(uint16_t));
-                ar.read_part(sname, "u8", tmp_row, 128u, static_cast<size_t>(local_row) * 128u);
-                src = tmp_row;
-            }
-            const float sr = f16_to_f32(sc_bits);
-            for (size_t c = 0u; c < 128u; ++c) {
-                dst[c] = f32_to_bf16_rn(sr * static_cast<float>(static_cast<int>(src[c]) - 128));
-            }
+            ar.read_ple_rows_to_bf16(shard_names[shard_idx], &local_row, 1u, dst, weight_scale);
         }
     }
 }
@@ -483,10 +580,11 @@ inline void qwen4_fitq2_ple_lookup_bf16(
     const int32_t* tok_hist_in,
     const int32_t* tokens,
     uint32_t T,
-    uint16_t* out_bf16) {
+    uint16_t* out_bf16,
+    float weight_scale = 1.0f) {
     ple_lookup_bf16(
         ar, shard_names, rows_per_shard, h_multipliers, h_head_vocab_sizes,
-        h_head_offsets, eos_token_id, tok_hist_in, tokens, T, out_bf16);
+        h_head_offsets, eos_token_id, tok_hist_in, tokens, T, out_bf16, weight_scale);
 }
 
 template <typename ResolveFn>
@@ -636,23 +734,268 @@ inline void pack_layer_experts(
     }
 }
 
+inline void interleave_split_gu_streams_input_major(
+    const uint32_t* gate_words,
+    const uint32_t* up_words,
+    uint32_t* dst_words,
+    uint32_t half_rows,
+    uint32_t cols,
+    uint32_t tile_words) {
+    const size_t half_tn = static_cast<size_t>(half_rows) / 16u;
+    const size_t tiles_k = static_cast<size_t>(cols) / 16u;
+    const size_t strip_words = half_tn * static_cast<size_t>(tile_words);
+    const size_t strip_bytes = strip_words * sizeof(uint32_t);
+    for (size_t tk = 0u; tk < tiles_k; ++tk) {
+        std::memcpy(dst_words + (tk * 2u) * strip_words, gate_words + tk * strip_words, strip_bytes);
+        std::memcpy(dst_words + (tk * 2u + 1u) * strip_words, up_words + tk * strip_words, strip_bytes);
+    }
+}
+
+inline void concat_out_signs_bits(
+    const uint32_t* gate_bits,
+    const uint32_t* up_bits,
+    uint32_t* dst_bits,
+    uint32_t half_rows) {
+    const size_t total_words = (static_cast<size_t>(half_rows) * 2u + 31u) / 32u;
+    if ((half_rows & 31u) == 0u) {
+        const size_t half_words = static_cast<size_t>(half_rows) / 32u;
+        std::memcpy(dst_bits, gate_bits, half_words * sizeof(uint32_t));
+        std::memcpy(dst_bits + half_words, up_bits, half_words * sizeof(uint32_t));
+        return;
+    }
+    std::memset(dst_bits, 0, total_words * sizeof(uint32_t));
+    for (uint32_t r = 0u; r < half_rows; ++r) {
+        if ((gate_bits[r >> 5u] >> (r & 31u)) & 1u) {
+            dst_bits[r >> 5u] |= (1u << (r & 31u));
+        }
+        const uint32_t ur = half_rows + r;
+        if ((up_bits[r >> 5u] >> (r & 31u)) & 1u) {
+            dst_bits[ur >> 5u] |= (1u << (ur & 31u));
+        }
+    }
+}
+
+template <typename ResolveSplitFn>
+inline void pack_layer_experts_split(
+    const Fitq2ModelArchive& store,
+    int num_experts,
+    uint32_t half_rows,
+    uint32_t w1_cols,
+    uint32_t w2_rows,
+    uint32_t w2_cols,
+    ResolveSplitFn&& resolve_split_names,
+    Qwen4FitqPackedLayerExperts& out,
+    bool use_dense_code_idx = false) {
+    const uint32_t w1_rows = half_rows * 2u;
+    out = Qwen4FitqPackedLayerExperts{};
+    out.num_experts = static_cast<uint32_t>(num_experts);
+    out.hidden_size = w2_rows;
+    out.moe_inter = w2_cols;
+    out.descs.resize(static_cast<size_t>(num_experts));
+
+    size_t w1_stream_words = 0u;
+    size_t w2_stream_words = 0u;
+    std::string shared_w1_sign_in;
+    for (int e = 0; e < num_experts; ++e) {
+        std::string g_name, u_name, d_name;
+        resolve_split_names(e, g_name, u_name, d_name);
+        const auto& gm = store.require(g_name);
+        const auto& um = store.require(u_name);
+        const auto& dm = store.require(d_name);
+        if (gm.kind != Fitq2Kind::Packed || um.kind != Fitq2Kind::Packed || dm.kind != Fitq2Kind::Packed) {
+            throw std::runtime_error("FITQ 2.0 expected packed split expert tensors: " + g_name);
+        }
+        if (gm.shape.size() != 2u || gm.shape[0] != static_cast<int64_t>(half_rows) || gm.shape[1] != static_cast<int64_t>(w1_cols) ||
+            um.shape.size() != 2u || um.shape[0] != static_cast<int64_t>(half_rows) || um.shape[1] != static_cast<int64_t>(w1_cols) ||
+            dm.shape.size() != 2u || dm.shape[0] != static_cast<int64_t>(w2_rows) || dm.shape[1] != static_cast<int64_t>(w2_cols)) {
+            throw std::runtime_error("FITQ 2.0 unexpected split expert shape: " + g_name);
+        }
+        if (gm.code_id != um.code_id || gm.rot_in != um.rot_in || gm.rot_out != um.rot_out ||
+            gm.has_sign_in != um.has_sign_in || gm.sign_in != um.sign_in ||
+            (gm.parts.count("out_signs") > 0u) != (um.parts.count("out_signs") > 0u)) {
+            throw std::runtime_error("FITQ 2.0 mismatched gate_proj/up_proj metadata: " + g_name);
+        }
+        if (gm.rot_out > 1u && (half_rows % gm.rot_out) != 0u) {
+            throw std::runtime_error("FITQ 2.0 split expert half_rows not divisible by rot_out: " + g_name);
+        }
+        if (e == 0) {
+            out.gu_rot_in = gm.rot_in;
+            out.gu_rot_out = gm.rot_out;
+            out.dn_rot_in = dm.rot_in;
+            out.dn_rot_out = dm.rot_out;
+            out.gu_has_in_signs = gm.has_sign_in;
+            out.gu_has_out_signs = gm.parts.count("out_signs") > 0u;
+            out.dn_has_in_signs = dm.has_sign_in;
+            out.dn_has_out_signs = dm.parts.count("out_signs") > 0u;
+            shared_w1_sign_in = gm.sign_in;
+            if (gm.has_sign_in) {
+                const size_t nw = (static_cast<size_t>(w1_cols) + 31u) / 32u;
+                out.gu_in_signs.resize(nw);
+                store.read_part(gm.sign_in, "bits", out.gu_in_signs.data(), nw * sizeof(uint32_t));
+            }
+        } else {
+            if (gm.rot_in != out.gu_rot_in || gm.rot_out != out.gu_rot_out ||
+                dm.rot_in != out.dn_rot_in || dm.rot_out != out.dn_rot_out ||
+                gm.sign_in != shared_w1_sign_in ||
+                (gm.parts.count("out_signs") > 0u) != out.gu_has_out_signs ||
+                dm.has_sign_in != out.dn_has_in_signs ||
+                (dm.parts.count("out_signs") > 0u) != out.dn_has_out_signs) {
+                throw std::runtime_error("FITQ 2.0 inconsistent split expert rotation metadata: " + g_name);
+            }
+        }
+        w1_stream_words += (store.part_nbytes(g_name, "streams") + store.part_nbytes(u_name, "streams")) / sizeof(uint32_t);
+        w2_stream_words += store.part_nbytes(d_name, "streams") / sizeof(uint32_t);
+    }
+
+    const size_t half_os_words = (static_cast<size_t>(half_rows) + 31u) / 32u;
+    const size_t w1_os_words = (static_cast<size_t>(w1_rows) + 31u) / 32u;
+    const size_t w2_os_words = (static_cast<size_t>(w2_rows) + 31u) / 32u;
+    const size_t w2_is_words = (static_cast<size_t>(w2_cols) + 31u) / 32u;
+
+    out.gu_streams.resize(w1_stream_words);
+    out.gu_srow.resize(static_cast<size_t>(num_experts) * static_cast<size_t>(w1_rows));
+    if (out.gu_has_out_signs) out.gu_out_signs.resize(static_cast<size_t>(num_experts) * w1_os_words);
+    out.dn_streams.resize(w2_stream_words);
+    out.dn_srow.resize(static_cast<size_t>(num_experts) * static_cast<size_t>(w2_rows));
+    if (out.dn_has_out_signs) out.dn_out_signs.resize(static_cast<size_t>(num_experts) * w2_os_words);
+    if (out.dn_has_in_signs) out.dn_in_signs.resize(static_cast<size_t>(num_experts) * w2_is_words);
+
+    auto copy_part = [&](const std::string& tname, const std::string& part, void* dst, size_t nb) {
+        if (nb == 0u) return;
+        const size_t avail = store.part_nbytes(tname, part);
+        if (avail != nb) {
+            throw std::runtime_error("FITQ 2.0 part byte size mismatch for " + tname + "." + part);
+        }
+        const uint8_t* ptr = store.part_ptr(tname, part);
+        if (ptr != nullptr) {
+            std::memcpy(dst, ptr, nb);
+        } else {
+            store.read_part(tname, part, dst, nb);
+        }
+    };
+
+    std::vector<uint32_t> tmp_g_st;
+    std::vector<uint32_t> tmp_u_st;
+    std::vector<uint32_t> tmp_g_os(half_os_words);
+    std::vector<uint32_t> tmp_u_os(half_os_words);
+    size_t w1_st_cur = 0u;
+    size_t w2_st_cur = 0u;
+    for (int e = 0; e < num_experts; ++e) {
+        std::string g_name, u_name, d_name;
+        resolve_split_names(e, g_name, u_name, d_name);
+        const auto& gm = store.require(g_name);
+        const auto& um = store.require(u_name);
+        const auto& dm = store.require(d_name);
+        const uint32_t gci = code_idx_from_id(gm.code_id);
+        const uint32_t dci = code_idx_from_id(dm.code_id);
+        const Fitq2CodeDesc& gspec = FITQ2_CODE_TABLE[gci];
+        const Fitq2CodeDesc& dspec = FITQ2_CODE_TABLE[dci];
+
+        const size_t half_st_bytes = packed_stream_bytes(gspec, half_rows, w1_cols);
+        const size_t half_st_words = half_st_bytes / sizeof(uint32_t);
+        const size_t gu_st_words = half_st_words * 2u;
+        if (w1_st_cur + gu_st_words > out.gu_streams.size()) {
+            throw std::runtime_error("FITQ 2.0 split expert w1 stream size overflow: " + g_name);
+        }
+
+        const float g_unit = effective_unit(gm, gspec);
+        const float u_unit = effective_unit(um, gspec);
+
+        Qwen4FitqExpertDesc desc{};
+        desc.gu_streams_off = w1_st_cur;
+        desc.gu_srow_off = static_cast<size_t>(e) * static_cast<size_t>(w1_rows);
+        desc.gu_osigns_off = static_cast<size_t>(e) * w1_os_words;
+        desc.gu_code_id = use_dense_code_idx ? gci : static_cast<uint32_t>(gspec.code_id);
+        desc.gu_W = static_cast<uint32_t>(gspec.words());
+        desc.gu_unit = g_unit;
+        desc.gu_centre = gspec.centre;
+
+        tmp_g_st.resize(half_st_words);
+        tmp_u_st.resize(half_st_words);
+        copy_part(g_name, "streams", tmp_g_st.data(), half_st_bytes);
+        copy_part(u_name, "streams", tmp_u_st.data(), half_st_bytes);
+        interleave_split_gu_streams_input_major(
+            tmp_g_st.data(), tmp_u_st.data(), out.gu_streams.data() + w1_st_cur,
+            half_rows, w1_cols, static_cast<uint32_t>(gspec.words()));
+        w1_st_cur += gu_st_words;
+
+        store.read_srow_as_f16(g_name, out.gu_srow.data() + desc.gu_srow_off, static_cast<size_t>(half_rows));
+        store.read_srow_as_f16(u_name, out.gu_srow.data() + desc.gu_srow_off + static_cast<size_t>(half_rows), static_cast<size_t>(half_rows));
+        if (u_unit != g_unit) {
+            const float ratio = u_unit / g_unit;
+            uint16_t* u_sr = out.gu_srow.data() + desc.gu_srow_off + static_cast<size_t>(half_rows);
+            for (uint32_t r = 0u; r < half_rows; ++r) {
+                u_sr[r] = f32_to_f16(f16_to_f32(u_sr[r]) * ratio);
+            }
+        }
+        if (out.gu_has_out_signs) {
+            copy_part(g_name, "out_signs", tmp_g_os.data(), half_os_words * sizeof(uint32_t));
+            copy_part(u_name, "out_signs", tmp_u_os.data(), half_os_words * sizeof(uint32_t));
+            concat_out_signs_bits(tmp_g_os.data(), tmp_u_os.data(), out.gu_out_signs.data() + desc.gu_osigns_off, half_rows);
+        }
+
+        const size_t expect_dst_bytes = packed_stream_bytes(dspec, w2_rows, w2_cols);
+        const size_t dst_n = expect_dst_bytes / sizeof(uint32_t);
+        if (w2_st_cur + dst_n > out.dn_streams.size()) {
+            throw std::runtime_error("FITQ 2.0 split expert w2 stream size overflow: " + d_name);
+        }
+        desc.dn_streams_off = w2_st_cur;
+        desc.dn_srow_off = static_cast<size_t>(e) * static_cast<size_t>(w2_rows);
+        desc.dn_osigns_off = static_cast<size_t>(e) * w2_os_words;
+        desc.dn_isigns_off = static_cast<size_t>(e) * w2_is_words;
+        desc.dn_code_id = use_dense_code_idx ? dci : static_cast<uint32_t>(dspec.code_id);
+        desc.dn_W = static_cast<uint32_t>(dspec.words());
+        desc.dn_unit = effective_unit(dm, dspec);
+        desc.dn_centre = dspec.centre;
+
+        copy_part(d_name, "streams", out.dn_streams.data() + w2_st_cur, expect_dst_bytes);
+        w2_st_cur += dst_n;
+        store.read_srow_as_f16(d_name, out.dn_srow.data() + desc.dn_srow_off, static_cast<size_t>(w2_rows));
+        if (out.dn_has_out_signs) {
+            copy_part(d_name, "out_signs", out.dn_out_signs.data() + desc.dn_osigns_off, w2_os_words * sizeof(uint32_t));
+        }
+        if (out.dn_has_in_signs) {
+            copy_part(dm.sign_in, "bits", out.dn_in_signs.data() + desc.dn_isigns_off, w2_is_words * sizeof(uint32_t));
+        }
+        out.descs[static_cast<size_t>(e)] = desc;
+    }
+}
+
 inline void qwen4_fitq2_pack_layer_experts(
     const Fitq2ModelArchive& ar,
     int layer,
     int num_experts,
     int hidden_size,
     int moe_inter,
-    Qwen4FitqPackedLayerExperts& out) {
-    pack_layer_experts(
+    Qwen4FitqPackedLayerExperts& out,
+    bool use_dense_code_idx = true) {
+    std::string probe_gu, probe_dn;
+    qwen4_fitq_resolve_expert_names(layer, 0, probe_gu, probe_dn);
+    if (ar.has(probe_gu) || ar.has(probe_gu + ".weight")) {
+        pack_layer_experts(
+            ar, num_experts,
+            static_cast<uint32_t>(moe_inter) * 2u, static_cast<uint32_t>(hidden_size),
+            static_cast<uint32_t>(hidden_size), static_cast<uint32_t>(moe_inter),
+            [&](int e, std::string& out_gu, std::string& out_dn) {
+                qwen4_fitq_resolve_expert_names(layer, e, out_gu, out_dn);
+                if (!ar.has(out_gu) && ar.has(out_gu + ".weight")) out_gu += ".weight";
+                if (!ar.has(out_dn) && ar.has(out_dn + ".weight")) out_dn += ".weight";
+            },
+            out, use_dense_code_idx);
+        return;
+    }
+    pack_layer_experts_split(
         ar, num_experts,
-        static_cast<uint32_t>(moe_inter) * 2u, static_cast<uint32_t>(hidden_size),
+        static_cast<uint32_t>(moe_inter), static_cast<uint32_t>(hidden_size),
         static_cast<uint32_t>(hidden_size), static_cast<uint32_t>(moe_inter),
-        [&](int e, std::string& out_gu, std::string& out_dn) {
-            qwen4_fitq_resolve_expert_names(layer, e, out_gu, out_dn);
-            if (!ar.has(out_gu) && ar.has(out_gu + ".weight")) out_gu += ".weight";
-            if (!ar.has(out_dn) && ar.has(out_dn + ".weight")) out_dn += ".weight";
+        [&](int e, std::string& out_g, std::string& out_u, std::string& out_d) {
+            const std::string prefix = "model.language_model.layers." + std::to_string(layer) +
+                                       ".mlp.experts." + std::to_string(e) + ".";
+            out_g = ar.has(prefix + "gate_proj.weight") ? (prefix + "gate_proj.weight") : (prefix + "gate_proj");
+            out_u = ar.has(prefix + "up_proj.weight") ? (prefix + "up_proj.weight") : (prefix + "up_proj");
+            out_d = ar.has(prefix + "down_proj.weight") ? (prefix + "down_proj.weight") : (prefix + "down_proj");
         },
-        out, true);
+        out, use_dense_code_idx);
 }
 
 }

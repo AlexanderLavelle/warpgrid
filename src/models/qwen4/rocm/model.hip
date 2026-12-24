@@ -1034,6 +1034,11 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                 lw.ple.norm_key = load_fitq_bf16(pp + ".norm_key.weight");
                 lw.ple.norm_query = load_fitq_bf16(pp + ".norm_query.weight");
                 std::string ep = pp + ".ple_embedding";
+                if (fitq2_store.has(ep + ".ngram_embedding.weight_scale")) {
+                    std::vector<float> ws;
+                    fitq2_store.read_exact_as_f32(ep + ".ngram_embedding.weight_scale", ws);
+                    if (!ws.empty()) lw.ple.ngram_weight_scale = ws[0];
+                }
                 lw.ple.h_mult.resize(3u);
                 lw.ple.h_head_vs.resize(16u);
                 lw.ple.h_head_off.resize(16u);
@@ -1253,6 +1258,11 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                 lw.ple.norm_key = load_fitq2_bf16(pp + ".norm_key.weight");
                 lw.ple.norm_query = load_fitq2_bf16(pp + ".norm_query.weight");
                 std::string ep = pp + ".ple_embedding";
+                if (fitq2_store.has(ep + ".ngram_embedding.weight_scale")) {
+                    std::vector<float> ws;
+                    fitq2_store.read_exact_as_f32(ep + ".ngram_embedding.weight_scale", ws);
+                    if (!ws.empty()) lw.ple.ngram_weight_scale = ws[0];
+                }
                 lw.ple.h_mult.resize(3u);
                 lw.ple.h_head_vs.resize(16u);
                 lw.ple.h_head_off.resize(16u);
@@ -1304,13 +1314,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             lw.shared_expert_gate = load_fitq2_bf16(mp + ".shared_expert_gate.weight");
 
             Qwen4FitqPackedLayerExperts packed;
-            fitq2::pack_layer_experts(
-                fitq2_store, E, static_cast<uint32_t>(inter * 2), static_cast<uint32_t>(D),
-                static_cast<uint32_t>(D), static_cast<uint32_t>(inter),
-                [l](int e, std::string& out_gu, std::string& out_dn) {
-                    qwen4_fitq_resolve_expert_names(l, e, out_gu, out_dn);
-                },
-                packed);
+            fitq2::qwen4_fitq2_pack_layer_experts(fitq2_store, l, E, D, inter, packed, false);
             lw.moe_is_fitq = true;
             lw.moe_is_fitq2 = true;
             lw.moe_cold = false;
@@ -3632,7 +3636,8 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
                     fitq2::ple_lookup_bf16(
                         fitq2_store, lw.ple.shard_names, lw.ple.rows_per_shard,
                         lw.ple.h_mult.data(), lw.ple.h_head_vs.data(), lw.ple.h_head_off.data(),
-                        cfg.eos_token_id, h32, h_tokens, static_cast<uint32_t>(T), h_fitq_ple_pin);
+                        cfg.eos_token_id, h32, h_tokens, static_cast<uint32_t>(T), h_fitq_ple_pin,
+                        lw.ple.ngram_weight_scale);
                 } else {
                     qwen4_fitq_ple_lookup_bf16(
                         fitq_file, lw.ple.shard_names, lw.ple.rows_per_shard,
@@ -4632,19 +4637,13 @@ int32_t Qwen4Model::forward_and_greedy(const int32_t* h_tokens, int T, int start
                         fitq2::ple_lookup_bf16(
                             fitq2_store, ple_lw.ple.shard_names, ple_lw.ple.rows_per_shard,
                             ple_lw.ple.h_mult.data(), ple_lw.ple.h_head_vs.data(), ple_lw.ple.h_head_off.data(),
-                            cfg.eos_token_id, h32, h_tokens, 1u, h_fitq_ple_pin);
+                            cfg.eos_token_id, h32, h_tokens, 1u, h_fitq_ple_pin,
+                            ple_lw.ple.ngram_weight_scale);
                     } else {
-                        if (is_fitq2_model) {
-                            fitq2::ple_lookup_bf16(
-                                fitq2_store, ple_lw.ple.shard_names, ple_lw.ple.rows_per_shard,
-                                ple_lw.ple.h_mult.data(), ple_lw.ple.h_head_vs.data(), ple_lw.ple.h_head_off.data(),
-                                cfg.eos_token_id, h32, h_tokens, 1u, h_fitq_ple_pin);
-                        } else {
-                            qwen4_fitq_ple_lookup_bf16(
-                                fitq_file, ple_lw.ple.shard_names, ple_lw.ple.rows_per_shard,
-                                ple_lw.ple.h_mult.data(), ple_lw.ple.h_head_vs.data(), ple_lw.ple.h_head_off.data(),
-                                cfg.eos_token_id, h32, h_tokens, 1u, h_fitq_ple_pin);
-                        }
+                        qwen4_fitq_ple_lookup_bf16(
+                            fitq_file, ple_lw.ple.shard_names, ple_lw.ple.rows_per_shard,
+                            ple_lw.ple.h_mult.data(), ple_lw.ple.h_head_vs.data(), ple_lw.ple.h_head_off.data(),
+                            cfg.eos_token_id, h32, h_tokens, 1u, h_fitq_ple_pin);
                     }
                     Q4_HIP_CHECK(hipMemcpyAsync(d_ple_emb, h_fitq_ple_pin, 2048u * sizeof(uint16_t), hipMemcpyHostToDevice, stream));
                     break;
@@ -6295,7 +6294,8 @@ void Qwen4Model::forward_batch_decode_sampled(
                             fitq2::ple_lookup_bf16(
                                 fitq2_store, ple_lw.ple.shard_names, ple_lw.ple.rows_per_shard,
                                 ple_lw.ple.h_mult.data(), ple_lw.ple.h_head_vs.data(), ple_lw.ple.h_head_off.data(),
-                                cfg.eos_token_id, h32, h_tokens, 1u, h_fitq_ple_pin);
+                                cfg.eos_token_id, h32, h_tokens, 1u, h_fitq_ple_pin,
+                                ple_lw.ple.ngram_weight_scale);
                         } else {
                             qwen4_fitq_ple_lookup_bf16(
                                 fitq_file, ple_lw.ple.shard_names, ple_lw.ple.rows_per_shard,
