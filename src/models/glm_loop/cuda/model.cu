@@ -1976,8 +1976,8 @@ void GlmLoopModel::run_forward_chunk(int T, int start_pos, int slot_id, bool nee
                     linear_proj(1, x_tok, ex.gate_proj, d_exp_gate);
                     linear_proj(1, x_tok, ex.up_proj, d_exp_up);
                     glm_loop_swiglu_bf16_kernel<<<(cfg.moe_intermediate_size + 255) / 256, 256, 0, stream>>>(
-                        d_exp_gate, d_exp_up, d_exp_gate, static_cast<size_t>(cfg.moe_intermediate_size));
-                    linear_proj(1, d_exp_gate, ex.down_proj, d_exp_out);
+                        d_exp_gate, d_exp_up, d_mlp_act, static_cast<size_t>(cfg.moe_intermediate_size));
+                    linear_proj(1, d_mlp_act, ex.down_proj, d_exp_out);
                     glm_loop_moe_accum_row_kernel<<<(H + 255) / 256, 256, 0, stream>>>(d_exp_out, acc_tok, wt, H);
                 }
             }

@@ -251,10 +251,63 @@ public:
     template <typename... Args> bool import_prefix_from_ssd(Args&&...) { return false; }
     template <typename... Args> void forward_ragged_prefill_greedy(Args&&...) {}
     template <typename... Args> void rollback_conv_states_batch(Args&&...) {}
+    using ModelBackend::draft_tokens;
     using ModelBackend::draft_tokens_batch;
     using ModelBackend::forward_batch_decode_sampled;
     using ModelBackend::forward_verify_sampled;
     using ModelBackend::forward_batch_verify_sampled;
+    void draft_tokens(
+        int32_t anchor_tok, int anchor_pos, int k, int32_t* h_out_drafts, int slot_id,
+        const DFlash2SelectParams* sel_params, DraftTokenDist* h_out_q) {
+        (void)anchor_pos;
+        (void)slot_id;
+        (void)sel_params;
+        for (int i = 0; i < k; ++i) {
+            if (h_out_drafts != nullptr) h_out_drafts[i] = anchor_tok;
+            if (h_out_q != nullptr) h_out_q[i] = DraftTokenDist{};
+        }
+    }
+    SpecVerifyResult forward_verify_sampled(
+        const int32_t* h_tokens, int T, int start_pos, float temperature, float top_p,
+        std::mt19937& rng, const ThinkingBudgetTracker* think_tracker,
+        int top_k = 0, const std::vector<std::vector<std::pair<double, int32_t>>>* q_dists = nullptr,
+        float min_p = 0.0f, const DryRepetitionTracker* dry_tracker = nullptr, int slot_id = 0) {
+        (void)q_dists;
+        SpecVerifyResult r{};
+        if (T <= 0) return r;
+        int32_t next_tok = 0;
+        const std::mt19937* const rng_ptr = &rng;
+        forward_batch_decode_sampled(
+            h_tokens, &slot_id, &start_pos, 1,
+            &temperature, &top_p, const_cast<std::mt19937* const*>(&rng_ptr),
+            &think_tracker, &next_tok, &top_k, &min_p, &dry_tracker);
+        r.accepted = 0;
+        r.next_token = next_tok;
+        return r;
+    }
+    void forward_batch_verify_sampled(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+        int B, int L,
+        const float* temps, const float* top_ps, std::mt19937* const* rngs,
+        const ThinkingBudgetTracker* const* think_trackers, SpecVerifyResult* h_out_results,
+        const int* top_ks = nullptr,
+        const std::vector<std::vector<std::pair<double, int32_t>>>* const* q_dists = nullptr,
+        const float* min_ps = nullptr,
+        const DryRepetitionTracker* const* dry_trackers = nullptr) {
+        for (int b = 0; b < B; ++b) {
+            h_out_results[b] = forward_verify_sampled(
+                h_tokens + static_cast<size_t>(b) * L, L, h_positions[b],
+                temps != nullptr ? temps[b] : 0.0f,
+                top_ps != nullptr ? top_ps[b] : 1.0f,
+                *rngs[b],
+                think_trackers != nullptr ? think_trackers[b] : nullptr,
+                top_ks != nullptr ? top_ks[b] : 0,
+                q_dists != nullptr ? q_dists[b] : nullptr,
+                min_ps != nullptr ? min_ps[b] : 0.0f,
+                dry_trackers != nullptr ? dry_trackers[b] : nullptr,
+                h_slots[b]);
+        }
+    }
     template <typename... Args> void draft_tokens_batch(Args&&...) {}
 
 private:
