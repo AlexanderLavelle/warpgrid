@@ -1515,6 +1515,18 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             }
             return dptr;
         };
+        auto read_f2_srow_f16 = [&](const std::string& st_key, uint16_t* dst, size_t count) {
+            const auto& info = st.info(st_key);
+            std::vector<uint8_t> raw(info.nbytes);
+            if (info.nbytes > 0u) st.read_into(st_key, raw.data(), info.nbytes);
+            fitq2::convert_srow_to_f16(info.dtype, raw.data(), raw.size(), dst, count);
+        };
+        auto upload_f2_srow_f16 = [&](const std::string& tname, size_t count) -> const uint16_t* {
+            const auto& rec = require_f2(tname);
+            std::vector<uint16_t> f16(count);
+            read_f2_srow_f16(rec.parts.at("s_row"), f16.data(), count);
+            return reinterpret_cast<const uint16_t*>(upload_vec(f16.data(), f16.size() * sizeof(uint16_t)));
+        };
         auto load_f2_bf16 = [&](const std::string& name) -> __nv_bfloat16* {
             const auto& rec = require_f2(name);
             if (rec.kind != fitq2::Fitq2Kind::Exact) {
@@ -1557,7 +1569,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             if (rec.parts.count("out_signs") > 0u) {
                 out_fp4.fitq_out_signs = reinterpret_cast<const uint32_t*>(upload_f2_part(name, "out_signs"));
             }
-            out_fp4.fitq_srow = reinterpret_cast<const uint16_t*>(upload_f2_part(name, "s_row"));
+            out_fp4.fitq_srow = upload_f2_srow_f16(name, static_cast<size_t>(out_fp4.N));
             if (rec.kind == fitq2::Fitq2Kind::Plain8) {
                 out_fp4.is_fitq_plain8 = true;
                 out_fp4.fitq_u8 = reinterpret_cast<const uint8_t*>(upload_f2_part(name, "u8"));
@@ -1775,7 +1787,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                 desc.gu_centre = gdesc.centre;
                 st.read_into(gm.parts.at("streams"), packed.gu_streams.data() + gu_cur, gn * sizeof(uint32_t));
                 gu_cur += gn;
-                st.read_into(gm.parts.at("s_row"), packed.gu_srow.data() + desc.gu_srow_off, inter2 * sizeof(uint16_t));
+                read_f2_srow_f16(gm.parts.at("s_row"), packed.gu_srow.data() + desc.gu_srow_off, inter2);
                 if (packed.gu_has_out_signs) {
                     st.read_into(gm.parts.at("out_signs"), packed.gu_out_signs.data() + desc.gu_osigns_off, gu_os_w * sizeof(uint32_t));
                 }
@@ -1790,7 +1802,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                 desc.dn_centre = ddesc.centre;
                 st.read_into(dm.parts.at("streams"), packed.dn_streams.data() + dn_cur, dn * sizeof(uint32_t));
                 dn_cur += dn;
-                st.read_into(dm.parts.at("s_row"), packed.dn_srow.data() + desc.dn_srow_off, static_cast<size_t>(D) * sizeof(uint16_t));
+                read_f2_srow_f16(dm.parts.at("s_row"), packed.dn_srow.data() + desc.dn_srow_off, static_cast<size_t>(D));
                 if (packed.dn_has_out_signs) {
                     st.read_into(dm.parts.at("out_signs"), packed.dn_out_signs.data() + desc.dn_osigns_off, dn_os_w * sizeof(uint32_t));
                 }

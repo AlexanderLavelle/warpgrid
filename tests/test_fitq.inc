@@ -1889,4 +1889,38 @@ static void test_fitq2_cuda_helpers_and_tp_slicing() {
             EXPECT_TRUE(std::fabs(w_c1[r * 128u + c] - full_w[r * K + 128u + c]) <= 1e-6f);
         }
     }
+
+    const std::vector<float> test_vals = {0.0f, -0.0f, 1.0f, -2.5f, 0.0005f, 0.123456f, 65504.0f, -123.75f};
+    std::vector<uint8_t> f32_bytes(test_vals.size() * 4u);
+    std::memcpy(f32_bytes.data(), test_vals.data(), f32_bytes.size());
+    std::vector<uint16_t> out_f16(test_vals.size());
+    convert_srow_to_f16("F32", f32_bytes.data(), f32_bytes.size(), out_f16.data(), test_vals.size());
+    for (size_t i = 0; i < test_vals.size(); ++i) {
+        const float rt = f16_to_f32(out_f16[i]);
+        const float tol = std::max(1e-4f, std::fabs(test_vals[i]) * 1e-3f);
+        EXPECT_TRUE(std::fabs(rt - test_vals[i]) <= tol);
+    }
+    std::vector<uint16_t> out_f16_copy(test_vals.size());
+    convert_srow_to_f16("F16", reinterpret_cast<const uint8_t*>(out_f16.data()), out_f16.size() * 2u, out_f16_copy.data(), test_vals.size());
+    EXPECT_TRUE(out_f16 == out_f16_copy);
+    std::vector<uint16_t> bf16_vals(test_vals.size());
+    for (size_t i = 0; i < test_vals.size(); ++i) {
+        uint32_t u = 0u;
+        std::memcpy(&u, &test_vals[i], 4u);
+        bf16_vals[i] = static_cast<uint16_t>(u >> 16u);
+    }
+    std::vector<uint16_t> out_from_bf16(test_vals.size());
+    convert_srow_to_f16("BF16", reinterpret_cast<const uint8_t*>(bf16_vals.data()), bf16_vals.size() * 2u, out_from_bf16.data(), test_vals.size());
+    for (size_t i = 0; i < test_vals.size(); ++i) {
+        const float rt = f16_to_f32(out_from_bf16[i]);
+        const float tol = std::max(1e-3f, std::fabs(test_vals[i]) * 2e-2f);
+        EXPECT_TRUE(std::fabs(rt - test_vals[i]) <= tol);
+    }
+    bool srow_mismatch_threw = false;
+    try {
+        convert_srow_to_f16("F32", f32_bytes.data(), f32_bytes.size() - 4u, out_f16.data(), test_vals.size());
+    } catch (const std::exception&) {
+        srow_mismatch_threw = true;
+    }
+    EXPECT_TRUE(srow_mismatch_threw);
 }

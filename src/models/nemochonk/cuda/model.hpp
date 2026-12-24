@@ -143,6 +143,8 @@ struct NemoChonkBlockWeights {
     uint32_t fitq2_w1_rot_out = 1u;
     uint32_t fitq2_w2_rot_in = 1u;
     uint32_t fitq2_w2_rot_out = 1u;
+    int fitq2_w1_uniform_code = -1;
+    int fitq2_w2_uniform_code = -1;
     cuda_fitq::Fitq2NemoChonkExpertDesc* fitq2_descs = nullptr;
     uint32_t* fitq2_w1_streams = nullptr;
     uint16_t* fitq2_w1_srow = nullptr;
