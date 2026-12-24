@@ -9,6 +9,12 @@ object WarpGridNative {
         fun onToken(piece: String): Boolean
     }
 
+    interface ExternalDrafterCallback {
+        fun draft(contextTokens: IntArray, maxDraftK: Int): IntArray?
+        fun onSync(acceptedTokens: IntArray) {}
+        fun onReset() {}
+    }
+
     external fun nativeInit(): Int
 
     external fun nativeLoadModel(
@@ -50,4 +56,12 @@ object WarpGridNative {
     external fun nativeSetMemoryBudgetOverride(budgetBytes: Long)
     external fun nativeProbeLiteRtNpu(runtimeLibPath: String?, dispatchDir: String?): String
     external fun nativeSetKvSpillDir(dirPath: String?, maxGb: Double)
+
+    external fun nativeSetSpecNgram(enabled: Boolean, draftK: Int): Int
+    external fun nativeGetSpecNgramEnabled(): Boolean
+    external fun nativeGetSpecNgramDraftK(): Int
+    external fun nativeSetExternalDrafter(callback: ExternalDrafterCallback?, draftK: Int): Int
+    external fun nativeClearExternalDrafter(): Int
+    external fun nativeTokenizeDraftText(text: String): IntArray?
+    external fun nativeDetokenizeTokens(tokens: IntArray): String?
 }

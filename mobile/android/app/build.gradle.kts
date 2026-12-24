@@ -67,4 +67,5 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("com.google.ai.edge.litertlm:litertlm-android:0.19.1")
     implementation("com.google.ai.edge.litert:litert-npu-runtime-google-tensor:2.4.1")
+    testImplementation("junit:junit:4.13.2")
 }

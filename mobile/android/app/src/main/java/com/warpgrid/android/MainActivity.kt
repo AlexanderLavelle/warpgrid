@@ -73,6 +73,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var memDetailText: TextView
     private lateinit var backendPillText: TextView
     private lateinit var tpuPillText: TextView
+    private lateinit var specPillText: TextView
 
     private lateinit var lanUrlText: TextView
     private lateinit var apiKeyText: TextView
@@ -90,9 +91,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var slotsBtn1: TextView
     private lateinit var slotsBtn2: TextView
     private lateinit var slotsBtn4: TextView
+    private lateinit var specBtnAuto: TextView
+    private lateinit var specBtnNgram: TextView
+    private lateinit var specBtnOff: TextView
+    private lateinit var drafterHintText: TextView
     private val ctxChipButtons = mutableListOf<Pair<String, TextView>>()
 
     private var backendMode = BackendMode.AUTO
+    private var specMode = SpeculativeDraftMode.AUTO
     private var maxSlots = 2
     private var serverRunning = false
     private var revealApiKey = true
@@ -430,9 +436,21 @@ class MainActivity : AppCompatActivity() {
         }
         pillRow.addView(backendPillText)
         pillRow.addView(tpuPillText)
+        specPillText = TextView(this).apply {
+            text = "Spec: Auto (TPU+N-gram)"
+            textSize = 10.5f
+            setTextColor(cCyan)
+            background = roundedBg(Color.parseColor("#13263B"), 7, Color.parseColor("#2A446B"), 1)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+        }
         memCard.addView(memBar)
         memCard.addView(memDetailText)
         memCard.addView(pillRow)
+        memCard.addView(specPillText)
         root.addView(memCard)
 
         // 4. LAN Endpoint Card
@@ -679,6 +697,55 @@ class MainActivity : AppCompatActivity() {
         cfgCard.addView(slotsRow)
         updateSlotChips()
 
+        cfgCard.addView(TextView(this).apply {
+            text = "Speculative Drafting"
+            textSize = 10.5f
+            setTextColor(cTextSecondary)
+            setPadding(0, 0, 0, dp(4))
+        })
+        val specRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(6) }
+        }
+        fun makeSpecChip(mode: SpeculativeDraftMode, marginEndDp: Int): TextView {
+            return TextView(this).apply {
+                text = mode.label
+                textSize = 10.5f
+                gravity = Gravity.CENTER
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                setPadding(dp(5), dp(6), dp(5), dp(6))
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(marginEndDp)
+                }
+                setOnClickListener {
+                    performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY)
+                    specMode = mode
+                    updateSpecChips()
+                }
+            }
+        }
+        specBtnAuto = makeSpecChip(SpeculativeDraftMode.AUTO, 6)
+        specBtnNgram = makeSpecChip(SpeculativeDraftMode.NGRAM, 6)
+        specBtnOff = makeSpecChip(SpeculativeDraftMode.OFF, 0)
+        specRow.addView(specBtnAuto)
+        specRow.addView(specBtnNgram)
+        specRow.addView(specBtnOff)
+        cfgCard.addView(specRow)
+
+        drafterHintText = TextView(this).apply {
+            textSize = 10.5f
+            setPadding(dp(8), dp(5), dp(8), dp(5))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(10) }
+        }
+        cfgCard.addView(drafterHintText)
+        updateSpecChips()
+
         // Primary Start / Stop CTA button
         primaryCtaBtn = Button(this).apply {
             text = "Start LAN Server (0.0.0.0)"
@@ -745,6 +812,61 @@ class MainActivity : AppCompatActivity() {
         style(slotsBtn1, maxSlots == 1)
         style(slotsBtn2, maxSlots == 2)
         style(slotsBtn4, maxSlots == 4)
+    }
+
+    private fun updateSpecChips() {
+        fun style(tv: TextView, selected: Boolean) {
+            tv.setTextColor(if (selected) Color.parseColor("#04131E") else cTextSecondary)
+            tv.background = roundedBg(
+                if (selected) cEmerald else cInput,
+                8,
+                if (selected) cEmerald else cInputBorder,
+                1
+            )
+        }
+        style(specBtnAuto, specMode == SpeculativeDraftMode.AUTO)
+        style(specBtnNgram, specMode == SpeculativeDraftMode.NGRAM)
+        style(specBtnOff, specMode == SpeculativeDraftMode.OFF)
+        updateDrafterHint()
+    }
+
+    private fun updateDrafterHint() {
+        if (!::drafterHintText.isInitialized) return
+        val isLiteRtTarget = LiteRtLmOpenAiServer.isLiteRtModelPath(selectedModelPath)
+        if (isLiteRtTarget) {
+            drafterHintText.text = "LiteRT-LM target selected (uses native LiteRT MTP when supported)"
+            drafterHintText.setTextColor(cTextSecondary)
+            drafterHintText.background = roundedBg(cInput, 8, cInputBorder, 1)
+            return
+        }
+        val drafterFile = EdgeTpuExternalDrafter.findDrafterModelFile(
+            selectedModelPath,
+            getExternalFilesDir("models")
+        )
+        when (specMode) {
+            SpeculativeDraftMode.AUTO -> {
+                if (drafterFile != null) {
+                    val shortName = EdgeTpuExternalDrafter.formatDrafterShortName(drafterFile)
+                    drafterHintText.text = "TPU Drafter detected: $shortName (+ N-gram k=5 fallback)"
+                    drafterHintText.setTextColor(cEmerald)
+                    drafterHintText.background = roundedBg(Color.parseColor("#0D2B24"), 8, cEmerald, 1)
+                } else {
+                    drafterHintText.text = "No .litertlm drafter in models/ — using N-gram speculation (k=5)"
+                    drafterHintText.setTextColor(cCyan)
+                    drafterHintText.background = roundedBg(Color.parseColor("#13263B"), 8, Color.parseColor("#2A446B"), 1)
+                }
+            }
+            SpeculativeDraftMode.NGRAM -> {
+                drafterHintText.text = "N-gram speculative decoding enabled (k=5, TPU drafter bypassed)"
+                drafterHintText.setTextColor(cCyan)
+                drafterHintText.background = roundedBg(Color.parseColor("#13263B"), 8, Color.parseColor("#2A446B"), 1)
+            }
+            SpeculativeDraftMode.OFF -> {
+                drafterHintText.text = "Speculative decoding disabled (standard target decode)"
+                drafterHintText.setTextColor(cTextMuted)
+                drafterHintText.background = roundedBg(cInput, 8, cInputBorder, 1)
+            }
+        }
     }
 
     private fun formatModelChipLabel(file: File): String {
@@ -834,6 +956,7 @@ class MainActivity : AppCompatActivity() {
                 1
             )
         }
+        updateDrafterHint()
     }
 
     private fun updateContextChips() {
@@ -979,8 +1102,10 @@ class MainActivity : AppCompatActivity() {
             putExtra(WarpGridLanService.EXTRA_PORT, port)
             putExtra(WarpGridLanService.EXTRA_MAX_SEQ, maxSeq)
             putExtra(WarpGridLanService.EXTRA_USE_VULKAN, useVulkan)
-            putExtra(WarpGridLanService.EXTRA_KV_Q8, true)
+            putExtra(WarpGridLanService.EXTRA_KV_Q8, 1)
             putExtra(WarpGridLanService.EXTRA_MAX_SLOTS, maxSlots)
+            putExtra(WarpGridLanService.EXTRA_SPEC_MODE, specMode.extraValue)
+            putExtra(WarpGridLanService.EXTRA_SPEC_DRAFT_K, EdgeTpuExternalDrafter.DEFAULT_NGRAM_DRAFT_K)
         }
         ContextCompat.startForegroundService(this, intent)
         statusBadge.text = "● LOADING"
@@ -1079,6 +1204,16 @@ class MainActivity : AppCompatActivity() {
                 "Backend: $cpuIsa"
             } else {
                 "Backend: $backend"
+            }
+            val activeSpec = WarpGridLanService.activeSpecLabel.get()
+            val nativeSpecMode = met.optString("spec_mode", "")
+            val meanA = met.optDouble("last_spec_mean_a", 0.0)
+            specPillText.text = when {
+                !running -> "Spec: ${specMode.label}"
+                meanA > 0.0 -> String.format(java.util.Locale.US, "Spec: %s (a=%.2f)", activeSpec, meanA)
+                activeSpec.isNotBlank() && activeSpec != "Off" -> "Spec: $activeSpec"
+                nativeSpecMode.isNotBlank() -> "Spec: $nativeSpecMode"
+                else -> "Spec: Off"
             }
         } catch (_: Exception) {
             // Keep prior UI state on transient parse error.

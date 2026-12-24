@@ -612,4 +612,29 @@ Java_com_warpgrid_android_WarpGridNative_nativeTokenizeDraftText(JNIEnv* env,
     return out;
 }
 
+JNIEXPORT jstring JNICALL
+Java_com_warpgrid_android_WarpGridNative_nativeDetokenizeTokens(JNIEnv* env,
+                                                                jobject,
+                                                                jintArray tokens) {
+    if (!env || !tokens) return utf8_to_jstring(env, "");
+    const jsize len = env->GetArrayLength(tokens);
+    if (env->ExceptionCheck() || len <= 0) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return utf8_to_jstring(env, "");
+    }
+    std::vector<int32_t> ids(static_cast<size_t>(len));
+    env->GetIntArrayRegion(tokens, 0, len, reinterpret_cast<jint*>(ids.data()));
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return utf8_to_jstring(env, "");
+    }
+    std::vector<char> buf(std::max<size_t>(4096, static_cast<size_t>(len) * 16));
+    const int n = wg_mobile_detokenize_tokens(
+        ids.data(), static_cast<int32_t>(len), buf.data(), static_cast<int32_t>(buf.size()));
+    if (n <= 0) {
+        return utf8_to_jstring(env, "");
+    }
+    return utf8_to_jstring(env, buf.data());
+}
+
 }  // extern "C"

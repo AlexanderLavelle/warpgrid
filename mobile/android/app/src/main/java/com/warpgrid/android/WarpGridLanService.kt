@@ -36,6 +36,8 @@ class WarpGridLanService : Service() {
         const val EXTRA_KV_Q8 = "kv_q8"
         const val EXTRA_API_KEY = "api_key"
         const val EXTRA_MAX_SLOTS = "max_slots"
+        const val EXTRA_SPEC_MODE = "spec_mode"
+        const val EXTRA_SPEC_DRAFT_K = "spec_draft_k"
 
         private const val CHANNEL_ID = "warpgrid_lan_server"
         private const val NOTIFICATION_ID = 4201
@@ -45,7 +47,9 @@ class WarpGridLanService : Service() {
         val activeLanUrl = AtomicReference("")
         val activeApiKey = AtomicReference("")
         val lastStatusMessage = AtomicReference("Idle")
+        val activeSpecLabel = AtomicReference("Off")
         val activeLiteRtServer = AtomicReference<LiteRtLmOpenAiServer?>(null)
+        val activeExternalDrafter = AtomicReference<EdgeTpuExternalDrafter?>(null)
 
         fun generateBearerToken(): String {
             val bytes = ByteArray(16)
@@ -111,12 +115,25 @@ class WarpGridLanService : Service() {
                 val useVulkan = intent.getBooleanExtra(EXTRA_USE_VULKAN, true)
                 val kvQ8 = intent.getIntExtra(EXTRA_KV_Q8, 1)
                 val maxSlots = intent.getIntExtra(EXTRA_MAX_SLOTS, 1)
+                val specMode = SpeculativeDraftMode.fromExtra(intent.getStringExtra(EXTRA_SPEC_MODE))
+                val specDraftK = intent.getIntExtra(EXTRA_SPEC_DRAFT_K, EdgeTpuExternalDrafter.DEFAULT_NGRAM_DRAFT_K)
                 val rawKey = intent.getStringExtra(EXTRA_API_KEY)?.trim().orEmpty()
                 val apiKey = rawKey.ifEmpty { generateBearerToken() }
 
                 startForegroundWithNotification("Starting WarpGrid LAN server...")
                 worker.execute {
-                    startServerInternal(modelPath, port, maxSeq, threads, useVulkan, kvQ8, apiKey, maxSlots)
+                    startServerInternal(
+                        modelPath,
+                        port,
+                        maxSeq,
+                        threads,
+                        useVulkan,
+                        kvQ8,
+                        apiKey,
+                        maxSlots,
+                        specMode,
+                        specDraftK
+                    )
                 }
                 return START_STICKY
             }
@@ -133,6 +150,10 @@ class WarpGridLanService : Service() {
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
+        } else if (action > 0) {
+            worker.execute {
+                detachExternalDrafter(fallbackToNgramLabel = true)
+            }
         }
     }
 
@@ -145,6 +166,7 @@ class WarpGridLanService : Service() {
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
         Thread {
+            detachExternalDrafter()
             if (WarpGridNative.nativeServerIsRunning()) {
                 WarpGridNative.nativeServerStop()
             }
@@ -169,7 +191,9 @@ class WarpGridLanService : Service() {
         useVulkan: Boolean,
         kvQ8: Int,
         apiKey: String,
-        maxSlots: Int
+        maxSlots: Int,
+        specMode: SpeculativeDraftMode,
+        specDraftK: Int
     ) {
         stopServerInternal()
         if (modelPath.isEmpty()) {
@@ -193,6 +217,7 @@ class WarpGridLanService : Service() {
                 return
             }
             activeLiteRtServer.set(srv)
+            activeSpecLabel.set("LiteRT MTP")
             val boundPort = res.getOrDefault(port)
             val lanIp = resolveLanIpv4()
             val url = "http://$lanIp:$boundPort/v1"
@@ -207,22 +232,34 @@ class WarpGridLanService : Service() {
         WarpGridNative.nativeClearMemoryPressure()
         val spillDir = java.io.File(cacheDir, "kv_spill").apply { mkdirs() }
         WarpGridNative.nativeSetKvSpillDir(spillDir.absolutePath, 4.0)
+        val effNgramK = specDraftK.coerceIn(1, 7)
+        val enableNgram = specMode != SpeculativeDraftMode.OFF
+        WarpGridNative.nativeSetSpecNgram(enableNgram, if (enableNgram) effNgramK else 0)
+        activeSpecLabel.set(if (enableNgram) "N-gram (k=$effNgramK)" else "Off")
         lastStatusMessage.set("Loading model...")
 
         val loadRc = WarpGridNative.nativeLoadModel(modelPath, maxSeq, threads, useVulkan, kvQ8)
         if (loadRc != 0) {
             val err = WarpGridNative.nativeLastError()
             lastStatusMessage.set("Load failed ($loadRc): $err")
+            activeSpecLabel.set("Off")
             releaseLocks()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return
         }
 
+        if (specMode == SpeculativeDraftMode.AUTO) {
+            attachEdgeTpuDrafterIfAvailable(modelPath, effNgramK)
+        } else {
+            WarpGridNative.nativeClearExternalDrafter()
+        }
+
         val startRc = WarpGridNative.nativeServerStart("0.0.0.0", port, apiKey, maxSlots)
         if (startRc != 0) {
             val err = WarpGridNative.nativeLastError()
             lastStatusMessage.set("Server start failed ($startRc): $err")
+            detachExternalDrafter()
             WarpGridNative.nativeUnload()
             releaseLocks()
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -241,9 +278,52 @@ class WarpGridLanService : Service() {
         val url = "http://$lanIp:$boundPort/v1"
         activeLanUrl.set(url)
         activeApiKey.set(apiKey)
-        lastStatusMessage.set("Serving on $url")
+        lastStatusMessage.set("Serving on $url (${activeSpecLabel.get()})")
         registerNsd(boundPort)
         updateNotification("LAN: $url")
+    }
+
+    private fun attachEdgeTpuDrafterIfAvailable(targetModelPath: String, ngramK: Int) {
+        val drafterFile = EdgeTpuExternalDrafter.findDrafterModelFile(
+            targetModelPath,
+            getExternalFilesDir("models")
+        ) ?: return
+
+        lastStatusMessage.set("Loading TPU drafter (${EdgeTpuExternalDrafter.formatDrafterShortName(drafterFile)})...")
+        val drafter = EdgeTpuExternalDrafter(applicationContext, drafterFile.absolutePath)
+        val initRes = drafter.initialize()
+        if (initRes.isFailure) {
+            drafter.close()
+            activeSpecLabel.set("N-gram (k=$ngramK)")
+            return
+        }
+        val tpuDraftK = EdgeTpuExternalDrafter.DEFAULT_TPU_DRAFT_K
+        val regRc = WarpGridNative.nativeSetExternalDrafter(drafter, tpuDraftK)
+        if (regRc != 0) {
+            drafter.close()
+            activeSpecLabel.set("N-gram (k=$ngramK)")
+            return
+        }
+        activeExternalDrafter.getAndSet(drafter)?.close()
+        activeSpecLabel.set("TPU (${drafter.modelDisplayName}) + N-gram")
+    }
+
+    private fun detachExternalDrafter(fallbackToNgramLabel: Boolean = false) {
+        val existing = activeExternalDrafter.getAndSet(null)
+        try {
+            WarpGridNative.nativeClearExternalDrafter()
+        } catch (_: Throwable) {
+        }
+        try {
+            existing?.close()
+        } catch (_: Throwable) {
+        }
+        if (fallbackToNgramLabel && WarpGridNative.nativeGetSpecNgramEnabled()) {
+            val k = WarpGridNative.nativeGetSpecNgramDraftK()
+            activeSpecLabel.set("N-gram (k=$k)")
+        } else if (!fallbackToNgramLabel) {
+            activeSpecLabel.set("Off")
+        }
     }
 
     private fun stopServerInternal(preserveStatus: Boolean = false) {
@@ -252,6 +332,7 @@ class WarpGridLanService : Service() {
         if (WarpGridNative.nativeServerIsRunning()) {
             WarpGridNative.nativeServerStop()
         }
+        detachExternalDrafter()
         if (WarpGridNative.nativeIsLoaded()) {
             WarpGridNative.nativeUnload()
         }
