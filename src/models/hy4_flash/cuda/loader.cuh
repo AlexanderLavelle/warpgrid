@@ -400,10 +400,19 @@ void Hy4FlashModel::allocate_runtime_buffers() {
     d_engram_hashes = static_cast<int32_t*>(gpu_alloc(static_cast<size_t>(T) * cfg.engram_total_heads() * sizeof(int32_t)));
     const size_t n_eg_layers = std::max<size_t>(1u, cfg.engram_layer_ids.size());
     d_engram_hashes_all = static_cast<int32_t*>(gpu_alloc(n_eg_layers * cfg.engram_total_heads() * sizeof(int32_t)));
+    h_pinned_tok_pos = static_cast<int32_t*>(host_pinned_alloc(4u * sizeof(int32_t), nullptr));
+    h_pinned_eg_hashes = static_cast<int32_t*>(host_pinned_alloc(n_eg_layers * cfg.engram_total_heads() * sizeof(int32_t), nullptr));
+    h_pinned_argmax_val = static_cast<float*>(host_pinned_alloc(sizeof(float), nullptr));
+    h_pinned_argmax_idx = static_cast<int32_t*>(host_pinned_alloc(sizeof(int32_t), nullptr));
+    h_pinned_rdma_abort = static_cast<uint32_t*>(host_pinned_alloc(sizeof(uint32_t), nullptr));
+    *h_pinned_rdma_abort = 0u;
     decode_graphs.assign(static_cast<size_t>(max_slots), nullptr);
     decode_graph_warmed.assign(static_cast<size_t>(max_slots), false);
     d_hc_res = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(T) * hc * H * sizeof(__nv_bfloat16)));
     d_hc_post = static_cast<float*>(gpu_alloc(static_cast<size_t>(T) * hc * sizeof(float)));
+    const size_t ihc_partial_blocks = std::max<size_t>(64u, static_cast<size_t>((((hc * H) >> 3) + 31) / 32));
+    d_ihc_partial = static_cast<float*>(gpu_alloc(ihc_partial_blocks * 16u * sizeof(float)));
+    hy4_cuda_check(cudaMemset(d_ihc_partial, 0, ihc_partial_blocks * 16u * sizeof(float)), "ihc_partial_zero");
     d_h = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(T) * H * sizeof(__nv_bfloat16)));
     d_norm = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(T) * H * sizeof(__nv_bfloat16)));
     d_engram_x = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(T) * cfg.engram_total_heads() * cfg.engram_head_dim() * sizeof(__nv_bfloat16)));
@@ -437,8 +446,19 @@ void Hy4FlashModel::allocate_runtime_buffers() {
     d_lat_out = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(T) * cfg.routed_expert_hidden_size * sizeof(__nv_bfloat16)));
     d_exp_act = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(T) * cfg.num_experts_per_tok * cfg.moe_intermediate_size * sizeof(__nv_bfloat16)));
     d_shared_out = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(T) * H * sizeof(__nv_bfloat16)));
-    fp8_deq_elems = static_cast<size_t>(max_local_heads) * std::max(cfg.v_head_dim, qk_dim) * H;
+    fp8_deq_elems = std::max(
+        static_cast<size_t>(max_local_heads) * std::max(cfg.v_head_dim, qk_dim) * H,
+        static_cast<size_t>(max_local_heads) * static_cast<size_t>(T) * 1024u);
     d_fp8_deq = static_cast<__nv_bfloat16*>(gpu_alloc(fp8_deq_elems * sizeof(__nv_bfloat16)));
+    const size_t max_pairs = static_cast<size_t>(T) * cfg.num_experts_per_tok;
+    d_moe_perm_tok = static_cast<int32_t*>(gpu_alloc(max_pairs * sizeof(int32_t)));
+    d_moe_perm_wt = static_cast<float*>(gpu_alloc(max_pairs * sizeof(float)));
+    d_moe_x_grouped = static_cast<__nv_bfloat16*>(gpu_alloc(max_pairs * cfg.routed_expert_hidden_size * sizeof(__nv_bfloat16)));
+    d_moe_gu_scratch = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(T) * 2 * cfg.moe_intermediate_size * sizeof(__nv_bfloat16)));
+    d_moe_act_scratch = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(T) * cfg.moe_intermediate_size * sizeof(__nv_bfloat16)));
+    d_moe_y_grouped = static_cast<__nv_bfloat16*>(gpu_alloc(max_pairs * cfg.routed_expert_hidden_size * sizeof(__nv_bfloat16)));
+    attn_scores_elems = static_cast<size_t>(max_local_heads) * static_cast<size_t>(T) * 1024u;
+    d_attn_scores_f32 = static_cast<float*>(gpu_alloc(attn_scores_elems * sizeof(float)));
 
     d_logits_local = static_cast<float*>(gpu_alloc(static_cast<size_t>(vocab_count_loc) * sizeof(float)));
     d_logits = static_cast<float*>(gpu_alloc(static_cast<size_t>(cfg.vocab_size) * sizeof(float)));

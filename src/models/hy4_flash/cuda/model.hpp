@@ -203,10 +203,17 @@ public:
     int32_t* d_pos = nullptr;
     int32_t* d_engram_hashes = nullptr;
     int32_t* d_engram_hashes_all = nullptr;
+    int32_t* h_pinned_tok_pos = nullptr;
+    int32_t* h_pinned_eg_hashes = nullptr;
+    float* h_pinned_argmax_val = nullptr;
+    int32_t* h_pinned_argmax_idx = nullptr;
+    uint32_t* h_pinned_rdma_abort = nullptr;
+    std::vector<int32_t> h_eg_win_scratch;
     std::vector<cudaGraphExec_t> decode_graphs;
     std::vector<bool> decode_graph_warmed;
     __nv_bfloat16* d_hc_res = nullptr;
     float* d_hc_post = nullptr;
+    float* d_ihc_partial = nullptr;
     __nv_bfloat16* d_h = nullptr;
     __nv_bfloat16* d_norm = nullptr;
     __nv_bfloat16* d_engram_x = nullptr;
@@ -244,6 +251,14 @@ public:
     __nv_bfloat16* d_shared_out = nullptr;
     __nv_bfloat16* d_fp8_deq = nullptr;
     size_t fp8_deq_elems = 0;
+    int32_t* d_moe_perm_tok = nullptr;
+    float* d_moe_perm_wt = nullptr;
+    __nv_bfloat16* d_moe_x_grouped = nullptr;
+    __nv_bfloat16* d_moe_gu_scratch = nullptr;
+    __nv_bfloat16* d_moe_act_scratch = nullptr;
+    __nv_bfloat16* d_moe_y_grouped = nullptr;
+    float* d_attn_scores_f32 = nullptr;
+    size_t attn_scores_elems = 0;
 
     float* d_logits_local = nullptr;
     float* d_logits = nullptr;

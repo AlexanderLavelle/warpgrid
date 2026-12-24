@@ -3647,7 +3647,7 @@ int main(int argc, char** argv) {
             hmodel.tp_size = tp_size;
             hmodel.tp_rank = tp_rank;
             hmodel.tp_master = tp_master;
-            int hy_chunk = max_chunk_explicit ? max_chunk : 512;
+            int hy_chunk = max_chunk_explicit ? max_chunk : 1024;
             hmodel.load(model_dir, max_seq, hy_chunk, max_slots);
             tok.eos_id = hmodel.cfg.eos_token_id;
             tok.end_message_id = hmodel.cfg.eos_token_id;

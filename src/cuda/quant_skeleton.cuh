@@ -4416,16 +4416,22 @@ struct CtInt4Group128Decoder {
     __device__ __forceinline__ static float dot16_pair_bf16(uint2 p2, const __nv_bfloat16* x16) {
         const float4 xa = *reinterpret_cast<const float4*>(x16);
         const float4 xb = *reinterpret_cast<const float4*>(x16 + 8);
-        const __nv_bfloat16* xpa = reinterpret_cast<const __nv_bfloat16*>(&xa);
-        const __nv_bfloat16* xpb = reinterpret_cast<const __nv_bfloat16*>(&xb);
+        const __nv_bfloat162* xpa = reinterpret_cast<const __nv_bfloat162*>(&xa);
+        const __nv_bfloat162* xpb = reinterpret_cast<const __nv_bfloat162*>(&xb);
         float acc = 0.0f;
         #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            acc += static_cast<float>(static_cast<int>((p2.x >> (4 * i)) & 0xFu) - 8) * __bfloat162float(xpa[i]);
+        for (int i = 0; i < 4; ++i) {
+            const float2 xf = __bfloat1622float2(xpa[i]);
+            const float q0 = static_cast<float>(static_cast<int>((p2.x >> (8 * i)) & 0xFu) - 8);
+            const float q1 = static_cast<float>(static_cast<int>((p2.x >> (8 * i + 4)) & 0xFu) - 8);
+            acc = fmaf(q0, xf.x, fmaf(q1, xf.y, acc));
         }
         #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            acc += static_cast<float>(static_cast<int>((p2.y >> (4 * i)) & 0xFu) - 8) * __bfloat162float(xpb[i]);
+        for (int i = 0; i < 4; ++i) {
+            const float2 xf = __bfloat1622float2(xpb[i]);
+            const float q0 = static_cast<float>(static_cast<int>((p2.y >> (8 * i)) & 0xFu) - 8);
+            const float q1 = static_cast<float>(static_cast<int>((p2.y >> (8 * i + 4)) & 0xFu) - 8);
+            acc = fmaf(q0, xf.x, fmaf(q1, xf.y, acc));
         }
         return acc;
     }
@@ -4439,17 +4445,20 @@ struct CtInt4Group128Decoder {
         int group_size,
         int lane) {
         float acc = 0.0f;
+        const bool g128 = (group_size == 128);
         for (int w = lane * 2; w < k_words; w += 64) {
             const int col = w << 3;
-            const float sc = __bfloat162float(s_row[col / group_size]);
+            const int grp = g128 ? (col >> 7) : (col / group_size);
+            const float sc = __bfloat162float(s_row[grp]);
             const uint2 p2 = *reinterpret_cast<const uint2*>(w_row + w);
-            acc += dot16_pair_bf16(p2, s_x + col) * sc;
+            acc = fmaf(dot16_pair_bf16(p2, s_x + col), sc, acc);
         }
+        #pragma unroll
         for (int mask = 16; mask > 0; mask >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, mask);
         return acc;
     }
 
-    /** Computes warp-reduced paired gate and up INT4 group-scaled row dot products sharing one activation vector. */
+    /** Computes warp-reduced paired gate and up INT4 group-scaled row dot products sharing one activation vector in registers. */
     __device__ __forceinline__ static void dot_gate_up_row_warp_bf16(
         const uint32_t* __restrict__ wg_row,
         const uint32_t* __restrict__ wu_row,
@@ -4463,16 +4472,40 @@ struct CtInt4Group128Decoder {
         float& u_out) {
         float g_acc = 0.0f;
         float u_acc = 0.0f;
+        const bool g128 = (group_size == 128);
         for (int w = lane * 2; w < k_words; w += 64) {
             const int col = w << 3;
-            const int grp = col / group_size;
+            const int grp = g128 ? (col >> 7) : (col / group_size);
             const float sc_g = __bfloat162float(sg_row[grp]);
             const float sc_u = __bfloat162float(su_row[grp]);
             const uint2 pg2 = *reinterpret_cast<const uint2*>(wg_row + w);
             const uint2 pu2 = *reinterpret_cast<const uint2*>(wu_row + w);
-            g_acc += dot16_pair_bf16(pg2, s_x + col) * sc_g;
-            u_acc += dot16_pair_bf16(pu2, s_x + col) * sc_u;
+            const float4 xa = *reinterpret_cast<const float4*>(s_x + col);
+            const float4 xb = *reinterpret_cast<const float4*>(s_x + col + 8);
+            const __nv_bfloat162* xpa = reinterpret_cast<const __nv_bfloat162*>(&xa);
+            const __nv_bfloat162* xpb = reinterpret_cast<const __nv_bfloat162*>(&xb);
+            float gs = 0.0f;
+            float us = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 xf = __bfloat1622float2(xpa[i]);
+                gs = fmaf(static_cast<float>(static_cast<int>((pg2.x >> (8 * i)) & 0xFu) - 8), xf.x,
+                     fmaf(static_cast<float>(static_cast<int>((pg2.x >> (8 * i + 4)) & 0xFu) - 8), xf.y, gs));
+                us = fmaf(static_cast<float>(static_cast<int>((pu2.x >> (8 * i)) & 0xFu) - 8), xf.x,
+                     fmaf(static_cast<float>(static_cast<int>((pu2.x >> (8 * i + 4)) & 0xFu) - 8), xf.y, us));
+            }
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 xf = __bfloat1622float2(xpb[i]);
+                gs = fmaf(static_cast<float>(static_cast<int>((pg2.y >> (8 * i)) & 0xFu) - 8), xf.x,
+                     fmaf(static_cast<float>(static_cast<int>((pg2.y >> (8 * i + 4)) & 0xFu) - 8), xf.y, gs));
+                us = fmaf(static_cast<float>(static_cast<int>((pu2.y >> (8 * i)) & 0xFu) - 8), xf.x,
+                     fmaf(static_cast<float>(static_cast<int>((pu2.y >> (8 * i + 4)) & 0xFu) - 8), xf.y, us));
+            }
+            g_acc = fmaf(gs, sc_g, g_acc);
+            u_acc = fmaf(us, sc_u, u_acc);
         }
+        #pragma unroll
         for (int mask = 16; mask > 0; mask >>= 1) {
             g_acc += __shfl_xor_sync(0xFFFFFFFFu, g_acc, mask);
             u_acc += __shfl_xor_sync(0xFFFFFFFFu, u_acc, mask);
