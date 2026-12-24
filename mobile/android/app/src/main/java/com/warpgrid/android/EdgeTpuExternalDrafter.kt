@@ -333,6 +333,14 @@ class EdgeTpuExternalDrafter private constructor(
             return contextTokens.copyOfRange(contextTokens.size - len, contextTokens.size)
         }
 
+        private fun isCloneUnsupportedError(t: Throwable): Boolean {
+            if (t is UnsupportedOperationException) return true
+            val msg = t.message?.lowercase().orEmpty()
+            return msg.contains("unimplemented") ||
+                msg.contains("not implemented") ||
+                msg.contains("unsupported")
+        }
+
         private fun isPrefix(prefix: IntArray, full: IntArray): Boolean {
             if (prefix.size > full.size) return false
             for (i in prefix.indices) {
@@ -404,6 +412,7 @@ class EdgeTpuExternalDrafter private constructor(
     private val lifecycleLock = Any()
     private val sessionLock = Any()
     private val closed = AtomicBoolean(false)
+    private val permanentlyDisabled = AtomicBoolean(false)
     private val activeDraftSession = AtomicReference<DraftSession?>(null)
     private val activeConversation = AtomicReference<Conversation?>(null)
     private var engine: Engine? = null
@@ -431,6 +440,8 @@ class EdgeTpuExternalDrafter private constructor(
         get() = synchronized(lifecycleLock) { circuitBreakerTripCount }
     val isCloneSupported: Boolean
         get() = synchronized(lifecycleLock) { cloneSupported }
+    val isPermanentlyDisabled: Boolean
+        get() = permanentlyDisabled.get()
     val totalAcceptedTokens: Long
         get() = synchronized(lifecycleLock) { acceptedTokenCount }
     val totalDraftedTokens: Long
@@ -439,6 +450,9 @@ class EdgeTpuExternalDrafter private constructor(
     fun initialize(): Result<String> {
         if (closed.get()) {
             return Result.failure(IllegalStateException("EdgeTpuExternalDrafter is closed"))
+        }
+        if (permanentlyDisabled.get()) {
+            return Result.failure(IllegalStateException("EdgeTpuExternalDrafter is permanently disabled"))
         }
         if (draftTextProvider != null || testSessionFactory != null) {
             return Result.success("Test Drafter")
@@ -496,7 +510,7 @@ class EdgeTpuExternalDrafter private constructor(
     }
 
     override fun draft(contextTokens: IntArray, maxDraftK: Int): IntArray {
-        if (closed.get() || maxDraftK <= 0 || contextTokens.isEmpty()) {
+        if (closed.get() || permanentlyDisabled.get() || maxDraftK <= 0 || contextTokens.isEmpty()) {
             return IntArray(0)
         }
         val currentTail = extractContextTail(contextTokens)
@@ -604,7 +618,7 @@ class EdgeTpuExternalDrafter private constructor(
     }
 
     override fun onSync(acceptedTokens: IntArray) {
-        if (closed.get()) return
+        if (closed.get() || permanentlyDisabled.get()) return
         synchronized(lifecycleLock) {
             if (pendingDrafts.isNotEmpty()) {
                 val entry = pendingDrafts.removeLast()
@@ -718,6 +732,9 @@ class EdgeTpuExternalDrafter private constructor(
     }
 
     private fun runStatefulOrFallbackDraft(contextTokens: IntArray, cappedK: Int): SessionDraftResult? {
+        if (permanentlyDisabled.get()) {
+            return null
+        }
         val canUseClone = synchronized(lifecycleLock) { cloneSupported }
         if (canUseClone) {
             val factory = resolveSessionFactory()
@@ -727,7 +744,13 @@ class EdgeTpuExternalDrafter private constructor(
                 if (stateful != null) {
                     return stateful
                 }
+                if (permanentlyDisabled.get()) {
+                    return null
+                }
             }
+        }
+        if (permanentlyDisabled.get()) {
+            return null
         }
         val fallbackStartNs = clockNanos()
         val decodedContext = detokenizeFallbackTail(contextTokens)
@@ -831,14 +854,29 @@ class EdgeTpuExternalDrafter private constructor(
                 activeBase.clone()
             } catch (e: Throwable) {
                 closeBaseSessionLocked()
-                synchronized(lifecycleLock) {
-                    cloneSupported = false
+                if (isCloneUnsupportedError(e)) {
+                    val engineToClose = synchronized(lifecycleLock) {
+                        cloneSupported = false
+                        pendingDrafts.clear()
+                        val eng = engine
+                        engine = null
+                        eng
+                    }
+                    if (engineToClose != null) {
+                        try {
+                            engineToClose.close()
+                        } catch (_: Throwable) {
+                        }
+                    }
+                    if (permanentlyDisabled.compareAndSet(false, true)) {
+                        safeLogWarn(
+                            "Session.clone() unsupported on ${activeBackendLabel.get()} (${e.message}); " +
+                                "permanently disabling EdgeTPU drafter, releasing engine, and handing off to --spec-ngram"
+                        )
+                    }
+                    return@synchronized null
                 }
-                safeLogWarn(
-                    "Session.clone() unsupported on ${activeBackendLabel.get()} (${e.message}); " +
-                        "falling back to stateless Conversation without cancelProcess()"
-                )
-                return@synchronized null
+                throw e
             }
 
             val draftStartNs = clockNanos()

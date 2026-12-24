@@ -600,10 +600,67 @@ class EdgeTpuExternalDrafterTest {
     }
 
     @Test
-    fun statefulSessionFallsBackGracefullyWhenCloneThrowsUnsupported() {
+    fun statefulSessionPermanentlyDisablesWhenCloneThrowsUnimplemented() {
         val createdSessions = mutableListOf<FakeDraftSession>()
         val fallbackCalls = AtomicInteger(0)
-        val seenFallbackContexts = mutableListOf<String>()
+        val factory = object : EdgeTpuExternalDrafter.DraftSessionFactory {
+            override fun createSession(): EdgeTpuExternalDrafter.DraftSession {
+                val session = FakeDraftSession(
+                    id = createdSessions.size + 1,
+                    throwOnClone = {
+                        IllegalStateException(
+                            "Failed to clone session: UNIMPLEMENTED: GetRuntimeConfig not implemented for backend: LiteRT NPU Compiled Model"
+                        )
+                    }
+                ) { _, _, _ ->
+                    EdgeTpuExternalDrafter.LiteRtDraftOutcome("unreachable", timedOut = false)
+                }
+                createdSessions.add(session)
+                return session
+            }
+        }
+
+        val drafter = EdgeTpuExternalDrafter.createForSessionTesting(
+            sessionFactory = factory,
+            fallbackDraftProvider = { _, _ ->
+                fallbackCalls.incrementAndGet()
+                EdgeTpuExternalDrafter.LiteRtDraftOutcome("should_not_run", timedOut = false)
+            },
+            detokenizer = { tokens -> tokens.joinToString(" ") { "t$it" } },
+            tokenizer = { intArrayOf(41, 42, 43) },
+            clockNanos = { 1_000_000_000L }
+        )
+
+        val first = drafter.draft(intArrayOf(1, 2, 3, 4), 3)
+        assertArrayEquals(IntArray(0), first)
+        assertTrue(!drafter.isCloneSupported)
+        assertTrue(drafter.isPermanentlyDisabled)
+        assertEquals(1, createdSessions.size)
+        assertTrue(createdSessions[0].closed)
+        assertEquals(0, fallbackCalls.get())
+
+        val wallStartNs = System.nanoTime()
+        for (step in 1..10) {
+            assertArrayEquals(IntArray(0), drafter.draft(intArrayOf(1, 2, 3, 4, 40 + step), 3))
+        }
+        val wallElapsedMs = (System.nanoTime() - wallStartNs) / 1_000_000.0
+        assertTrue("Expected instant permanent-disable bypass (<1ms), took ${wallElapsedMs}ms", wallElapsedMs < 1.0)
+        assertEquals(1, createdSessions.size)
+        assertEquals(0, fallbackCalls.get())
+
+        drafter.onReset()
+        assertTrue(drafter.isPermanentlyDisabled)
+        assertArrayEquals(IntArray(0), drafter.draft(intArrayOf(9, 8, 7, 6), 3))
+        assertEquals(1, createdSessions.size)
+        assertEquals(0, fallbackCalls.get())
+
+        drafter.close()
+    }
+
+    @Test
+    fun statefulSessionPermanentlyDisablesWhenCloneThrowsUnsupportedOperationException() {
+        val createdSessions = mutableListOf<FakeDraftSession>()
+        val fallbackCalls = AtomicInteger(0)
         val factory = object : EdgeTpuExternalDrafter.DraftSessionFactory {
             override fun createSession(): EdgeTpuExternalDrafter.DraftSession {
                 val session = FakeDraftSession(
@@ -619,29 +676,23 @@ class EdgeTpuExternalDrafterTest {
 
         val drafter = EdgeTpuExternalDrafter.createForSessionTesting(
             sessionFactory = factory,
-            fallbackDraftProvider = { ctx, _ ->
+            fallbackDraftProvider = { _, _ ->
                 fallbackCalls.incrementAndGet()
-                seenFallbackContexts.add(ctx)
-                EdgeTpuExternalDrafter.LiteRtDraftOutcome("fallback_ok", timedOut = false)
+                EdgeTpuExternalDrafter.LiteRtDraftOutcome("should_not_run", timedOut = false)
             },
             detokenizer = { tokens -> tokens.joinToString(" ") { "t$it" } },
             tokenizer = { intArrayOf(41, 42, 43) },
             clockNanos = { 1_000_000_000L }
         )
 
-        val first = drafter.draft(intArrayOf(1, 2, 3, 4), 3)
-        assertArrayEquals(intArrayOf(41, 42, 43), first)
-        assertTrue(!drafter.isCloneSupported)
+        assertArrayEquals(IntArray(0), drafter.draft(intArrayOf(1, 2, 3, 4), 3))
+        assertTrue(drafter.isPermanentlyDisabled)
+        assertEquals(0, fallbackCalls.get())
+        drafter.onReset()
+        assertTrue(drafter.isPermanentlyDisabled)
+        assertArrayEquals(IntArray(0), drafter.draft(intArrayOf(1, 2, 3, 4, 5), 3))
         assertEquals(1, createdSessions.size)
-        assertTrue(createdSessions[0].closed)
-        assertEquals(1, fallbackCalls.get())
-        assertEquals("t1 t2 t3 t4", seenFallbackContexts[0])
-
-        val second = drafter.draft(intArrayOf(1, 2, 3, 4, 41), 3)
-        assertArrayEquals(intArrayOf(41, 42, 43), second)
-        assertEquals(1, createdSessions.size)
-        assertEquals(2, fallbackCalls.get())
-
+        assertEquals(0, fallbackCalls.get())
         drafter.close()
     }
 
