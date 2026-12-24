@@ -4401,6 +4401,87 @@ struct QuantNemoChonkMoE {
     }
 };
 
+/** View over a `compressed-tensors` `pack-quantized` symmetric INT4 weight matrix `[rows, cols]`. */
+struct CtInt4PackedWeightView {
+    const uint32_t* packed = nullptr;
+    const __nv_bfloat16* scale = nullptr;
+    int rows = 0;
+    int cols = 0;
+    int group_size = 128;
+};
+
+/** Reusable warp-cooperative `compressed-tensors` symmetric INT4 group-128 decoder for `quant_skeleton`. */
+struct CtInt4Group128Decoder {
+    /** Computes the unscaled dot product of 16 packed symmetric INT4 weights (`uint2`) against 16 BF16 activations. */
+    __device__ __forceinline__ static float dot16_pair_bf16(uint2 p2, const __nv_bfloat16* x16) {
+        const float4 xa = *reinterpret_cast<const float4*>(x16);
+        const float4 xb = *reinterpret_cast<const float4*>(x16 + 8);
+        const __nv_bfloat16* xpa = reinterpret_cast<const __nv_bfloat16*>(&xa);
+        const __nv_bfloat16* xpb = reinterpret_cast<const __nv_bfloat16*>(&xb);
+        float acc = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            acc += static_cast<float>(static_cast<int>((p2.x >> (4 * i)) & 0xFu) - 8) * __bfloat162float(xpa[i]);
+        }
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            acc += static_cast<float>(static_cast<int>((p2.y >> (4 * i)) & 0xFu) - 8) * __bfloat162float(xpb[i]);
+        }
+        return acc;
+    }
+
+    /** Computes one warp-reduced INT4 group-scaled row dot product against SMEM-resident BF16 activations. */
+    __device__ __forceinline__ static float dot_row_warp_bf16(
+        const uint32_t* __restrict__ w_row,
+        const __nv_bfloat16* __restrict__ s_row,
+        const __nv_bfloat16* __restrict__ s_x,
+        int k_words,
+        int group_size,
+        int lane) {
+        float acc = 0.0f;
+        for (int w = lane * 2; w < k_words; w += 64) {
+            const int col = w << 3;
+            const float sc = __bfloat162float(s_row[col / group_size]);
+            const uint2 p2 = *reinterpret_cast<const uint2*>(w_row + w);
+            acc += dot16_pair_bf16(p2, s_x + col) * sc;
+        }
+        for (int mask = 16; mask > 0; mask >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, mask);
+        return acc;
+    }
+
+    /** Computes warp-reduced paired gate and up INT4 group-scaled row dot products sharing one activation vector. */
+    __device__ __forceinline__ static void dot_gate_up_row_warp_bf16(
+        const uint32_t* __restrict__ wg_row,
+        const uint32_t* __restrict__ wu_row,
+        const __nv_bfloat16* __restrict__ sg_row,
+        const __nv_bfloat16* __restrict__ su_row,
+        const __nv_bfloat16* __restrict__ s_x,
+        int k_words,
+        int group_size,
+        int lane,
+        float& g_out,
+        float& u_out) {
+        float g_acc = 0.0f;
+        float u_acc = 0.0f;
+        for (int w = lane * 2; w < k_words; w += 64) {
+            const int col = w << 3;
+            const int grp = col / group_size;
+            const float sc_g = __bfloat162float(sg_row[grp]);
+            const float sc_u = __bfloat162float(su_row[grp]);
+            const uint2 pg2 = *reinterpret_cast<const uint2*>(wg_row + w);
+            const uint2 pu2 = *reinterpret_cast<const uint2*>(wu_row + w);
+            g_acc += dot16_pair_bf16(pg2, s_x + col) * sc_g;
+            u_acc += dot16_pair_bf16(pu2, s_x + col) * sc_u;
+        }
+        for (int mask = 16; mask > 0; mask >>= 1) {
+            g_acc += __shfl_xor_sync(0xFFFFFFFFu, g_acc, mask);
+            u_acc += __shfl_xor_sync(0xFFFFFFFFu, u_acc, mask);
+        }
+        g_out = g_acc;
+        u_out = u_acc;
+    }
+};
+
 }
 }
 #endif

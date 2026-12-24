@@ -1258,7 +1258,7 @@ public:
     int32_t think_end_id = -1;
     // ChatML: Qwen2/2.5/3/3.5 (<|im_start|>...); DeepSeekR1: R1 / R1-Distill (<｜User｜>/<｜Assistant｜>);
     // Llama3: <|start_header_id|>...<|eot_id|>.
-    enum class ChatTemplate { Inkling, Qwen4, Ergo, ChatML, DeepSeekR1, Llama3, Gemma, Gemma4, MuseGlimmer, Mistral5 };
+    enum class ChatTemplate { Inkling, Qwen4, Ergo, ChatML, DeepSeekR1, Llama3, Gemma, Gemma4, MuseGlimmer, Mistral5, Hy4Flash };
     ChatTemplate chat_template = ChatTemplate::Inkling;
 
     bool is_spm_bpe() const {
@@ -1323,7 +1323,8 @@ public:
         return chat_template == ChatTemplate::Qwen4 || chat_template == ChatTemplate::ChatML ||
                chat_template == ChatTemplate::DeepSeekR1 || chat_template == ChatTemplate::Ergo ||
                (chat_template == ChatTemplate::Gemma && thinking_id >= 0 && thinking_end_id >= 0) ||
-               chat_template == ChatTemplate::Gemma4 || chat_template == ChatTemplate::Mistral5;
+               chat_template == ChatTemplate::Gemma4 || chat_template == ChatTemplate::Mistral5 ||
+               chat_template == ChatTemplate::Hy4Flash;
     }
 
     bool prompt_opens_muse_content(const std::vector<int32_t>& ids) const {
@@ -1381,7 +1382,20 @@ public:
 
     void set_chat_template(ChatTemplate tpl) {
         chat_template = tpl;
-        if (tpl == ChatTemplate::ChatML || tpl == ChatTemplate::DeepSeekR1 || tpl == ChatTemplate::Llama3 ||
+        if (tpl == ChatTemplate::Hy4Flash) {
+            content_text_id = -1;
+            message_model_id = -1;
+            image_token_id = -1;
+            bos_id = -1;
+            bos_text.clear();
+            thinking_id = find_special_or_vocab("<think:opensource>", -1);
+            thinking_end_id = find_special_or_vocab("</think:opensource>", -1);
+            invoke_tool_id = find_special_or_vocab("<tool_call:opensource>", -1);
+            tool_call_end_id = find_special_or_vocab("</tool_call:opensource>", -1);
+            eos_id = find_special_or_vocab("<\xEF\xBD\x9Chy_end:opensource\xEF\xBD\x9C>", eos_id);
+            eos_alt_id = -1;
+            end_message_id = eos_id;
+        } else if (tpl == ChatTemplate::ChatML || tpl == ChatTemplate::DeepSeekR1 || tpl == ChatTemplate::Llama3 ||
             tpl == ChatTemplate::Gemma) {
             auto find_sp = [&](const std::string& s, int32_t fallback) { return find_special_or_vocab(s, fallback); };
             content_text_id = -1;
@@ -2458,6 +2472,94 @@ public:
 
     // Qwen2/2.5/3/3.5 ChatML. think_mode: 0 none, 1 Qwen3 (empty think block when disabled),
     // 2 Qwen3.5 (prompt opens "<think>\n" when enabled).
+    static std::vector<ChatSegment> render_hy4_flash_segments(const json::Value& req) {
+        std::vector<ChatSegment> segs;
+        auto sp = [&](const std::string& s) { if (!s.empty()) segs.push_back({s, true}); };
+        auto lit = [&](const std::string& s) { if (!s.empty()) segs.push_back({s, false}); };
+        const std::string hy_s = "<\xEF\xBD\x9Chy_start:opensource\xEF\xBD\x9C>";
+        const std::string hy_m = "<\xEF\xBD\x9Chy_middle:opensource\xEF\xBD\x9C>";
+        const std::string hy_e = "<\xEF\xBD\x9Chy_end:opensource\xEF\xBD\x9C>";
+        bool enable_thinking = true;
+        if (req.contains("chat_template_kwargs") && req["chat_template_kwargs"].is_object()) {
+            const auto& ctk = req["chat_template_kwargs"];
+            if (ctk.contains("enable_thinking") && ctk["enable_thinking"].is_bool()) {
+                enable_thinking = ctk["enable_thinking"].as_bool(true);
+            }
+        }
+        if (req.contains("reasoning_effort") && req["reasoning_effort"].is_string()) {
+            const std::string re = req["reasoning_effort"].as_str();
+            if (re == "none" || re == "no_think") enable_thinking = false;
+        }
+        const bool has_tools = req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty();
+        const auto& msgs = req["messages"];
+        size_t first = 0;
+        std::string sys;
+        if (!msgs.arr.empty() && msgs.arr[0]["role"].is_string() &&
+            (msgs.arr[0]["role"].as_str() == "system" || msgs.arr[0]["role"].as_str() == "developer")) {
+            sys = chat_extract_text(msgs.arr[0]["content"]);
+            first = 1;
+        }
+        if (!sys.empty() || has_tools) {
+            sp(hy_s);
+            lit("system");
+            sp(hy_m);
+            lit(sys);
+            if (has_tools) {
+                lit(std::string(sys.empty() ? "" : "\n\n") + "# Tools\n");
+                for (const auto& t : req["tools"].arr) lit(json::dump(t) + "\n");
+            }
+            sp(hy_e);
+        }
+        for (size_t mi = first; mi < msgs.arr.size(); ++mi) {
+            const auto& m = msgs.arr[mi];
+            std::string role = m["role"].as_str();
+            if (role == "developer") role = "system";
+            std::string content = m.contains("content") ? chat_extract_text(m["content"]) : "";
+            sp(hy_s);
+            lit(role);
+            sp(hy_m);
+            lit(content);
+            if (role == "assistant" && m.contains("tool_calls") && m["tool_calls"].is_array() && !m["tool_calls"].arr.empty()) {
+                sp("<tool_calls:opensource>");
+                for (const auto& tc : m["tool_calls"].arr) {
+                    const auto& fn = (tc.contains("function") && tc["function"].is_object()) ? tc["function"] : tc;
+                    if (!fn.contains("name") || !fn["name"].is_string()) continue;
+                    sp("<tool_call:opensource>");
+                    lit(fn["name"].as_str());
+                    if (fn.contains("arguments")) {
+                        json::Value args_obj;
+                        if (fn["arguments"].is_object()) {
+                            args_obj = fn["arguments"];
+                        } else if (fn["arguments"].is_string()) {
+                            try {
+                                args_obj = json::parse(fn["arguments"].as_str());
+                            } catch (...) {}
+                        }
+                        if (args_obj.is_object()) {
+                            for (const auto& kv : args_obj.obj) {
+                                sp("<arg_key:opensource>");
+                                lit(kv.first);
+                                sp("</arg_key:opensource>");
+                                sp("<arg_value:opensource>");
+                                lit(kv.second.is_string() ? kv.second.as_str() : json::dump(kv.second));
+                                sp("</arg_value:opensource>");
+                            }
+                        }
+                    }
+                    sp("</tool_call:opensource>");
+                }
+                sp("</tool_calls:opensource>");
+            }
+            sp(hy_e);
+        }
+        sp(hy_s);
+        lit("assistant");
+        sp(hy_m);
+        sp("<think:opensource>");
+        if (!enable_thinking) sp("</think:opensource>");
+        return segs;
+    }
+
     static std::vector<ChatSegment> render_chatml_segments(const json::Value& req, int think_mode) {
         std::vector<ChatSegment> segs;
         auto sp = [&](const std::string& s) { if (!s.empty()) segs.push_back({s, true}); };
@@ -3826,6 +3928,7 @@ public:
             : (chat_template == ChatTemplate::Gemma4) ? render_gemma4_segments(req)
             : (chat_template == ChatTemplate::MuseGlimmer) ? render_muse_glimmer_segments(req)
             : (chat_template == ChatTemplate::Mistral5) ? render_mistral5_chat_segments(req)
+            : (chat_template == ChatTemplate::Hy4Flash) ? render_hy4_flash_segments(req)
             : (chat_template == ChatTemplate::ChatML) ? render_chatml_segments(req, chatml_think_mode)
             : (chat_template == ChatTemplate::DeepSeekR1) ? render_deepseek_r1_segments(req)
             : (chat_template == ChatTemplate::Llama3) ? render_llama3_segments(req)
