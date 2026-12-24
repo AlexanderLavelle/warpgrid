@@ -3647,6 +3647,7 @@ int main(int argc, char** argv) {
             hmodel.tp_size = tp_size;
             hmodel.tp_rank = tp_rank;
             hmodel.tp_master = tp_master;
+            hmodel.draft_k = draft_k;
             int hy_chunk = max_chunk_explicit ? max_chunk : 1024;
             hmodel.load(model_dir, max_seq, hy_chunk, max_slots);
             tok.eos_id = hmodel.cfg.eos_token_id;
@@ -3683,17 +3684,64 @@ int main(int argc, char** argv) {
                 std::vector<int32_t> gen;
                 gen.push_back(next_tok);
                 auto td0 = std::chrono::steady_clock::now();
-                for (int step = 1; step < bench_tokens; ++step) {
-                    next_tok = hmodel.forward_and_greedy(&next_tok, 1, pos, 0);
-                    ++pos;
-                    gen.push_back(next_tok);
+                int spec_steps = 0;
+                int spec_drafted = 0;
+                int spec_accepted = 0;
+                if (hmodel.dfly_active()) {
+                    int32_t drafts[8];
+                    int32_t verify_in[9];
+                    int32_t verify_out[9];
+                    while (static_cast<int>(gen.size()) < bench_tokens && pos < hmodel.max_seq_len) {
+                        const int cur_k = std::min({
+                            hmodel.draft_k, 7,
+                            bench_tokens - static_cast<int>(gen.size()),
+                            hmodel.max_seq_len - pos - 1});
+                        if (cur_k <= 0) {
+                            next_tok = hmodel.forward_and_greedy(&next_tok, 1, pos++, 0);
+                            gen.push_back(next_tok);
+                            break;
+                        }
+                        hmodel.draft_tokens(next_tok, pos, cur_k, drafts, 0);
+                        verify_in[0] = next_tok;
+                        for (int j = 0; j < cur_k; ++j) verify_in[j + 1] = drafts[j];
+                        hmodel.forward_verify_greedy(verify_in, cur_k + 1, pos, verify_out, 0);
+                        int acc = 0;
+                        for (int j = 0; j < cur_k; ++j) {
+                            if (verify_out[j] == drafts[j]) ++acc;
+                            else break;
+                        }
+                        for (int j = 0; j < acc && static_cast<int>(gen.size()) < bench_tokens; ++j) {
+                            gen.push_back(drafts[j]);
+                        }
+                        next_tok = verify_out[acc];
+                        if (static_cast<int>(gen.size()) < bench_tokens) gen.push_back(next_tok);
+                        pos += acc + 1;
+                        ++spec_steps;
+                        spec_drafted += cur_k;
+                        spec_accepted += acc;
+                    }
+                } else {
+                    for (int step = 1; step < bench_tokens; ++step) {
+                        next_tok = hmodel.forward_and_greedy(&next_tok, 1, pos, 0);
+                        ++pos;
+                        gen.push_back(next_tok);
+                    }
                 }
                 auto td1 = std::chrono::steady_clock::now();
                 double ds = std::chrono::duration<double>(td1 - td0).count();
-                fprintf(stderr,
-                        "[hy4_flash bench] prefill=%zu tok in %.2f ms (%.1f tok/s), decode=%d tok in %.3f s (%.2f tok/s)\n",
-                        prompt_ids.size(), ps * 1e3, prompt_ids.size() / std::max(ps, 1e-9),
-                        static_cast<int>(gen.size()), ds, gen.size() / std::max(ds, 1e-9));
+                if (spec_steps > 0) {
+                    fprintf(stderr,
+                            "[hy4_flash bench] prefill=%zu tok in %.2f ms (%.1f tok/s), decode=%d tok in %.3f s (%.2f tok/s), dfly_k=%d accepted=%d/%d (mean_a=%.2f)\n",
+                            prompt_ids.size(), ps * 1e3, prompt_ids.size() / std::max(ps, 1e-9),
+                            static_cast<int>(gen.size()), ds, gen.size() / std::max(ds, 1e-9),
+                            hmodel.draft_k, spec_accepted, spec_drafted,
+                            static_cast<double>(spec_accepted) / static_cast<double>(spec_steps));
+                } else {
+                    fprintf(stderr,
+                            "[hy4_flash bench] prefill=%zu tok in %.2f ms (%.1f tok/s), decode=%d tok in %.3f s (%.2f tok/s)\n",
+                            prompt_ids.size(), ps * 1e3, prompt_ids.size() / std::max(ps, 1e-9),
+                            static_cast<int>(gen.size()), ds, gen.size() / std::max(ds, 1e-9));
+                }
                 hmodel.shutdown_tp_workers();
                 return 0;
             }

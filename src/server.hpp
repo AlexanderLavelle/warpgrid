@@ -1119,7 +1119,11 @@ class OpenAIServer : public HttpServerBase {
 
             // 3. Single active request on slot 0 with DSpark / N-gram enabled -> speculative decode!
             bool skip_batched_spec = false;
-            if (!any_prefilling && active.size() == 1 && (!has_pending || (int)active.size() >= max_slots) && active[0]->slot_id == 0 &&
+            constexpr bool kHasSlottedSoloVerify = requires(ModelT& m) {
+                m.forward_verify_greedy(static_cast<const int32_t*>(nullptr), 0, 0, static_cast<int32_t*>(nullptr), 0);
+            };
+            if (!any_prefilling && active.size() == 1 && (!has_pending || (int)active.size() >= max_slots) &&
+                (active[0]->slot_id == 0 || kHasSlottedSoloVerify) &&
                 !active[0]->grammar_constraining() &&
                 (model_.dflash2_dir.empty() ||
                  (slot_dspark_valid[active[0]->slot_id] && slot_dspark_written[active[0]->slot_id] == active[0]->pos)) &&
@@ -1398,7 +1402,7 @@ class OpenAIServer : public HttpServerBase {
                     sel_p.softcap = model_.cfg.final_logit_softcapping;
                     std::uniform_real_distribution<float> udist(0.0f, 1.0f);
                     for (int j = 0; j < cur_k; ++j) sel_p.u[j] = udist(r->rng);
-                    model_.draft_tokens(r->last_tok, r->pos, cur_k, drafts, 0, &sel_p, h_q_dists);
+                    model_.draft_tokens(r->last_tok, r->pos, cur_k, drafts, r->slot_id, &sel_p, h_q_dists);
                     double draft_ms = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - t_vcap0).count();
                     if (force_verify_k > 0) {
@@ -1413,7 +1417,7 @@ class OpenAIServer : public HttpServerBase {
                         q_ptr = &q_vec;
                     }
                 } else if (is_df2) {
-                    model_.draft_tokens(r->last_tok, r->pos, cur_k, drafts, 0, nullptr, h_q_dists);
+                    model_.draft_tokens(r->last_tok, r->pos, cur_k, drafts, r->slot_id, nullptr, h_q_dists);
                     double draft_ms = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - t_vcap0).count();
                     if (force_verify_k > 0) {
@@ -1454,7 +1458,7 @@ class OpenAIServer : public HttpServerBase {
                             }
                         }
                         if (!drafted_sampled) {
-                            verify_k = try_draft_tokens_compat(model_, r->last_tok, r->pos, cur_k, drafts, 0);
+                            verify_k = try_draft_tokens_compat(model_, r->last_tok, r->pos, cur_k, drafts, r->slot_id);
                         }
                     }
                 }
@@ -1497,7 +1501,11 @@ class OpenAIServer : public HttpServerBase {
                         if (chained) chained_next_b = want_next_b;
                     }
                     if (!chained) {
-                        model_.forward_verify_greedy(verify_in, verify_k + 1, r->pos, verify_out);
+                        if constexpr (requires { model_.forward_verify_greedy(verify_in, verify_k + 1, r->pos, verify_out, r->slot_id); }) {
+                            model_.forward_verify_greedy(verify_in, verify_k + 1, r->pos, verify_out, r->slot_id);
+                        } else {
+                            model_.forward_verify_greedy(verify_in, verify_k + 1, r->pos, verify_out);
+                        }
                     }
                     for (int j = 0; j < verify_k; ++j) {
                         if (verify_out[j] == drafts[j]) ++acc;
@@ -1505,9 +1513,21 @@ class OpenAIServer : public HttpServerBase {
                     }
                     next_tok = verify_out[acc];
                 } else {
-                    auto sr = model_.forward_verify_sampled(
-                        verify_in, verify_k + 1, r->pos, r->temperature, r->top_p, r->rng,
-                        &r->think_tracker, r->top_k, q_ptr, r->min_p, &r->dry_tracker);
+                    auto sr = [&]() {
+                        if constexpr (requires {
+                            model_.forward_verify_sampled(
+                                verify_in, verify_k + 1, r->pos, r->temperature, r->top_p, r->rng,
+                                &r->think_tracker, r->top_k, q_ptr, r->min_p, &r->dry_tracker, r->slot_id);
+                        }) {
+                            return model_.forward_verify_sampled(
+                                verify_in, verify_k + 1, r->pos, r->temperature, r->top_p, r->rng,
+                                &r->think_tracker, r->top_k, q_ptr, r->min_p, &r->dry_tracker, r->slot_id);
+                        } else {
+                            return model_.forward_verify_sampled(
+                                verify_in, verify_k + 1, r->pos, r->temperature, r->top_p, r->rng,
+                                &r->think_tracker, r->top_k, q_ptr, r->min_p, &r->dry_tracker);
+                        }
+                    }();
                     acc = sr.accepted;
                     next_tok = sr.next_token;
                 }
@@ -1522,7 +1542,13 @@ class OpenAIServer : public HttpServerBase {
                     r->elastic_ctrl.observe_spec_round(1, verify_k, acc, emitted, round_ms);
                     r->dyn_k = r->elastic_ctrl.current_solo_k();
                 }
-                if (!chained && emitted < verify_k + 1) model_.rollback_conv_states(emitted);
+                if (!chained && emitted < verify_k + 1) {
+                    if constexpr (requires { model_.rollback_conv_states(emitted, r->slot_id); }) {
+                        model_.rollback_conv_states(emitted, r->slot_id);
+                    } else {
+                        model_.rollback_conv_states(emitted);
+                    }
+                }
                 if (use_inplace_cache && (r->images.empty() || !r->cache_keys.empty())) {
                     slot_inplace_hwm[r->slot_id] = std::max(slot_inplace_hwm[r->slot_id], r->pos + verify_k + 1);
                     slot_inplace_toks[r->slot_id].insert(
@@ -1531,7 +1557,11 @@ class OpenAIServer : public HttpServerBase {
                         verify_in + emitted);
                 }
                 if (!chained) {
-                    model_.commit_dspark_context(emitted, r->pos);
+                    if constexpr (requires { model_.commit_dspark_context(emitted, r->pos, r->slot_id); }) {
+                        model_.commit_dspark_context(emitted, r->pos, r->slot_id);
+                    } else {
+                        model_.commit_dspark_context(emitted, r->pos);
+                    }
                 }
                 if (chained && chained_next_b > 0 && emitted == acc + 1) {
                     r->chain_draft_valid = true;

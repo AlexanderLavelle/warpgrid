@@ -5,6 +5,8 @@
 #include "fitq2_format.hpp"
 #include "model_backend.hpp"
 #include "models/hy4_flash/config.hpp"
+#include "models/hy4_flash/dfly_config.hpp"
+#include "models/hy4_flash/dfly_reference.hpp"
 #include "models/hy4_flash/reference.hpp"
 #include "safetensors.hpp"
 #include <cublas_v2.h>
@@ -151,12 +153,100 @@ struct Hy4FlashLayerWeights {
     std::vector<Hy4FlashExpertWeights> local_experts;
 };
 
+/** Compressed-tensors symmetric INT4 group-128 linear weight for DFly2.1 logit correction. */
+struct Hy4FlashCtInt4Linear {
+    uint32_t* packed = nullptr;
+    __nv_bfloat16* scale = nullptr;
+    int rows = 0;
+    int cols = 0;
+    int group_size = 128;
+
+    bool is_valid() const noexcept { return packed != nullptr && scale != nullptr && rows > 0 && cols > 0; }
+};
+
+/** Weights for one DFly2.1 speculative draft decoder layer. */
+struct Hy4FlashDFlyLayerWeights {
+    int num_heads = 32;
+    int local_heads = 32;
+    int head_start = 0;
+    int target_kv_layer = 25;
+    int target_index_layer = 25;
+
+    __nv_bfloat16* input_layernorm = nullptr;
+    __nv_bfloat16* post_attention_layernorm = nullptr;
+
+    Hy4FlashLinearWeight q_a_proj;
+    __nv_bfloat16* q_a_layernorm = nullptr;
+    Hy4FlashLinearWeight q_b_proj;
+    Hy4FlashLinearWeight kv_a_proj_with_mqa;
+    __nv_bfloat16* kv_a_layernorm = nullptr;
+    __nv_bfloat16* kv_b_proj = nullptr;
+    Hy4FlashLinearWeight linear_gate;
+    Hy4FlashLinearWeight o_proj;
+    __nv_bfloat16* post_proj_norm = nullptr;
+    float* learnable_sink = nullptr;
+
+    Hy4FlashLinearWeight mlp_gate_proj;
+    Hy4FlashLinearWeight mlp_up_proj;
+    Hy4FlashLinearWeight mlp_down_proj;
+};
+
+/** Built-in 5-layer DFly2.1 speculative drafter weights and runtime scratch buffers. */
+struct Hy4FlashDFlyState {
+    bool loaded = false;
+    Hy4FlashDFlyConfig cfg;
+    int max_q = 8;
+    int max_verify_l = 8;
+    int max_reuse_k = 2064;
+
+    std::vector<Hy4FlashDFlyLayerWeights> layers;
+    __nv_bfloat16* final_norm = nullptr;
+    Hy4FlashLinearWeight lm_head;
+
+    __nv_bfloat16* mtp_enorm = nullptr;
+    __nv_bfloat16* mtp_hnorm = nullptr;
+    Hy4FlashLinearWeight mtp_eh_proj;
+    __nv_bfloat16* mtp_gate = nullptr;
+    __nv_bfloat16* mtp_gate1 = nullptr;
+    __nv_bfloat16* mtp_gate2 = nullptr;
+
+    __nv_bfloat16* lc_hidden_norm = nullptr;
+    __nv_bfloat16* lc_embed_norm = nullptr;
+    float* lc_slot_scale = nullptr;
+    Hy4FlashCtInt4Linear lc_gate_proj;
+    Hy4FlashCtInt4Linear lc_up_proj;
+    Hy4FlashCtInt4Linear lc_down_proj;
+    Hy4FlashCtInt4Linear lc_out_proj;
+
+    __nv_bfloat16* conf_proj_w = nullptr;
+    float* conf_proj_b = nullptr;
+
+    int32_t* d_query_tokens = nullptr;
+    __nv_bfloat16* d_h = nullptr;
+    __nv_bfloat16* d_norm = nullptr;
+    __nv_bfloat16* d_comb = nullptr;
+    __nv_bfloat16* d_fused = nullptr;
+    __nv_bfloat16* d_kv_block = nullptr;
+    int32_t* d_reuse_indices = nullptr;
+    __nv_bfloat16* d_lc_act = nullptr;
+    __nv_bfloat16* d_lc_low = nullptr;
+    float* d_logits_local = nullptr;
+    float* d_verify_logits_local = nullptr;
+    float* d_verify_max_vals = nullptr;
+    int32_t* d_verify_argmax = nullptr;
+    float* d_conf_prob = nullptr;
+};
+
 /** Per-sequence KV, IndexPool, and token-history state for one slot. */
 struct Hy4FlashSlotState {
     std::vector<__nv_bfloat16*> kv_cache;
     std::vector<__nv_bfloat16*> idx_token_k_cache;
     std::vector<__nv_bfloat16*> idx_pool_k_cache;
     std::vector<int32_t> token_history;
+    __nv_bfloat16* last_target_hidden = nullptr;
+    std::vector<int32_t*> dfly_target_topk;
+    std::vector<int32_t*> dfly_verify_topk_scratch;
+    std::vector<int> dfly_target_topk_len;
     int seq_len = 0;
 };
 
@@ -213,6 +303,10 @@ public:
     std::vector<bool> decode_graph_warmed;
     __nv_bfloat16* d_hc_res = nullptr;
     float* d_hc_post = nullptr;
+    int32_t* d_moe_uniq_n = nullptr;
+    int32_t* d_moe_uniq_e = nullptr;
+    int32_t* d_moe_uniq_cnt = nullptr;
+    int32_t* d_moe_uniq_tk = nullptr;
     float* d_ihc_partial = nullptr;
     __nv_bfloat16* d_h = nullptr;
     __nv_bfloat16* d_norm = nullptr;
@@ -271,6 +365,11 @@ public:
 
     bool is_fitq2_model = false;
     fitq2::Fitq2Manifest fitq2_manifest;
+    Hy4FlashDFlyState dfly;
+
+    /** Returns true when DFly2.1 speculative drafting is enabled and loaded. */
+    bool dfly_active() const noexcept { return draft_k > 0 && dfly.loaded; }
+    int max_dspark_slots() const override { return dfly_active() ? max_slots : 0; }
 
     Hy4FlashModel() = default;
     ~Hy4FlashModel() override;
@@ -312,7 +411,7 @@ public:
     void set_prefill_tail_remaining(int) {}
     bool spec_seed_history(int, const int32_t*, int) { return false; }
     void spec_seed_history(int, const std::vector<int32_t>&) {}
-    int effective_batch_draft_k(int, int, bool = false) const noexcept { return 0; }
+    int effective_batch_draft_k(int, int, bool = false) const noexcept { return dfly_active() ? draft_k : 0; }
     ElasticDecodePolicy elastic_decode_policy() const {
         return elastic_policy_for(ElasticModelFamily::GenericGguf, false, false);
     }
@@ -324,36 +423,44 @@ public:
     using ModelBackend::draft_tokens;
     using ModelBackend::draft_tokens_batch;
     using ModelBackend::forward_batch_decode_sampled;
+    using ModelBackend::forward_verify_greedy;
     using ModelBackend::forward_verify_sampled;
     using ModelBackend::forward_batch_verify_sampled;
     void draft_tokens(
+        int32_t anchor_tok, int anchor_pos, int k, int32_t* h_out_drafts, int slot_id = 0) override;
+    void draft_tokens(
         int32_t anchor_tok, int anchor_pos, int k, int32_t* h_out_drafts, int slot_id,
-        const DFlash2SelectParams* sel_params, DraftTokenDist* h_out_q) {
-        (void)anchor_pos;
-        (void)slot_id;
-        (void)sel_params;
-        for (int i = 0; i < k; ++i) {
-            if (h_out_drafts != nullptr) h_out_drafts[i] = anchor_tok;
-            if (h_out_q != nullptr) h_out_q[i] = DraftTokenDist{};
-        }
-    }
+        const DFlash2SelectParams* sel_params, DraftTokenDist* h_out_q);
+    void forward_verify_greedy(
+        const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens) override;
+    void forward_verify_greedy(
+        const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens, int slot_id);
+    void rollback_kv_cache(int committed_seq_len, int accepted_idx, int slot_id = 0);
     SpecVerifyResult forward_verify_sampled(
         const int32_t* h_tokens, int T, int start_pos, float temperature, float top_p,
         std::mt19937& rng, const ThinkingBudgetTracker* think_tracker,
         int top_k = 0, const std::vector<std::vector<std::pair<double, int32_t>>>* q_dists = nullptr,
-        float min_p = 0.0f, const DryRepetitionTracker* dry_tracker = nullptr, int slot_id = 0) {
-        (void)q_dists;
-        SpecVerifyResult r{};
-        if (T <= 0) return r;
-        int32_t next_tok = 0;
-        const std::mt19937* const rng_ptr = &rng;
-        forward_batch_decode_sampled(
-            h_tokens, &slot_id, &start_pos, 1,
-            &temperature, &top_p, const_cast<std::mt19937* const*>(&rng_ptr),
-            &think_tracker, &next_tok, &top_k, &min_p, &dry_tracker);
-        r.accepted = 0;
-        r.next_token = next_tok;
-        return r;
+        float min_p = 0.0f, const DryRepetitionTracker* dry_tracker = nullptr, int slot_id = 0);
+    void forward_batch_verify_greedy(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+        int B, int L, int32_t* h_out_tokens) {
+        for (int b = 0; b < B; ++b) {
+            forward_verify_greedy(
+                h_tokens + static_cast<size_t>(b) * L, L, h_positions[b],
+                h_out_tokens + static_cast<size_t>(b) * L, h_slots[b]);
+        }
+    }
+    void forward_batch_verify_ragged_greedy(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+        const int32_t* h_lens, int B, int32_t* h_out_tokens) {
+        int off = 0;
+        for (int b = 0; b < B; ++b) {
+            const int L = h_lens[b];
+            forward_verify_greedy(
+                h_tokens + off, L, h_positions[b],
+                h_out_tokens + off, h_slots[b]);
+            off += L;
+        }
     }
     void forward_batch_verify_sampled(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
@@ -378,7 +485,20 @@ public:
                 h_slots[b]);
         }
     }
-    template <typename... Args> void draft_tokens_batch(Args&&...) {}
+    void draft_tokens_batch(
+        const int32_t* h_anchors, const int32_t* h_positions, const int32_t* h_slots,
+        int B, int k, int32_t* h_out_drafts,
+        const DFlash2SelectParams* sel_params = nullptr,
+        DraftTokenDist* h_out_q = nullptr) {
+        for (int b = 0; b < B; ++b) {
+            draft_tokens(
+                h_anchors[b], h_positions[b], k,
+                h_out_drafts + static_cast<size_t>(b) * k,
+                h_slots[b],
+                sel_params != nullptr ? (sel_params + b) : nullptr,
+                h_out_q != nullptr ? (h_out_q + static_cast<size_t>(b) * k) : nullptr);
+        }
+    }
 
 private:
     void* gpu_alloc(size_t bytes);
@@ -407,17 +527,44 @@ private:
         int row_start = 0,
         int row_count = -1);
     void load_engram_layer(const SafetensorsFile& st, int layer_idx, int engram_idx);
+    Hy4FlashCtInt4Linear upload_ct_int4_linear(
+        const SafetensorsFile& st,
+        const std::string& base_name,
+        int total_rows,
+        int total_cols,
+        int row_start,
+        int local_rows,
+        int col_start,
+        int local_cols,
+        int group_size);
+    void allocate_dfly_buffers();
+    void load_dfly_weights(const std::string& model_path);
 
     void linear_proj(int T, const __nv_bfloat16* x, const Hy4FlashLinearWeight& W, __nv_bfloat16* y);
     void linear_bf16_to_f32(int T, const __nv_bfloat16* x, const __nv_bfloat16* W, float* y, int N, int K);
     void allreduce_bf16(__nv_bfloat16* dev_buf, size_t count);
     void check_rdma_ok() const;
     void lm_head_proj(int T, const __nv_bfloat16* x, float* y_local);
-    void run_forward_chunk(const int32_t* h_tokens, int T, int start_pos, int slot_id, bool need_full_logits, const int32_t* d_pos_ptr = nullptr);
+    void lm_head_proj_all(int T, const __nv_bfloat16* x, float* y_local);
+    void run_forward_chunk(
+        const int32_t* h_tokens, int T, int start_pos, int slot_id,
+        bool need_full_logits, const int32_t* d_pos_ptr = nullptr, bool all_pos_logits = false);
     void run_forward_decode_m1(int32_t tok, int start_pos, int slot_id, bool need_full_logits);
     void execute_reset_cache_local(int slot_id);
     int32_t execute_forward_greedy_local(const int32_t* h_tokens, int T, int start_pos, int slot_id);
     void execute_forward_logits_local(const int32_t* h_tokens, int T, int start_pos, std::vector<float>* h_logits, int slot_id);
+    void execute_draft_tokens_local(
+        int32_t anchor_tok, int anchor_pos, int k, int32_t* h_out_drafts, int slot_id,
+        DraftTokenDist* h_out_q = nullptr);
+    void execute_verify_greedy_local(
+        const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens, int slot_id);
+    SpecVerifyResult execute_verify_sampled_local(
+        const int32_t* h_tokens, int T, int start_pos, float temperature, float top_p,
+        std::mt19937* rng, const ThinkingBudgetTracker* think_tracker,
+        int top_k, const std::vector<std::vector<std::pair<double, int32_t>>>* q_dists,
+        float min_p, const DryRepetitionTracker* dry_tracker, int slot_id,
+        bool force_sampled = false);
+    void execute_rollback_local(int committed_seq_len, int accepted_idx, int slot_id);
     void bcast_tp_cmd(const DsTpStepCmd& cmd, const int32_t* tokens = nullptr, int n_toks = 0);
 };
 

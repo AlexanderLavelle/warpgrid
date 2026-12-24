@@ -411,8 +411,12 @@ void Hy4FlashModel::allocate_runtime_buffers() {
     d_hc_res = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(T) * hc * H * sizeof(__nv_bfloat16)));
     d_hc_post = static_cast<float*>(gpu_alloc(static_cast<size_t>(T) * hc * sizeof(float)));
     const size_t ihc_partial_blocks = std::max<size_t>(64u, static_cast<size_t>((((hc * H) >> 3) + 31) / 32));
-    d_ihc_partial = static_cast<float*>(gpu_alloc(ihc_partial_blocks * 16u * sizeof(float)));
-    hy4_cuda_check(cudaMemset(d_ihc_partial, 0, ihc_partial_blocks * 16u * sizeof(float)), "ihc_partial_zero");
+    d_ihc_partial = static_cast<float*>(gpu_alloc(8u * ihc_partial_blocks * 16u * sizeof(float)));
+    hy4_cuda_check(cudaMemset(d_ihc_partial, 0, 8u * ihc_partial_blocks * 16u * sizeof(float)), "ihc_partial_zero");
+    d_moe_uniq_n = static_cast<int32_t*>(gpu_alloc(sizeof(int32_t)));
+    d_moe_uniq_e = static_cast<int32_t*>(gpu_alloc(256u * sizeof(int32_t)));
+    d_moe_uniq_cnt = static_cast<int32_t*>(gpu_alloc(256u * sizeof(int32_t)));
+    d_moe_uniq_tk = static_cast<int32_t*>(gpu_alloc(256u * 8u * sizeof(int32_t)));
     d_h = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(T) * H * sizeof(__nv_bfloat16)));
     d_norm = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(T) * H * sizeof(__nv_bfloat16)));
     d_engram_x = static_cast<__nv_bfloat16*>(gpu_alloc(static_cast<size_t>(T) * cfg.engram_total_heads() * cfg.engram_head_dim() * sizeof(__nv_bfloat16)));
@@ -644,6 +648,18 @@ void Hy4FlashModel::load(const std::string& model_path, int max_seq, int max_chu
     }
     max_seq_len = max_seq;
     max_chunk = std::max(1, max_chunk_in);
+    if (draft_k > 0) {
+        dfly.cfg = Hy4FlashDFlyConfig::load(model_path, cfg);
+        if (dfly.cfg.enabled()) {
+            const int max_k = dfly.cfg.max_speculative_tokens();
+            if (draft_k > max_k) draft_k = max_k;
+            const int min_spec_rows = std::max(dfly.cfg.query_width(draft_k), draft_k + 1);
+            max_chunk = std::max(max_chunk, min_spec_rows);
+        } else {
+            fprintf(stderr, "[hy4_flash rank=%d] checkpoint has no DFly2.1 config; disabling --draft-k\n", tp_rank);
+            draft_k = 0;
+        }
+    }
     max_batch_tokens = max_chunk;
     max_slots = std::max(1, n_slots);
     num_kv_blocks = max_slots * ((max_seq_len + kKvBlockSize - 1) / kKvBlockSize);
@@ -665,6 +681,11 @@ void Hy4FlashModel::load(const std::string& model_path, int max_seq, int max_chu
 
     allocate_runtime_buffers();
     load_weights(model_path);
+
+    if (draft_k > 0 && dfly.cfg.enabled()) {
+        allocate_dfly_buffers();
+        load_dfly_weights(model_path);
+    }
 
     if (tp_size > 1) {
         (void)tp_comm.ctrl.allreduce_and_u8(1u, tp_rank);
