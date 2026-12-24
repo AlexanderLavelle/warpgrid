@@ -202,10 +202,10 @@ class EdgeTpuExternalDrafter private constructor(
     companion object {
         private const val TAG = "WarpGridTpuDrafter"
         const val DEFAULT_NGRAM_DRAFT_K = 5
-        const val DEFAULT_TPU_DRAFT_K = 4
-        const val DEFAULT_TIMEOUT_MS = 400L
+        const val DEFAULT_TPU_DRAFT_K = 6
+        const val DEFAULT_TIMEOUT_MS = 700L
         const val DEFAULT_MAX_NUM_TOKENS = 4096
-        const val DEFAULT_MAX_DRAFT_LATENCY_MS = 350L
+        const val DEFAULT_MAX_DRAFT_LATENCY_MS = 600L
         const val DEFAULT_MAX_CONSECUTIVE_ZERO_ACCEPTED = 3
         const val DEFAULT_CIRCUIT_BREAKER_COOLDOWN_STEPS = 64
         private const val CONTEXT_HEADROOM_TOKENS = 64

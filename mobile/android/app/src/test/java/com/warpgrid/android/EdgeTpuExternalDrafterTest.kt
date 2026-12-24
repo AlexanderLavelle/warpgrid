@@ -843,8 +843,9 @@ class EdgeTpuExternalDrafterTest {
 
     @Test
     fun defaultLatencyBudgetAndTimeoutMatchTensorG6Headroom() {
-        assertEquals(350L, EdgeTpuExternalDrafter.DEFAULT_MAX_DRAFT_LATENCY_MS)
-        assertEquals(400L, EdgeTpuExternalDrafter.DEFAULT_TIMEOUT_MS)
+        assertEquals(6, EdgeTpuExternalDrafter.DEFAULT_TPU_DRAFT_K)
+        assertEquals(600L, EdgeTpuExternalDrafter.DEFAULT_MAX_DRAFT_LATENCY_MS)
+        assertEquals(700L, EdgeTpuExternalDrafter.DEFAULT_TIMEOUT_MS)
     }
 
     @Test
