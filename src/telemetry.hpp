@@ -947,6 +947,12 @@ public:
         ++requests_pending_;
     }
 
+    void on_requeue() {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (requests_active_ > 0) --requests_active_;
+        ++requests_pending_;
+    }
+
     void on_dequeue() {
         std::lock_guard<std::mutex> lk(mu_);
         if (requests_pending_ > 0) --requests_pending_;

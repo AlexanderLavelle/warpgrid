@@ -237,7 +237,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                             std::lock_guard<std::mutex> lk(sched_mu_);
                             pending_.push_front(std::move(victim));
                         }
-                        metrics_.on_enqueue();
+                        metrics_.on_requeue();
                         blk = prefix_cache.alloc_block();
                     }
                 }
@@ -904,7 +904,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                             std::lock_guard<std::mutex> lk(sched_mu_);
                             pending_.push_back(std::move(deferred));
                         }
-                        metrics_.on_enqueue();
+                        metrics_.on_requeue();
                         pool_blocked_admission = true;
                         break;
                     }
