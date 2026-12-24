@@ -339,6 +339,117 @@ struct QuantLinearTile16 {
         }
     }
 
+    static inline void gemv_splitk2_rot128(
+        device const float* xm,
+        device const uint* streams,
+        device const half* s_row,
+        device const uint* out_signs,
+        device bfloat* y_bf,
+        device float* y_f32,
+        uint N,
+        uint K,
+        float unit,
+        float centre,
+        uint has_out_signs,
+        uint out_fp32,
+        uint blk128,
+        uint sg_id,
+        uint lane,
+        threadgroup float* s_part)
+    {
+        uint nt_n = N >> 4u;
+        uint nt_k = K >> 4u;
+        uint tile_local = sg_id & 7u;
+        uint k_split = sg_id >> 3u;
+        uint ti = (blk128 << 3u) + tile_local;
+        uint half_k = (nt_k + 1u) >> 1u;
+        uint t0 = k_split * half_k;
+        uint t1 = min(t0 + half_k, nt_k);
+        float acc = gemv_tile16_acc_range_ti(xm, streams, ti, nt_n, nt_k, t0, t1, centre, lane);
+        if ((lane & 1u) == 0u) {
+            uint lr = lane >> 1u;
+            s_part[(k_split << 7u) + (tile_local << 4u) + lr] = acc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_id == 0u) {
+            uint local_off = lane << 2u;
+            uint n0 = (blk128 << 7u) + local_off;
+            float v0 = (s_part[local_off + 0u] + s_part[128u + local_off + 0u]) * unit * float(s_row[n0 + 0u]);
+            float v1 = (s_part[local_off + 1u] + s_part[128u + local_off + 1u]) * unit * float(s_row[n0 + 1u]);
+            float v2 = (s_part[local_off + 2u] + s_part[128u + local_off + 2u]) * unit * float(s_row[n0 + 2u]);
+            float v3 = (s_part[local_off + 3u] + s_part[128u + local_off + 3u]) * unit * float(s_row[n0 + 3u]);
+            qs_fwht128_f4(v0, v1, v2, v3, lane);
+            float4 outv = float4(v0, v1, v2, v3);
+            if (has_out_signs != 0u) {
+                outv = qs_apply_sign4(outv, out_signs, n0);
+            }
+            if (out_fp32 != 0u) {
+                *reinterpret_cast<device float4*>(y_f32 + n0) = outv;
+            } else {
+                *reinterpret_cast<device bfloat4*>(y_bf + n0) = bfloat4(outv);
+            }
+        }
+    }
+
+    static inline void gemv_tile16_splitk16(
+        device const float* xm,
+        device const uint* base_streams,
+        device const half* s_row,
+        device float* y_tilde,
+        uint ti,
+        uint nt_k,
+        float unit,
+        float centre,
+        uint sg_id,
+        uint lane,
+        threadgroup float* s_part,
+        uint nt_n = 0u)
+    {
+        uint chunk = (nt_k + 15u) >> 4u;
+        uint t0 = sg_id * chunk;
+        uint t1 = min(t0 + chunk, nt_k);
+        float acc = gemv_tile16_acc_range_ti(xm, base_streams, ti, nt_n, nt_k, t0, t1, centre, lane);
+        if ((lane & 1u) == 0u) {
+            s_part[(sg_id << 4u) + (lane >> 1u)] = acc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_id == 0u && lane < 16u) {
+            float sum = 0.0f;
+            for (uint s = 0u; s < 16u; ++s) sum += s_part[(s << 4u) + lane];
+            uint row = (ti << 4u) + lane;
+            y_tilde[row] = sum * unit * float(s_row[row]);
+        }
+    }
+
+    static inline void dequant_tile16_half(
+        device const uint* streams,
+        device half* w_half,
+        uint ti,
+        uint local_ti,
+        uint tj,
+        uint nt_n,
+        uint nt_k,
+        uint K,
+        float centre,
+        uint lane)
+    {
+        ulong tile_idx = InputMajor ? (ulong(tj) * ulong(nt_n) + ulong(ti)) : (ulong(ti) * ulong(nt_k) + ulong(tj));
+        device const uint* tw = streams + tile_idx * ulong(TileDecoder::kTileWords);
+        typename TileDecoder::LaneCtx ctx = TileDecoder::make_ctx(lane);
+        typename TileDecoder::Regs regs;
+        TileDecoder::load_regs(tw, lane, regs);
+        uint r0, r1;
+        TileDecoder::decode_pair(regs, ctx, r0, r1);
+        uint lr = lane >> 1u;
+        uint kc = (lane & 1u) << 3u;
+        half4 c4 = half4(half(centre));
+        half4 h0 = half4(as_type<uchar4>(r0)) - c4;
+        half4 h1 = half4(as_type<uchar4>(r1)) - c4;
+        ulong dst_off = ulong((local_ti << 4u) + lr) * ulong(K) + ulong((tj << 4u) + kc);
+        *reinterpret_cast<device half4*>(w_half + dst_off) = h0;
+        *reinterpret_cast<device half4*>(w_half + dst_off + 4u) = h1;
+    }
+
     static inline void gemm_mpp_f32(
         device const float* x_rot,
         device const uint* streams,
@@ -2606,7 +2717,11 @@ struct Fitq2TrellisDecoder {
 
     static inline void load_regs(device const uint* tw, uint lane, thread Regs& r) {
         r.w0 = (kTileWords >= 32u || lane < kTileWords) ? tw[lane] : 0u;
-        r.w1 = (kTileWords > 32u && (lane + 32u) < kTileWords) ? tw[lane + 32u] : 0u;
+        if (kTileWords == 48u && kCoarseWords == 16u && kFineBits == 4u) {
+            r.w1 = (lane >= 16u) ? tw[16u + lane] : 0u;
+        } else {
+            r.w1 = (kTileWords > 32u && (lane + 32u) < kTileWords) ? tw[lane + 32u] : 0u;
+        }
     }
 
     static inline uint get_word(thread const Regs& r, uint idx) {
@@ -2704,7 +2819,9 @@ struct Fitq2TrellisDecoder {
                 ? (((u1 >> 7u) & 0x01010101u) | ((u2 >> 5u) & 0x06060606u))
                 : ((u0 >> 3u) & 0x07070707u);
         } else {
-            uint fw = get_word(r, uint(c.fw_idx));
+            uint fw = (kTileWords == 48u && kCoarseWords == 16u)
+                ? ((uint(c.lane) < 16u) ? simd_shuffle_xor(r.w0, ushort(16u)) : r.w1)
+                : get_word(r, uint(c.fw_idx));
             fv0 = fw & 0x0F0F0F0Fu;
             fv1 = (fw >> 4u) & 0x0F0F0F0Fu;
         }
@@ -2769,6 +2886,108 @@ struct Fitq2DynamicTrellisDecoder {
     {
         (void)tile_base;
         return gemv_tile16_acc_ti_dyn(xm, base_streams, 0u, 1u, nt_k, code_idx, centre, lane);
+    }
+
+    static inline float gemv_tile16_acc_range_ti_5code(
+        device const float* xm,
+        device const uint* base_streams,
+        uint ti,
+        uint nt_n,
+        uint nt_k,
+        uint t0,
+        uint t1,
+        uint code_idx,
+        float centre,
+        uint lane)
+    {
+        switch (code_idx) {
+            case 6u:  return QuantLinearTile16<Fitq2TrellisDecoder<6u>, true>::gemv_tile16_acc_range_ti(xm, base_streams, ti, nt_n, nt_k, t0, t1, centre, lane);
+            case 9u:  return QuantLinearTile16<Fitq2TrellisDecoder<9u>, true>::gemv_tile16_acc_range_ti(xm, base_streams, ti, nt_n, nt_k, t0, t1, centre, lane);
+            case 5u:  return QuantLinearTile16<Fitq2TrellisDecoder<5u>, true>::gemv_tile16_acc_range_ti(xm, base_streams, ti, nt_n, nt_k, t0, t1, centre, lane);
+            case 10u: return QuantLinearTile16<Fitq2TrellisDecoder<10u>, true>::gemv_tile16_acc_range_ti(xm, base_streams, ti, nt_n, nt_k, t0, t1, centre, lane);
+            default:  return QuantLinearTile16<Fitq2TrellisDecoder<2u>, true>::gemv_tile16_acc_range_ti(xm, base_streams, ti, nt_n, nt_k, t0, t1, centre, lane);
+        }
+    }
+
+    static inline void decode_pair_tile_5code(
+        device const uint* streams,
+        ulong tile_idx,
+        uint code_idx,
+        uint lane,
+        thread uint& r0,
+        thread uint& r1)
+    {
+        switch (code_idx) {
+            case 6u:  decode_pair_tile_impl<6u>(streams, tile_idx, lane, r0, r1); break;
+            case 9u:  decode_pair_tile_impl<9u>(streams, tile_idx, lane, r0, r1); break;
+            case 5u:  decode_pair_tile_impl<5u>(streams, tile_idx, lane, r0, r1); break;
+            case 10u: decode_pair_tile_impl<10u>(streams, tile_idx, lane, r0, r1); break;
+            default:  decode_pair_tile_impl<2u>(streams, tile_idx, lane, r0, r1); break;
+        }
+    }
+
+    static inline float gemv_tile16_acc_range_ti_qwen4(
+        device const float* xm,
+        device const uint* base_streams,
+        uint ti,
+        uint nt_n,
+        uint nt_k,
+        uint t0,
+        uint t1,
+        uint code_idx,
+        float centre,
+        uint lane)
+    {
+        switch (code_idx) {
+            case 6u:  return QuantLinearTile16<Fitq2TrellisDecoder<6u>, true>::gemv_tile16_acc_range_ti(xm, base_streams, ti, nt_n, nt_k, t0, t1, centre, lane);
+            case 9u:  return QuantLinearTile16<Fitq2TrellisDecoder<9u>, true>::gemv_tile16_acc_range_ti(xm, base_streams, ti, nt_n, nt_k, t0, t1, centre, lane);
+            case 5u:  return QuantLinearTile16<Fitq2TrellisDecoder<5u>, true>::gemv_tile16_acc_range_ti(xm, base_streams, ti, nt_n, nt_k, t0, t1, centre, lane);
+            case 10u: return QuantLinearTile16<Fitq2TrellisDecoder<10u>, true>::gemv_tile16_acc_range_ti(xm, base_streams, ti, nt_n, nt_k, t0, t1, centre, lane);
+            case 2u:  return QuantLinearTile16<Fitq2TrellisDecoder<2u>, true>::gemv_tile16_acc_range_ti(xm, base_streams, ti, nt_n, nt_k, t0, t1, centre, lane);
+            default:  return gemv_tile16_acc_range_ti_dyn(xm, base_streams, ti, nt_n, nt_k, t0, t1, code_idx, centre, lane);
+        }
+    }
+
+    template <uint CodeIdx>
+    static inline void decode_pair_tile_impl(
+        device const uint* streams,
+        ulong tile_idx,
+        uint lane,
+        thread uint& r0,
+        thread uint& r1)
+    {
+        device const uint* tw = streams + tile_idx * ulong(Fitq2TrellisDecoder<CodeIdx>::kTileWords);
+        typename Fitq2TrellisDecoder<CodeIdx>::LaneCtx ctx = Fitq2TrellisDecoder<CodeIdx>::make_ctx(lane);
+        typename Fitq2TrellisDecoder<CodeIdx>::Regs regs;
+        Fitq2TrellisDecoder<CodeIdx>::load_regs(tw, lane, regs);
+        Fitq2TrellisDecoder<CodeIdx>::decode_pair(regs, ctx, r0, r1);
+    }
+
+    static inline void decode_pair_tile_dyn(
+        device const uint* streams,
+        ulong tile_idx,
+        uint code_idx,
+        uint lane,
+        thread uint& r0,
+        thread uint& r1)
+    {
+        switch (code_idx) {
+            case 0u:  decode_pair_tile_impl<0u>(streams, tile_idx, lane, r0, r1); break;
+            case 1u:  decode_pair_tile_impl<1u>(streams, tile_idx, lane, r0, r1); break;
+            case 2u:  decode_pair_tile_impl<2u>(streams, tile_idx, lane, r0, r1); break;
+            case 3u:  decode_pair_tile_impl<3u>(streams, tile_idx, lane, r0, r1); break;
+            case 4u:  decode_pair_tile_impl<4u>(streams, tile_idx, lane, r0, r1); break;
+            case 5u:  decode_pair_tile_impl<5u>(streams, tile_idx, lane, r0, r1); break;
+            case 6u:  decode_pair_tile_impl<6u>(streams, tile_idx, lane, r0, r1); break;
+            case 7u:  decode_pair_tile_impl<7u>(streams, tile_idx, lane, r0, r1); break;
+            case 8u:  decode_pair_tile_impl<8u>(streams, tile_idx, lane, r0, r1); break;
+            case 9u:  decode_pair_tile_impl<9u>(streams, tile_idx, lane, r0, r1); break;
+            case 10u: decode_pair_tile_impl<10u>(streams, tile_idx, lane, r0, r1); break;
+            case 11u: decode_pair_tile_impl<11u>(streams, tile_idx, lane, r0, r1); break;
+            case 12u: decode_pair_tile_impl<12u>(streams, tile_idx, lane, r0, r1); break;
+            case 13u: decode_pair_tile_impl<13u>(streams, tile_idx, lane, r0, r1); break;
+            default:  decode_pair_tile_impl<14u>(streams, tile_idx, lane, r0, r1); break;
+        }
     }
 };
 
