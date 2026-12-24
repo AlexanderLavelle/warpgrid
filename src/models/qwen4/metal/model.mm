@@ -2219,9 +2219,9 @@ struct Qwen4Model::Impl {
                             continue;
                         }
                         if (lw.ple.fitq2_mode) {
-                            fitq2_archive.dequant_int8row_rows_to_bf16(
+                            fitq2_archive.read_ple_rows_to_bf16(
                                 lw.ple.fitq_shard_names[static_cast<size_t>(loc.shard)],
-                                &loc.local_row, 1u, out_row);
+                                &loc.local_row, 1u, out_row, lw.ple.ngram_weight_scale);
                         } else {
                             qwen4_fitq_dequant_int8row_rows_to_bf16(
                                 fitq_file, lw.ple.fitq_shard_names[static_cast<size_t>(loc.shard)],
@@ -2311,9 +2311,9 @@ struct Qwen4Model::Impl {
                                 continue;
                             }
                             if (lw.ple.fitq2_mode) {
-                                fitq2_archive.dequant_int8row_rows_to_bf16(
+                                fitq2_archive.read_ple_rows_to_bf16(
                                     lw.ple.fitq_shard_names[static_cast<size_t>(loc.shard)],
-                                    &loc.local_row, 1u, out_row);
+                                    &loc.local_row, 1u, out_row, lw.ple.ngram_weight_scale);
                             } else {
                                 qwen4_fitq_dequant_int8row_rows_to_bf16(
                                     fitq_file, lw.ple.fitq_shard_names[static_cast<size_t>(loc.shard)],
@@ -6341,6 +6341,11 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                     lw.ple.norm_query = load_fitq2_exact(pp + ".norm_query.weight");
 
                     std::string ep = pp + ".ple_embedding";
+                    if (ar.has(ep + ".ngram_embedding.weight_scale")) {
+                        std::vector<float> ws;
+                        ar.read_exact_as_f32(ep + ".ngram_embedding.weight_scale", ws);
+                        if (!ws.empty()) lw.ple.ngram_weight_scale = ws[0];
+                    }
                     ar.read_exact_as_i64(ep + ".layer_multipliers", lw.ple.h_multipliers);
                     ar.read_exact_as_i64(ep + ".ngram_heads_vocab_sizes", lw.ple.h_head_vocab_sizes);
                     ar.read_exact_as_i64(ep + ".ngram_heads_offsets", lw.ple.h_head_offsets);

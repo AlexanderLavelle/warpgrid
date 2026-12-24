@@ -17957,6 +17957,7 @@ int main(int argc, char** argv) {
     run_test("test_fitq2_store_multishard_and_expert_packing", test_fitq2_store_multishard_and_expert_packing);
     run_test("test_fitq2_cuda_helpers_and_tp_slicing", test_fitq2_cuda_helpers_and_tp_slicing);
     run_test("test_fitq2_store_srow_f32_and_bf16_conversion", test_fitq2_store_srow_f32_and_bf16_conversion);
+    run_test("test_fitq2_split_expert_packing_and_fp8_ple", test_fitq2_split_expert_packing_and_fp8_ple);
     run_test("glm_loop_config_defaults_and_layout", test_glm_loop_config_defaults_and_layout);
     run_test("glm_loop_config_validation_errors", test_glm_loop_config_validation_errors);
     run_test("glm_loop_config_parse_real_glm54_json", test_glm_loop_config_parse_real_glm54_json);

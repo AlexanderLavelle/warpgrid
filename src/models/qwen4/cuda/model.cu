@@ -1,5 +1,6 @@
 #include "telemetry.hpp"
 #include "cold_moe_cache.hpp"
+#include "fitq2_loader.hpp"
 #include "models/qwen4/cuda/model.hpp"
 #include "runtime_profile.hpp"
 #include "memory_budget.hpp"
@@ -945,7 +946,7 @@ void Qwen4Model::run_ple_ngram_lookup_single(const Qwen4PLEWeights& ple, const i
         throw std::invalid_argument("run_ple_ngram_lookup_single: slot_id out of bounds");
     }
     auto& hist = h_ple_tok_hist[slot_id];
-    if (ple.fitq2_mode) {
+    if (ple.fitq2_mode && ple.fitq2_bf16_shards) {
         auto get_hist = [&](int idx) -> int64_t {
             if (idx < 2) return hist[idx];
             return (int64_t)h_tokens[idx - 2];
@@ -1086,7 +1087,7 @@ void Qwen4Model::run_ple_ngram_lookup_batch(const Qwen4PLEWeights& ple, const in
             d_ple_emb, stream);
         return;
     }
-    if (ple.fitq2_mode) {
+    if (ple.fitq2_mode && ple.fitq2_bf16_shards) {
         for (int b = 0; b < B; ++b) {
             int sid = h_slots[b];
             if (sid < 0 || sid >= (int)h_ple_tok_hist.size()) {
@@ -1642,6 +1643,23 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                 lw.ple.norm_key = load_f2_bf16(pp + ".norm_key.weight");
                 lw.ple.norm_query = load_f2_bf16(pp + ".norm_query.weight");
                 std::string ep = pp + ".ple_embedding";
+                if (f2m.tensors.find(ep + ".ngram_embedding.weight_scale") != f2m.tensors.end()) {
+                    const auto& wrec = require_f2(ep + ".ngram_embedding.weight_scale");
+                    const std::string& wkey = wrec.parts.at("data");
+                    const auto& winfo = st.info(wkey);
+                    if (winfo.dtype == "F32" && winfo.nbytes == 4u) {
+                        st.read_into(wkey, &lw.ple.ngram_weight_scale, sizeof(float));
+                    } else if (winfo.dtype == "BF16" && winfo.nbytes == 2u) {
+                        uint16_t raw_bf = 0u;
+                        st.read_into(wkey, &raw_bf, sizeof(uint16_t));
+                        uint32_t bits = static_cast<uint32_t>(raw_bf) << 16u;
+                        std::memcpy(&lw.ple.ngram_weight_scale, &bits, sizeof(float));
+                    } else if (winfo.dtype == "F16" && winfo.nbytes == 2u) {
+                        uint16_t raw_f16 = 0u;
+                        st.read_into(wkey, &raw_f16, sizeof(uint16_t));
+                        lw.ple.ngram_weight_scale = fitq2::f16_to_f32(raw_f16);
+                    }
+                }
                 st.read_into(require_f2(ep + ".layer_multipliers").parts.at("data"),
                              lw.ple.h_layer_multipliers, sizeof(lw.ple.h_layer_multipliers));
                 st.read_into(require_f2(ep + ".ngram_heads_vocab_sizes").parts.at("data"),
@@ -1655,16 +1673,28 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                     std::string sname = ep + ".ngram_embedding.shard_" + std::to_string(s) + ".weight";
                     const auto& sm = require_f2(sname);
                     if (sm.kind != fitq2::Fitq2Kind::Exact) {
-                        throw std::runtime_error("Qwen4 FITQ 2.0 PLE shard must be exact BF16: " + sname);
+                        throw std::runtime_error("Qwen4 FITQ 2.0 PLE shard must be exact BF16 or F8_E4M3: " + sname);
                     }
                     const std::string& skey = sm.parts.at("data");
-                    if (st.info(skey).dtype != "BF16") {
-                        throw std::runtime_error("Qwen4 FITQ 2.0 PLE shard unsupported dtype (" + st.info(skey).dtype + "): " + sname);
+                    const std::string& sdtype = st.info(skey).dtype;
+                    if (sdtype != "BF16" && sdtype != "F8_E4M3") {
+                        throw std::runtime_error("Qwen4 FITQ 2.0 PLE shard unsupported dtype (" + sdtype + "): " + sname);
                     }
-                    if (s == 0) lw.ple.rows_per_shard = sm.shape[0];
+                    if (s == 0) {
+                        lw.ple.rows_per_shard = sm.shape[0];
+                        lw.ple.fitq2_bf16_shards = (sdtype == "BF16");
+                    } else if ((sdtype == "BF16") != lw.ple.fitq2_bf16_shards) {
+                        throw std::runtime_error("Qwen4 FITQ 2.0 mixed PLE shard dtypes not supported: " + sname);
+                    }
                     lw.ple.shard_names[static_cast<size_t>(s)] = skey;
                     lw.ple.shard_rows[static_cast<size_t>(s)] = sm.shape[0];
                     lw.ple.shard_mmaps[static_cast<size_t>(s)] = st.tensor_ptr(skey);
+                }
+                if (!lw.ple.fitq2_bf16_shards) {
+                    const float* fp8 = q4_cpu::fp8_e4m3_lut();
+                    for (int b = 0; b < 256; ++b) {
+                        lw.ple.fp8_to_bf16_lut[b] = q4_cpu::f32_to_bf16_u16(fp8[b] * lw.ple.ngram_weight_scale);
+                    }
                 }
                 if (!h_ple_pinned) {
                     Q4_CUDA_CHECK(cudaHostAlloc(&h_ple_pinned, static_cast<size_t>(max_batch_tokens) * 2048u * sizeof(uint16_t), cudaHostAllocDefault));
@@ -1714,14 +1744,44 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             packed.hidden_size = static_cast<uint32_t>(D);
             packed.moe_inter = static_cast<uint32_t>(inter);
             packed.descs.resize(static_cast<size_t>(E));
+            std::string probe_gu, probe_dn;
+            qwen4_fitq_resolve_expert_names(l, 0, probe_gu, probe_dn);
+            const bool fused_gu = (f2m.tensors.find(probe_gu) != f2m.tensors.end()) ||
+                                  (f2m.tensors.find(probe_gu + ".weight") != f2m.tensors.end());
+            auto has_f2 = [&](const std::string& name) -> bool {
+                return f2m.tensors.find(name) != f2m.tensors.end();
+            };
             size_t gu_words_tot = 0u;
             size_t dn_words_tot = 0u;
             std::string shared_gu_sin;
             for (int e = 0; e < E; ++e) {
-                std::string gu_name, dn_name;
-                qwen4_fitq_resolve_expert_names(l, e, gu_name, dn_name);
-                const auto& gm = require_f2(gu_name);
+                std::string gu_name, dn_name, g_name, u_name;
+                if (fused_gu) {
+                    qwen4_fitq_resolve_expert_names(l, e, gu_name, dn_name);
+                    if (!has_f2(gu_name) && has_f2(gu_name + ".weight")) gu_name += ".weight";
+                    if (!has_f2(dn_name) && has_f2(dn_name + ".weight")) dn_name += ".weight";
+                } else {
+                    const std::string epref = lp + ".mlp.experts." + std::to_string(e) + ".";
+                    g_name = has_f2(epref + "gate_proj.weight") ? (epref + "gate_proj.weight") : (epref + "gate_proj");
+                    u_name = has_f2(epref + "up_proj.weight") ? (epref + "up_proj.weight") : (epref + "up_proj");
+                    dn_name = has_f2(epref + "down_proj.weight") ? (epref + "down_proj.weight") : (epref + "down_proj");
+                }
+                const auto& gm = require_f2(fused_gu ? gu_name : g_name);
                 const auto& dm = require_f2(dn_name);
+                if (!fused_gu) {
+                    const auto& um = require_f2(u_name);
+                    if (gm.code_id != um.code_id || gm.rot_in != um.rot_in || gm.rot_out != um.rot_out ||
+                        gm.has_sign_in != um.has_sign_in || gm.sign_in != um.sign_in ||
+                        (gm.parts.count("out_signs") > 0u) != (um.parts.count("out_signs") > 0u)) {
+                        throw std::runtime_error("Qwen4 FITQ 2.0 mismatched split gate_proj/up_proj metadata in layer " + std::to_string(l));
+                    }
+                    if (gm.rot_out > 1u && (static_cast<uint32_t>(inter) % gm.rot_out) != 0u) {
+                        throw std::runtime_error("Qwen4 FITQ 2.0 split expert inter not divisible by rot_out in layer " + std::to_string(l));
+                    }
+                    gu_words_tot += (st.info(gm.parts.at("streams")).nbytes + st.info(um.parts.at("streams")).nbytes) / 4u;
+                } else {
+                    gu_words_tot += st.info(gm.parts.at("streams")).nbytes / 4u;
+                }
                 if (e == 0) {
                     packed.gu_rot_in = gm.rot_in;
                     packed.gu_rot_out = gm.rot_out;
@@ -1748,10 +1808,10 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                         throw std::runtime_error("Qwen4 FITQ 2.0 inconsistent expert rotation metadata in layer " + std::to_string(l));
                     }
                 }
-                gu_words_tot += st.info(gm.parts.at("streams")).nbytes / 4u;
                 dn_words_tot += st.info(dm.parts.at("streams")).nbytes / 4u;
             }
             const size_t inter2 = static_cast<size_t>(inter) * 2u;
+            const size_t half_os_w = (static_cast<size_t>(inter) + 31u) / 32u;
             const size_t gu_os_w = (inter2 + 31u) / 32u;
             const size_t dn_os_w = (static_cast<size_t>(D) + 31u) / 32u;
             const size_t dn_is_w = (static_cast<size_t>(inter) + 31u) / 32u;
@@ -1762,12 +1822,23 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             packed.dn_srow.resize(static_cast<size_t>(E) * static_cast<size_t>(D));
             if (packed.dn_has_out_signs) packed.dn_out_signs.resize(static_cast<size_t>(E) * dn_os_w);
             if (packed.dn_has_in_signs) packed.dn_in_signs.resize(static_cast<size_t>(E) * dn_is_w);
+            std::vector<uint32_t> tmp_g_st, tmp_u_st;
+            std::vector<uint32_t> tmp_g_os(half_os_w), tmp_u_os(half_os_w);
             size_t gu_cur = 0u;
             size_t dn_cur = 0u;
             for (int e = 0; e < E; ++e) {
-                std::string gu_name, dn_name;
-                qwen4_fitq_resolve_expert_names(l, e, gu_name, dn_name);
-                const auto& gm = require_f2(gu_name);
+                std::string gu_name, dn_name, g_name, u_name;
+                if (fused_gu) {
+                    qwen4_fitq_resolve_expert_names(l, e, gu_name, dn_name);
+                    if (!has_f2(gu_name) && has_f2(gu_name + ".weight")) gu_name += ".weight";
+                    if (!has_f2(dn_name) && has_f2(dn_name + ".weight")) dn_name += ".weight";
+                } else {
+                    const std::string epref = lp + ".mlp.experts." + std::to_string(e) + ".";
+                    g_name = has_f2(epref + "gate_proj.weight") ? (epref + "gate_proj.weight") : (epref + "gate_proj");
+                    u_name = has_f2(epref + "up_proj.weight") ? (epref + "up_proj.weight") : (epref + "up_proj");
+                    dn_name = has_f2(epref + "down_proj.weight") ? (epref + "down_proj.weight") : (epref + "down_proj");
+                }
+                const auto& gm = require_f2(fused_gu ? gu_name : g_name);
                 const auto& dm = require_f2(dn_name);
                 const int gc = fitq2::code_index_by_id(gm.code_id);
                 const int dc = fitq2::code_index_by_id(dm.code_id);
@@ -1777,7 +1848,6 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                 const auto& gdesc = fitq2::FITQ2_CODE_TABLE[static_cast<size_t>(gc)];
                 const auto& ddesc = fitq2::FITQ2_CODE_TABLE[static_cast<size_t>(dc)];
                 Qwen4FitqExpertDesc desc{};
-                const size_t gn = st.info(gm.parts.at("streams")).nbytes / 4u;
                 desc.gu_streams_off = gu_cur;
                 desc.gu_srow_off = static_cast<size_t>(e) * inter2;
                 desc.gu_osigns_off = static_cast<size_t>(e) * gu_os_w;
@@ -1785,11 +1855,42 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                 desc.gu_W = static_cast<uint32_t>(gdesc.words());
                 desc.gu_unit = gm.has_unit_override ? gm.unit_override : (gm.has_unit ? gm.unit : gdesc.unit_f32());
                 desc.gu_centre = gdesc.centre;
-                st.read_into(gm.parts.at("streams"), packed.gu_streams.data() + gu_cur, gn * sizeof(uint32_t));
-                gu_cur += gn;
-                read_f2_srow_f16(gm.parts.at("s_row"), packed.gu_srow.data() + desc.gu_srow_off, inter2);
-                if (packed.gu_has_out_signs) {
-                    st.read_into(gm.parts.at("out_signs"), packed.gu_out_signs.data() + desc.gu_osigns_off, gu_os_w * sizeof(uint32_t));
+                if (fused_gu) {
+                    const size_t gn = st.info(gm.parts.at("streams")).nbytes / 4u;
+                    st.read_into(gm.parts.at("streams"), packed.gu_streams.data() + gu_cur, gn * sizeof(uint32_t));
+                    gu_cur += gn;
+                    read_f2_srow_f16(gm.parts.at("s_row"), packed.gu_srow.data() + desc.gu_srow_off, inter2);
+                    if (packed.gu_has_out_signs) {
+                        st.read_into(gm.parts.at("out_signs"), packed.gu_out_signs.data() + desc.gu_osigns_off, gu_os_w * sizeof(uint32_t));
+                    }
+                } else {
+                    const auto& um = require_f2(u_name);
+                    const size_t half_n = st.info(gm.parts.at("streams")).nbytes / 4u;
+                    tmp_g_st.resize(half_n);
+                    tmp_u_st.resize(half_n);
+                    st.read_into(gm.parts.at("streams"), tmp_g_st.data(), half_n * sizeof(uint32_t));
+                    st.read_into(um.parts.at("streams"), tmp_u_st.data(), half_n * sizeof(uint32_t));
+                    fitq2::interleave_split_gu_streams_input_major(
+                        tmp_g_st.data(), tmp_u_st.data(), packed.gu_streams.data() + gu_cur,
+                        static_cast<uint32_t>(inter), static_cast<uint32_t>(D), static_cast<uint32_t>(gdesc.words()));
+                    gu_cur += half_n * 2u;
+                    read_f2_srow_f16(gm.parts.at("s_row"), packed.gu_srow.data() + desc.gu_srow_off, static_cast<size_t>(inter));
+                    read_f2_srow_f16(um.parts.at("s_row"), packed.gu_srow.data() + desc.gu_srow_off + static_cast<size_t>(inter), static_cast<size_t>(inter));
+                    const float u_unit = um.has_unit_override ? um.unit_override : (um.has_unit ? um.unit : gdesc.unit_f32());
+                    if (u_unit != desc.gu_unit) {
+                        const float ratio = u_unit / desc.gu_unit;
+                        uint16_t* u_sr = packed.gu_srow.data() + desc.gu_srow_off + static_cast<size_t>(inter);
+                        for (int r = 0; r < inter; ++r) {
+                            u_sr[r] = fitq2::f32_to_f16(fitq2::f16_to_f32(u_sr[r]) * ratio);
+                        }
+                    }
+                    if (packed.gu_has_out_signs) {
+                        st.read_into(gm.parts.at("out_signs"), tmp_g_os.data(), half_os_w * sizeof(uint32_t));
+                        st.read_into(um.parts.at("out_signs"), tmp_u_os.data(), half_os_w * sizeof(uint32_t));
+                        fitq2::concat_out_signs_bits(
+                            tmp_g_os.data(), tmp_u_os.data(),
+                            packed.gu_out_signs.data() + desc.gu_osigns_off, static_cast<uint32_t>(inter));
+                    }
                 }
                 const size_t dn = st.info(dm.parts.at("streams")).nbytes / 4u;
                 desc.dn_streams_off = dn_cur;
