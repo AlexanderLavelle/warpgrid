@@ -1166,13 +1166,7 @@ WG_MOBILE_API int wg_mobile_load_model(const char* model_path,
             m->quiet = true;
             m->kv_type = kv_type;
             m->n_threads = (threads > 0) ? threads : 0;
-#if defined(__ANDROID__)
-            // Android dynamically adjusts per-process cpusets (/background, /foreground, /top-app).
-            // Hard-pinning worker threads risks trapping them on LITTLE cores or stale masks.
-            m->cpu_pin = false;
-#else
             m->cpu_pin = true;
-#endif
             m->use_vulkan = enable_vk;
             m->spec_ngram = use_spec_ngram;
             {
@@ -1239,6 +1233,16 @@ WG_MOBILE_API int wg_mobile_load_model(const char* model_path,
         lm->model_file_mb = static_cast<double>(m->gguf.file_size()) / (1024.0 * 1024.0);
         lm->vulkan_offloaded_matrices = m->vulkan_offloaded_matrices();
         lm->vulkan_resident_layers = m->vulkan_resident_layers();
+        const bool pool_pinned = m->cpu_pool_pinned();
+        std::string cpu_mask_str;
+        {
+            const auto active = pool_pinned ? m->cpu_pool_cpus() : ink::hw::current_allowed_cpus();
+            for (size_t i = 0; i < active.size(); ++i) {
+                if (i > 0) cpu_mask_str.push_back(',');
+                cpu_mask_str += std::to_string(active[i]);
+            }
+            if (cpu_mask_str.empty()) cpu_mask_str = "all";
+        }
         const double init_kv_mb = static_cast<double>(m->kv_bytes_allocated()) / (1024.0 * 1024.0);
         lm->model = std::move(m);
         lm->tok = std::move(tk);
@@ -1267,10 +1271,11 @@ WG_MOBILE_API int wg_mobile_load_model(const char* model_path,
             eng.loaded.store(true, std::memory_order_release);
         }
         eng.set_error("");
-        WG_MOBILE_LOGI("Loaded model '%s' (%s, backend=%s, seq=%d, kv=%s) in %.1f ms",
+        WG_MOBILE_LOGI("Loaded model '%s' (%s, backend=%s, seq=%d, kv=%s, threads=%d, pin=%d, cpus=%s) in %.1f ms",
                        installed->model_name.c_str(), installed->model_arch.c_str(),
                        installed->backend.c_str(), installed->max_seq_len,
-                       installed->kv_format.c_str(), load_ms);
+                       installed->kv_format.c_str(), installed->threads,
+                       pool_pinned ? 1 : 0, cpu_mask_str.c_str(), load_ms);
         return WG_MOBILE_OK;
     } catch (const std::exception& e) {
         eng.loaded.store(false, std::memory_order_release);

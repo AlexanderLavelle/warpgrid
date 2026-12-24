@@ -11169,11 +11169,6 @@ static void test_gguf_q8_gemm_4x8_packed() {
     printf("  [gemm-4x8] packed kernels:");
     for (Q8Isa i : isas) printf(" %s", q8_isa_name(i));
     printf("%s\n", isas.empty() ? " none (per-token q8_dot path)" : "");
-    if (isas.empty()) return;
-
-    // N = 10 rows (two full 4-row tiles + a ragged 2-row tile), T = 19 tokens (panels 8 + 8 + 3, zero-padded),
-    // K = 512 (two K-quant super-blocks). Activation outliers, a NaN block (token 3), +Inf (token 10) and -Inf
-    // (token 17, inside the padded panel); row 9 is all zeros (scale 0: 0 * NaN must still be NaN).
     const int64_t K = 512;
     const int N = 10, T = 19;
     std::mt19937 rng(4242);
@@ -11187,9 +11182,29 @@ static void test_gguf_q8_gemm_4x8_packed() {
     Q8ActBuffer A;
     A.quantize(X.data(), T, K);
     EXPECT_TRUE(A.packed() != nullptr && A.panels() == 3);
+    EXPECT_EQ(kQ8PackMinT, 8);
     Q8ActBuffer small;
     small.quantize(X.data(), 7, K);
-    EXPECT_TRUE(small.packed() == nullptr); // T < kQ8PackMinT keeps the per-token path
+    EXPECT_TRUE(small.packed() == nullptr);
+    {
+        std::vector<int8_t> q_ref((size_t)K), q_got((size_t)K);
+        std::vector<float> d_ref((size_t)(K / 32)), s_ref((size_t)(K / 32));
+        std::vector<float> d_got((size_t)(K / 32)), s_got((size_t)(K / 32));
+        for (int t = 0; t < T; ++t) {
+            const float* row_x = X.data() + (size_t)t * K;
+            quantize_act_row_q8(row_x, K, q_got.data(), d_got.data(), s_got.data());
+            for (int64_t b = 0; b < K / 32; ++b) {
+                quantize_act_block_q8_scalar(row_x + b * 32, q_ref.data() + b * 32, &d_ref[(size_t)b], &s_ref[(size_t)b]);
+            }
+            EXPECT_TRUE(std::memcmp(q_got.data(), q_ref.data(), (size_t)K) == 0);
+            for (int64_t b = 0; b < K / 32; ++b) {
+                const bool nan_both = std::isnan(d_ref[(size_t)b]) && std::isnan(d_got[(size_t)b]);
+                EXPECT_TRUE(nan_both || std::memcmp(&d_got[(size_t)b], &d_ref[(size_t)b], sizeof(float)) == 0);
+                EXPECT_TRUE(std::memcmp(&s_got[(size_t)b], &s_ref[(size_t)b], sizeof(float)) == 0);
+            }
+        }
+    }
+    if (isas.empty()) return;
     // Packed layout: tile row k, lane t = token 8p+t elements 4k..4k+3; padded lanes are zero.
     {
         const Q8Panel p2 = A.packed()->panel(2);
@@ -13912,6 +13927,52 @@ static void test_hw_affinity_topology_hugepages_and_dual_drain() {
         EXPECT_EQ(topo.physical_p_cores, 4);
         EXPECT_EQ(topo.physical_e_cores, 4);
         EXPECT_EQ(topo.io_cpus, (std::vector<int>{0, 1, 2, 3}));
+    }
+
+    {
+        std::vector<CpuCoreInfo> raw;
+        const uint64_t freqs[7] = {2650000, 2650000, 3380000, 3380000, 3380000, 3380000, 4110000};
+        for (int i = 0; i < 7; ++i) {
+            CpuCoreInfo c;
+            c.cpu_id = i;
+            c.physical_core_id = i;
+            c.max_freq_khz = freqs[i];
+            raw.push_back(c);
+        }
+        auto topo = classify_cpu_topology(raw);
+        EXPECT_TRUE(topo.is_hybrid);
+        EXPECT_EQ(topo.physical_p_cores, 5);
+        EXPECT_EQ(topo.physical_e_cores, 2);
+        EXPECT_EQ(topo.p_primary_cpus, (std::vector<int>{2, 3, 4, 5, 6}));
+        EXPECT_EQ(topo.e_cpus, (std::vector<int>{0, 1}));
+        EXPECT_EQ(topo.recommended_compute_threads(), 5);
+    }
+
+    {
+        std::vector<CpuCoreInfo> raw;
+        const uint32_t caps[7] = {450, 450, 720, 720, 720, 720, 1024};
+        const uint64_t freqs[7] = {2650000, 2650000, 3380000, 3380000, 3380000, 3380000, 4110000};
+        for (int i = 0; i < 7; ++i) {
+            CpuCoreInfo c;
+            c.cpu_id = i;
+            c.physical_core_id = i;
+            c.capacity = caps[i];
+            c.max_freq_khz = freqs[i];
+            raw.push_back(c);
+        }
+        auto topo = classify_cpu_topology(raw);
+        EXPECT_TRUE(topo.is_hybrid);
+        EXPECT_EQ(topo.physical_p_cores, 5);
+        EXPECT_EQ(topo.physical_e_cores, 2);
+        EXPECT_EQ(topo.p_primary_cpus, (std::vector<int>{2, 3, 4, 5, 6}));
+        EXPECT_EQ(topo.recommended_compute_threads(), 5);
+    }
+
+    {
+        const std::vector<int> p_cpus{2, 3, 4, 5, 6};
+        EXPECT_EQ(intersect_cpu_sets(p_cpus, {0, 1, 2, 3, 4, 5}), (std::vector<int>{2, 3, 4, 5}));
+        EXPECT_EQ(intersect_cpu_sets(p_cpus, {0, 1, 2, 3, 4, 5, 6}), (std::vector<int>{2, 3, 4, 5, 6}));
+        EXPECT_TRUE(intersect_cpu_sets(p_cpus, {0, 1}).empty());
     }
 
     // 2D) Synthetic AMD EPYC Dual-Socket 2-NUMA (32 homogeneous cores: 16 on node 0 + 16 on node 1)

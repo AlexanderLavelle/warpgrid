@@ -292,22 +292,47 @@ inline CpuTopology classify_cpu_topology(std::vector<CpuCoreInfo> raw_cores) {
         if (c.smt_siblings == 1 && c.l2_cluster_cpus >= 4) has_nonsmt_l2_cluster = true;
     }
 
-    // Consistent thresholds & strict precedence:
-    //   1. ARM64 cpu_capacity (authoritative when present; never falls through to freq_hybrid so Big cores stay P-tier!)
-    //   2. Intel L2 cluster asymmetry (detects BOTH SMT Raptor Lake & non-SMT Arrow/Lunar Lake 245K regardless of turbo ratio)
-    //   3. Frequency ratio fallback when neither capacity nor L2 cluster info distinguishes tiers.
-    const bool cap_hybrid = (max_cap > 0 && min_cap < max_cap && static_cast<double>(min_cap) < 0.75 * static_cast<double>(max_cap));
+    auto select_hybrid_ref = [](std::vector<uint64_t> vals) -> uint64_t {
+        if (vals.empty()) return 0;
+        std::sort(vals.begin(), vals.end());
+        struct Cluster { uint64_t rep; int count; };
+        std::vector<Cluster> clusters;
+        for (uint64_t v : vals) {
+            if (clusters.empty() || static_cast<double>(v) > static_cast<double>(clusters.back().rep) * 1.03) {
+                clusters.push_back({v, 1});
+            } else {
+                clusters.back().rep = v;
+                clusters.back().count += 1;
+            }
+        }
+        if (clusters.size() >= 3 && clusters.back().count <= 2) {
+            return clusters[clusters.size() - 2].rep;
+        }
+        return clusters.back().rep;
+    };
+
+    std::vector<uint64_t> cap_vals, freq_vals;
+    cap_vals.reserve(raw_cores.size());
+    freq_vals.reserve(raw_cores.size());
+    for (const auto& c : raw_cores) {
+        if (c.capacity > 0) cap_vals.push_back(c.capacity);
+        if (c.max_freq_khz > 0) freq_vals.push_back(c.max_freq_khz);
+    }
+    const uint64_t ref_cap = select_hybrid_ref(std::move(cap_vals));
+    const uint64_t ref_freq = select_hybrid_ref(std::move(freq_vals));
+
+    const bool cap_hybrid = (ref_cap > 0 && min_cap < ref_cap && static_cast<double>(min_cap) < 0.75 * static_cast<double>(ref_cap));
     const bool l2_cluster_hybrid = (has_private_l2 && has_nonsmt_l2_cluster);
-    const bool freq_hybrid = (max_freq > 0 && min_freq < max_freq && static_cast<double>(min_freq) <= 0.88 * static_cast<double>(max_freq));
+    const bool freq_hybrid = (ref_freq > 0 && min_freq < ref_freq && static_cast<double>(min_freq) <= 0.88 * static_cast<double>(ref_freq));
 
     for (auto& c : raw_cores) {
         bool is_e = false;
         if (cap_hybrid) {
-            is_e = (c.capacity > 0 && static_cast<double>(c.capacity) < 0.75 * static_cast<double>(max_cap));
+            is_e = (c.capacity > 0 && static_cast<double>(c.capacity) < 0.75 * static_cast<double>(ref_cap));
         } else if (l2_cluster_hybrid) {
             is_e = (c.smt_siblings == 1 && c.l2_cluster_cpus >= 4);
         } else if (freq_hybrid) {
-            is_e = (c.max_freq_khz > 0 && static_cast<double>(c.max_freq_khz) <= 0.88 * static_cast<double>(max_freq));
+            is_e = (c.max_freq_khz > 0 && static_cast<double>(c.max_freq_khz) <= 0.88 * static_cast<double>(ref_freq));
         }
         c.tier = is_e ? CoreTier::Efficiency : CoreTier::Performance;
     }
@@ -580,6 +605,59 @@ inline bool pin_current_thread_set(const std::vector<int>& cpu_ids) {
     return ok;
 #else
     (void)cpu_ids;
+    return false;
+#endif
+}
+
+inline std::vector<int> intersect_cpu_sets(const std::vector<int>& preferred, const std::vector<int>& allowed) {
+    std::vector<int> out;
+    if (preferred.empty() || allowed.empty()) return out;
+    for (int c : preferred) {
+        if (std::find(allowed.begin(), allowed.end(), c) != allowed.end() &&
+            std::find(out.begin(), out.end(), c) == out.end()) {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+inline std::vector<int> current_allowed_cpus() {
+    std::vector<int> out;
+#if defined(__linux__)
+    int ncpus = CPU_SETSIZE;
+    while (ncpus <= 65536) {
+        cpu_set_t* set = CPU_ALLOC(ncpus);
+        if (!set) break;
+        const size_t sz = CPU_ALLOC_SIZE(ncpus);
+        CPU_ZERO_S(sz, set);
+        if (::sched_getaffinity(0, sz, set) == 0) {
+            for (int c = 0; c < ncpus; ++c) {
+                if (CPU_ISSET_S(static_cast<size_t>(c), sz, set)) out.push_back(c);
+            }
+            CPU_FREE(set);
+            return out;
+        }
+        const int err = errno;
+        CPU_FREE(set);
+        if (err != EINVAL) break;
+        ncpus *= 2;
+    }
+#endif
+    return out;
+}
+
+inline bool pin_current_thread_set_intersected(const std::vector<int>& preferred_cpus) {
+#if defined(__linux__)
+    if (preferred_cpus.empty()) return false;
+    const auto allowed = current_allowed_cpus();
+    if (!allowed.empty()) {
+        const auto target = intersect_cpu_sets(preferred_cpus, allowed);
+        if (target.empty()) return false;
+        return pin_current_thread_set(target);
+    }
+    return pin_current_thread_set(preferred_cpus);
+#else
+    (void)preferred_cpus;
     return false;
 #endif
 }

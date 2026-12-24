@@ -1011,6 +1011,46 @@ inline void quantize_act_row_q8(const float* x, int64_t K, int8_t* q, float* d, 
         _mm256_storeu_si256(reinterpret_cast<__m256i*>(q), p);
         d[b] = amax / 127.0f;
         s[b] = d[b] * (float)isum;
+#elif defined(__aarch64__) && !defined(WG_GGUF_NEON_EMULATE)
+        const float32x4_t v0 = vld1q_f32(x), v1 = vld1q_f32(x + 4), v2 = vld1q_f32(x + 8), v3 = vld1q_f32(x + 12);
+        const float32x4_t v4 = vld1q_f32(x + 16), v5 = vld1q_f32(x + 20), v6 = vld1q_f32(x + 24), v7 = vld1q_f32(x + 28);
+        const float32x4_t a0 = vabsq_f32(v0), a1 = vabsq_f32(v1), a2 = vabsq_f32(v2), a3 = vabsq_f32(v3);
+        const float32x4_t a4 = vabsq_f32(v4), a5 = vabsq_f32(v5), a6 = vabsq_f32(v6), a7 = vabsq_f32(v7);
+        const float32x4_t big = vdupq_n_f32(std::numeric_limits<float>::max());
+        const uint32x4_t ok0 = vandq_u32(vandq_u32(vcleq_f32(a0, big), vcleq_f32(a1, big)),
+                                         vandq_u32(vcleq_f32(a2, big), vcleq_f32(a3, big)));
+        const uint32x4_t ok1 = vandq_u32(vandq_u32(vcleq_f32(a4, big), vcleq_f32(a5, big)),
+                                         vandq_u32(vcleq_f32(a6, big), vcleq_f32(a7, big)));
+        const uint32_t all_finite = vminvq_u32(vandq_u32(ok0, ok1));
+        const float32x4_t mx0 = vmaxq_f32(vmaxq_f32(a0, a1), vmaxq_f32(a2, a3));
+        const float32x4_t mx1 = vmaxq_f32(vmaxq_f32(a4, a5), vmaxq_f32(a6, a7));
+        const float amax = vmaxvq_f32(vmaxq_f32(mx0, mx1));
+        const float id = amax > 0.0f ? 127.0f / amax : 0.0f;
+        if (all_finite != 0xFFFFFFFFu || !(id <= std::numeric_limits<float>::max())) {
+            quantize_act_block_q8_special(x, q, d + b, s + b);
+            continue;
+        }
+        const float32x4_t vid = vdupq_n_f32(id);
+        const int32x4_t lo_c = vdupq_n_s32(-127), hi_c = vdupq_n_s32(127);
+        const int32x4_t i0 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_f32(v0, vid)), lo_c), hi_c);
+        const int32x4_t i1 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_f32(v1, vid)), lo_c), hi_c);
+        const int32x4_t i2 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_f32(v2, vid)), lo_c), hi_c);
+        const int32x4_t i3 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_f32(v3, vid)), lo_c), hi_c);
+        const int32x4_t i4 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_f32(v4, vid)), lo_c), hi_c);
+        const int32x4_t i5 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_f32(v5, vid)), lo_c), hi_c);
+        const int32x4_t i6 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_f32(v6, vid)), lo_c), hi_c);
+        const int32x4_t i7 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_f32(v7, vid)), lo_c), hi_c);
+        const int32x4_t sum0 = vaddq_s32(vaddq_s32(i0, i1), vaddq_s32(i2, i3));
+        const int32x4_t sum1 = vaddq_s32(vaddq_s32(i4, i5), vaddq_s32(i6, i7));
+        const int isum = vaddvq_s32(vaddq_s32(sum0, sum1));
+        const int16x8_t h0 = vcombine_s16(vqmovn_s32(i0), vqmovn_s32(i1));
+        const int16x8_t h1 = vcombine_s16(vqmovn_s32(i2), vqmovn_s32(i3));
+        const int16x8_t h2 = vcombine_s16(vqmovn_s32(i4), vqmovn_s32(i5));
+        const int16x8_t h3 = vcombine_s16(vqmovn_s32(i6), vqmovn_s32(i7));
+        vst1q_s8(q, vcombine_s8(vqmovn_s16(h0), vqmovn_s16(h1)));
+        vst1q_s8(q + 16, vcombine_s8(vqmovn_s16(h2), vqmovn_s16(h3)));
+        d[b] = amax / 127.0f;
+        s[b] = d[b] * (float)isum;
 #else
         quantize_act_block_q8_scalar(x, q, d + b, s + b);
 #endif
@@ -1030,8 +1070,8 @@ inline void quantize_act_row_q8(const float* x, int64_t K, int8_t* q, float* d, 
 // block for all 8 tokens at once: int32 lane t is token t, so the GEMM never reduces horizontally and
 // the 4 KiB-strided row-major token rows (K = 4096 / 14336 bytes) never alias in L1.
 // ---------------------------------------------------------------------------
-constexpr int kQ8Panel = 8;    // tokens per packed panel
-constexpr int kQ8PackMinT = 8; // matmuls with T >= this run the packed GEMM
+constexpr int kQ8Panel = 8;
+constexpr int kQ8PackMinT = 8;
 
 struct Q8Panel {
     const int8_t* q = nullptr;   // [K/32][8][8][4]
@@ -2512,6 +2552,27 @@ inline void q8_gemm_decode_signed(const uint8_t* p, int8_t* wb, float* scl, floa
         for (int i = 0; i < 16; ++i) sc6[i] = (int8_t)p[192 + i];
         const uint8_t* ql = p;
         const uint8_t* qh = p + 128;
+#if defined(__aarch64__) && !defined(WG_GGUF_NEON_EMULATE)
+        const uint8x16_t mask0f = vdupq_n_u8(0x0Fu);
+        const uint8x16_t mask03 = vdupq_n_u8(0x03u);
+        const int8x16_t k32 = vdupq_n_s8(32);
+        for (int half = 0; half < 2; ++half, ql += 64, qh += 32) {
+            int8_t* dst = wb + 128 * half;
+            for (int h = 0; h < 32; h += 16) {
+                const uint8x16_t l0 = vld1q_u8(ql + h);
+                const uint8x16_t l1 = vld1q_u8(ql + 32 + h);
+                const uint8x16_t qhv = vld1q_u8(qh + h);
+                const uint8x16_t q0 = vorrq_u8(vandq_u8(l0, mask0f), vshlq_n_u8(vandq_u8(qhv, mask03), 4));
+                const uint8x16_t q1 = vorrq_u8(vandq_u8(l1, mask0f), vshlq_n_u8(vandq_u8(vshrq_n_u8(qhv, 2), mask03), 4));
+                const uint8x16_t q2 = vorrq_u8(vshrq_n_u8(l0, 4), vshlq_n_u8(vandq_u8(vshrq_n_u8(qhv, 4), mask03), 4));
+                const uint8x16_t q3 = vorrq_u8(vshrq_n_u8(l1, 4), vshlq_n_u8(vshrq_n_u8(qhv, 6), 4));
+                vst1q_s8(dst + h,      vsubq_s8(vreinterpretq_s8_u8(q0), k32));
+                vst1q_s8(dst + 32 + h, vsubq_s8(vreinterpretq_s8_u8(q1), k32));
+                vst1q_s8(dst + 64 + h, vsubq_s8(vreinterpretq_s8_u8(q2), k32));
+                vst1q_s8(dst + 96 + h, vsubq_s8(vreinterpretq_s8_u8(q3), k32));
+            }
+        }
+#else
         for (int half = 0; half < 2; ++half, ql += 64, qh += 32) {
             int8_t* dst = wb + 128 * half;
             for (int l = 0; l < 32; ++l) {
@@ -2521,6 +2582,7 @@ inline void q8_gemm_decode_signed(const uint8_t* p, int8_t* wb, float* scl, floa
                 dst[l + 96] = (int8_t)((int)((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3u) << 4)) - 32);
             }
         }
+#endif
     } else {
         scl[0] = f16_scale(p);
         if constexpr (kType == GGML_Q4_1 || kType == GGML_Q5_1) mnc[0] = f16_scale(p + 2);
@@ -2578,6 +2640,49 @@ inline void q8_gemm_4x8_neon_kernel(const uint8_t* const* rows, const Q8Panel& x
             int32_t hi[4][8] = {};
 #if WG_GGUF_NEON_I8MM || defined(WG_GGUF_NEON_EMULATE)
             if constexpr (kUseI8mm) {
+#if defined(__aarch64__) && !defined(WG_GGUF_NEON_EMULATE)
+                int32x4_t acc_lo[2][4], acc_hi[2][4];
+                for (int rp = 0; rp < 2; ++rp) {
+                    for (int tp = 0; tp < 4; ++tp) {
+                        acc_lo[rp][tp] = vdupq_n_s32(0);
+                        acc_hi[rp][tp] = vdupq_n_s32(0);
+                    }
+                }
+                for (int k2 = 0; k2 < 4; ++k2) {
+                    const int8_t* a0 = aq + 32 * (2 * k2);
+                    const int8_t* a1 = aq + 32 * (2 * k2 + 1);
+                    const int32x4_t a0_lo = vreinterpretq_s32_s8(vld1q_s8(a0));
+                    const int32x4_t a0_hi = vreinterpretq_s32_s8(vld1q_s8(a0 + 16));
+                    const int32x4_t a1_lo = vreinterpretq_s32_s8(vld1q_s8(a1));
+                    const int32x4_t a1_hi = vreinterpretq_s32_s8(vld1q_s8(a1 + 16));
+                    const int8x16_t A0 = vreinterpretq_s8_s32(vzip1q_s32(a0_lo, a1_lo));
+                    const int8x16_t A1 = vreinterpretq_s8_s32(vzip2q_s32(a0_lo, a1_lo));
+                    const int8x16_t A2 = vreinterpretq_s8_s32(vzip1q_s32(a0_hi, a1_hi));
+                    const int8x16_t A3 = vreinterpretq_s8_s32(vzip2q_s32(a0_hi, a1_hi));
+                    const int8x16_t W0 = vcombine_s8(vld1_s8(&wb[0][32 * j + 8 * k2]), vld1_s8(&wb[1][32 * j + 8 * k2]));
+                    const int8x16_t W1 = vcombine_s8(vld1_s8(&wb[2][32 * j + 8 * k2]), vld1_s8(&wb[3][32 * j + 8 * k2]));
+                    int32x4_t (*dst)[4] = (kQ6 && k2 >= 2) ? acc_hi : acc_lo;
+                    dst[0][0] = vmmlaq_s32(dst[0][0], W0, A0);
+                    dst[0][1] = vmmlaq_s32(dst[0][1], W0, A1);
+                    dst[0][2] = vmmlaq_s32(dst[0][2], W0, A2);
+                    dst[0][3] = vmmlaq_s32(dst[0][3], W0, A3);
+                    dst[1][0] = vmmlaq_s32(dst[1][0], W1, A0);
+                    dst[1][1] = vmmlaq_s32(dst[1][1], W1, A1);
+                    dst[1][2] = vmmlaq_s32(dst[1][2], W1, A2);
+                    dst[1][3] = vmmlaq_s32(dst[1][3], W1, A3);
+                }
+                for (int rp = 0; rp < 2; ++rp) {
+                    const int r0 = 2 * rp, r1 = 2 * rp + 1;
+                    for (int tp = 0; tp < 4; ++tp) {
+                        vst1_s32(&lo[r0][2 * tp], vget_low_s32(acc_lo[rp][tp]));
+                        vst1_s32(&lo[r1][2 * tp], vget_high_s32(acc_lo[rp][tp]));
+                        if constexpr (kQ6) {
+                            vst1_s32(&hi[r0][2 * tp], vget_low_s32(acc_hi[rp][tp]));
+                            vst1_s32(&hi[r1][2 * tp], vget_high_s32(acc_hi[rp][tp]));
+                        }
+                    }
+                }
+#else
                 for (int rp = 0; rp < 2; ++rp) {
                     const int r0 = 2 * rp, r1 = 2 * rp + 1;
                     int32x4_t acc_lo[4], acc_hi[4];
@@ -2616,6 +2721,7 @@ inline void q8_gemm_4x8_neon_kernel(const uint8_t* const* rows, const Q8Panel& x
                         }
                     }
                 }
+#endif
             } else
 #endif
             {
