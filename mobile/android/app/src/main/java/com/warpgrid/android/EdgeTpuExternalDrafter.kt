@@ -9,14 +9,19 @@ import com.google.ai.edge.litertlm.Conversation
 import com.google.ai.edge.litertlm.ConversationConfig
 import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
+import com.google.ai.edge.litertlm.InputData
 import com.google.ai.edge.litertlm.Message
 import com.google.ai.edge.litertlm.MessageCallback
+import com.google.ai.edge.litertlm.ResponseCallback
 import com.google.ai.edge.litertlm.SamplerConfig
+import com.google.ai.edge.litertlm.Session
+import com.google.ai.edge.litertlm.SessionConfig
 import com.google.ai.edge.litertlm.ThinkingConfig
 import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 enum class SpeculativeDraftMode(val extraValue: String, val label: String) {
@@ -42,15 +47,137 @@ class EdgeTpuExternalDrafter private constructor(
     private val cooldownSteps: Int,
     private val clockNanos: () -> Long,
     private val draftTextProvider: ((String, Int) -> String?)?,
+    private val testSessionFactory: DraftSessionFactory?,
+    private val testFallbackDraftProvider: ((String, Int) -> LiteRtDraftOutcome)?,
     private val detokenizer: (IntArray) -> String?,
     private val tokenizer: (String) -> IntArray?,
     private val onResetHook: (() -> Unit)?,
     private val onCloseHook: (() -> Unit)?
 ) : WarpGridNative.ExternalDrafterCallback, AutoCloseable {
 
-    private data class LiteRtDraftOutcome(val text: String?, val timedOut: Boolean)
+    internal data class LiteRtDraftOutcome(val text: String?, val timedOut: Boolean)
+
+    internal interface DraftSession : AutoCloseable {
+        fun runPrefill(text: String)
+        fun clone(): DraftSession
+        fun generateStream(
+            inputText: String,
+            maxDraftK: Int,
+            timeoutMs: Long,
+            isClosed: () -> Boolean
+        ): LiteRtDraftOutcome
+        fun cancel()
+    }
+
+    internal interface DraftSessionFactory {
+        fun createSession(): DraftSession
+    }
+
+    private data class SessionDraftResult(
+        val outcome: LiteRtDraftOutcome,
+        val usedClone: Boolean,
+        val didReset: Boolean,
+        val prefillTokens: Int,
+        val prefillMs: Long,
+        val draftMs: Long
+    )
+
+    private data class ContextSplit(
+        val baseTokens: IntArray,
+        val triggerText: String
+    )
 
     private class PendingDraft(val contextTail: IntArray, val draftedTokens: IntArray)
+
+    private class LiteRtDraftSession(private val session: Session) : DraftSession {
+        override fun runPrefill(text: String) {
+            if (text.isEmpty()) return
+            session.runPrefill(listOf(InputData.Text(text)))
+        }
+
+        override fun clone(): DraftSession {
+            return LiteRtDraftSession(session.clone())
+        }
+
+        override fun generateStream(
+            inputText: String,
+            maxDraftK: Int,
+            timeoutMs: Long,
+            isClosed: () -> Boolean
+        ): LiteRtDraftOutcome {
+            val outBuf = StringBuilder()
+            val latch = CountDownLatch(1)
+            val cancelled = AtomicBoolean(false)
+            val reachedTarget = AtomicBoolean(false)
+            val chunkCount = AtomicInteger(0)
+
+            session.generateContentStream(
+                listOf(InputData.Text(inputText)),
+                object : ResponseCallback {
+                    override fun onNext(response: String) {
+                        if (isClosed() || cancelled.get()) return
+                        val currentLen = synchronized(outBuf) {
+                            outBuf.append(response)
+                            outBuf.length
+                        }
+                        val chunks = chunkCount.incrementAndGet()
+                        if (chunks >= maxDraftK || currentLen >= maxDraftK * 8) {
+                            reachedTarget.set(true)
+                            if (cancelled.compareAndSet(false, true)) {
+                                try {
+                                    session.cancelProcess()
+                                } catch (_: Throwable) {
+                                }
+                            }
+                        }
+                    }
+
+                    override fun onDone() {
+                        latch.countDown()
+                    }
+
+                    override fun onError(throwable: Throwable) {
+                        latch.countDown()
+                    }
+                }
+            )
+
+            val completed = latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+            val timedOut = !completed && !reachedTarget.get()
+            if (!completed) {
+                if (cancelled.compareAndSet(false, true)) {
+                    try {
+                        session.cancelProcess()
+                    } catch (_: Throwable) {
+                    }
+                }
+                latch.await(CANCEL_SETTLE_WAIT_MS, TimeUnit.MILLISECONDS)
+            }
+            if (isClosed()) {
+                return LiteRtDraftOutcome(null, timedOut = false)
+            }
+            val text = synchronized(outBuf) { outBuf.toString() }
+            return LiteRtDraftOutcome(text, timedOut = timedOut)
+        }
+
+        override fun cancel() {
+            try {
+                if (session.isAlive) {
+                    session.cancelProcess()
+                }
+            } catch (_: Throwable) {
+            }
+        }
+
+        override fun close() {
+            try {
+                if (session.isAlive) {
+                    session.close()
+                }
+            } catch (_: Throwable) {
+            }
+        }
+    }
 
     constructor(
         context: Context,
@@ -70,6 +197,8 @@ class EdgeTpuExternalDrafter private constructor(
         cooldownSteps = cooldownSteps,
         clockNanos = { System.nanoTime() },
         draftTextProvider = null,
+        testSessionFactory = null,
+        testFallbackDraftProvider = null,
         detokenizer = { tokens -> WarpGridNative.nativeDetokenizeTokens(tokens) },
         tokenizer = { text -> WarpGridNative.nativeTokenizeDraftText(text) },
         onResetHook = null,
@@ -85,6 +214,11 @@ class EdgeTpuExternalDrafter private constructor(
         const val DEFAULT_MAX_DRAFT_LATENCY_MS = 120L
         const val DEFAULT_MAX_CONSECUTIVE_ZERO_ACCEPTED = 3
         const val DEFAULT_CIRCUIT_BREAKER_COOLDOWN_STEPS = 64
+        private const val CONTEXT_HEADROOM_TOKENS = 64
+        private const val FALLBACK_CONTEXT_TAIL_TOKENS = 128
+        private const val MAX_TRIGGER_SUFFIX_TOKENS = 4
+        private const val CANCEL_SETTLE_WAIT_MS = 50L
+        private const val MIN_SLIDING_OVERLAP_TOKENS = 16
 
         fun findDrafterModelFile(targetModelPath: String, modelsDir: File?): File? {
             if (targetModelPath.isBlank() || LiteRtLmOpenAiServer.isLiteRtModelPath(targetModelPath)) {
@@ -140,6 +274,40 @@ class EdgeTpuExternalDrafter private constructor(
                 cooldownSteps = cooldownSteps,
                 clockNanos = clockNanos,
                 draftTextProvider = draftTextProvider,
+                testSessionFactory = null,
+                testFallbackDraftProvider = null,
+                detokenizer = detokenizer,
+                tokenizer = tokenizer,
+                onResetHook = onResetHook,
+                onCloseHook = onCloseHook
+            )
+        }
+
+        internal fun createForSessionTesting(
+            sessionFactory: DraftSessionFactory,
+            fallbackDraftProvider: ((String, Int) -> LiteRtDraftOutcome)? = null,
+            detokenizer: (IntArray) -> String? = { tokens -> tokens.joinToString(" ") { "tok$it" } },
+            tokenizer: (String) -> IntArray?,
+            onResetHook: (() -> Unit)? = null,
+            onCloseHook: (() -> Unit)? = null,
+            maxNumTokens: Int = DEFAULT_MAX_NUM_TOKENS,
+            maxDraftLatencyMs: Long = DEFAULT_MAX_DRAFT_LATENCY_MS,
+            maxConsecutiveZeroAccepted: Int = DEFAULT_MAX_CONSECUTIVE_ZERO_ACCEPTED,
+            cooldownSteps: Int = DEFAULT_CIRCUIT_BREAKER_COOLDOWN_STEPS,
+            clockNanos: () -> Long = { System.nanoTime() }
+        ): EdgeTpuExternalDrafter {
+            return EdgeTpuExternalDrafter(
+                context = null,
+                modelPath = "test-drafter.litertlm",
+                timeoutMs = DEFAULT_TIMEOUT_MS,
+                maxNumTokens = maxNumTokens,
+                maxDraftLatencyMs = maxDraftLatencyMs,
+                maxConsecutiveZeroAccepted = maxConsecutiveZeroAccepted,
+                cooldownSteps = cooldownSteps,
+                clockNanos = clockNanos,
+                draftTextProvider = null,
+                testSessionFactory = sessionFactory,
+                testFallbackDraftProvider = fallbackDraftProvider,
                 detokenizer = detokenizer,
                 tokenizer = tokenizer,
                 onResetHook = onResetHook,
@@ -163,6 +331,35 @@ class EdgeTpuExternalDrafter private constructor(
         private fun extractContextTail(contextTokens: IntArray): IntArray {
             val len = minOf(contextTokens.size, CONTEXT_TAIL_FINGERPRINT_LEN)
             return contextTokens.copyOfRange(contextTokens.size - len, contextTokens.size)
+        }
+
+        private fun isPrefix(prefix: IntArray, full: IntArray): Boolean {
+            if (prefix.size > full.size) return false
+            for (i in prefix.indices) {
+                if (prefix[i] != full[i]) return false
+            }
+            return true
+        }
+
+        private fun findSlidingOverlapLength(committedTail: IntArray, nextBase: IntArray): Int {
+            if (committedTail.isEmpty() || nextBase.isEmpty()) return -1
+            if (isPrefix(committedTail, nextBase)) return committedTail.size
+            val minOverlap = minOf(MIN_SLIDING_OVERLAP_TOKENS, committedTail.size)
+            val maxShift = committedTail.size - minOverlap
+            if (maxShift < 1) return -1
+            for (shift in 1..maxShift) {
+                val overlapLen = committedTail.size - shift
+                if (overlapLen > nextBase.size) continue
+                var match = true
+                for (i in 0 until overlapLen) {
+                    if (committedTail[shift + i] != nextBase[i]) {
+                        match = false
+                        break
+                    }
+                }
+                if (match) return overlapLen
+            }
+            return -1
         }
 
         private fun findContinuationOffset(
@@ -205,10 +402,19 @@ class EdgeTpuExternalDrafter private constructor(
     }
 
     private val lifecycleLock = Any()
+    private val sessionLock = Any()
     private val closed = AtomicBoolean(false)
+    private val activeDraftSession = AtomicReference<DraftSession?>(null)
     private val activeConversation = AtomicReference<Conversation?>(null)
     private var engine: Engine? = null
-    private var acceptedTokenCount: Int = 0
+    private var baseSession: DraftSession? = null
+    private var committedTokens: IntArray = IntArray(0)
+    private var committedTotalTokens: Int = 0
+    private var lastPrefillHadReplacementChar: Boolean = false
+    private var cloneSupported: Boolean = true
+    private var draftStepCount: Long = 0L
+    private var acceptedTokenCount: Long = 0L
+    private var draftedTokenCount: Long = 0L
     private var consecutiveZeroAccepted: Int = 0
     private var circuitBreakerCooldownSteps: Int = 0
     private var circuitBreakerTripCount: Int = 0
@@ -223,12 +429,18 @@ class EdgeTpuExternalDrafter private constructor(
         get() = synchronized(lifecycleLock) { circuitBreakerCooldownSteps > 0 }
     val circuitBreakerTrips: Int
         get() = synchronized(lifecycleLock) { circuitBreakerTripCount }
+    val isCloneSupported: Boolean
+        get() = synchronized(lifecycleLock) { cloneSupported }
+    val totalAcceptedTokens: Long
+        get() = synchronized(lifecycleLock) { acceptedTokenCount }
+    val totalDraftedTokens: Long
+        get() = synchronized(lifecycleLock) { draftedTokenCount }
 
     fun initialize(): Result<String> {
         if (closed.get()) {
             return Result.failure(IllegalStateException("EdgeTpuExternalDrafter is closed"))
         }
-        if (draftTextProvider != null) {
+        if (draftTextProvider != null || testSessionFactory != null) {
             return Result.success("Test Drafter")
         }
         val appContext = context ?: return Result.failure(IllegalStateException("Missing Android context"))
@@ -258,23 +470,24 @@ class EdgeTpuExternalDrafter private constructor(
                 )
             }
 
+            val effectiveMaxNumTokens = maxNumTokens.coerceAtLeast(1024)
             var lastErr: Throwable? = null
             for ((label, backend) in candidates) {
                 try {
                     val cfg = EngineConfig(
                         modelPath = modelPath,
                         backend = backend,
-                        maxNumTokens = maxNumTokens.coerceAtLeast(1024),
+                        maxNumTokens = effectiveMaxNumTokens,
                         cacheDir = cacheDir
                     )
                     val eng = Engine(cfg)
                     eng.initialize()
                     engine = eng
                     activeBackendLabel.set(label)
-                    Log.i(TAG, "EdgeTPU drafter initialized on $label ($modelDisplayName)")
+                    safeLogInfo("EdgeTPU drafter initialized on $label ($modelDisplayName, maxNumTokens=$effectiveMaxNumTokens)")
                     return@synchronized Result.success(label)
                 } catch (e: Throwable) {
-                    Log.w(TAG, "EdgeTPU drafter backend $label failed: ${e.message}")
+                    safeLogWarn("EdgeTPU drafter backend $label failed: ${e.message}")
                     lastErr = e
                 }
             }
@@ -315,26 +528,32 @@ class EdgeTpuExternalDrafter private constructor(
         val cappedK = maxDraftK.coerceIn(1, 7)
         var draftStartNs = -1L
         return try {
-            val tailCount = minOf(contextTokens.size, 128)
-            val tailTokens = if (tailCount == contextTokens.size) {
-                contextTokens
+            val sessionResult = if (draftTextProvider != null) {
+                val decodedContext = detokenizeFallbackTail(contextTokens)
+                if (closed.get() || decodedContext.isNullOrBlank()) {
+                    return IntArray(0)
+                }
+                draftStartNs = clockNanos()
+                val text = draftTextProvider.invoke(decodedContext, cappedK)
+                val elapsedMs = (clockNanos() - draftStartNs) / 1_000_000L
+                SessionDraftResult(
+                    outcome = LiteRtDraftOutcome(text, timedOut = false),
+                    usedClone = false,
+                    didReset = false,
+                    prefillTokens = 0,
+                    prefillMs = 0L,
+                    draftMs = elapsedMs
+                )
             } else {
-                contextTokens.copyOfRange(contextTokens.size - tailCount, contextTokens.size)
+                draftStartNs = clockNanos()
+                runStatefulOrFallbackDraft(contextTokens, cappedK) ?: return IntArray(0)
             }
-            val decodedContext = detokenizer(tailTokens)?.trimEnd('\u0000')
-            if (closed.get() || decodedContext.isNullOrBlank()) {
-                return IntArray(0)
-            }
-            draftStartNs = clockNanos()
-            val outcome = if (draftTextProvider != null) {
-                LiteRtDraftOutcome(draftTextProvider.invoke(decodedContext, cappedK), timedOut = false)
-            } else {
-                runLiteRtDraft(decodedContext, cappedK)
-            }
-            val draftMs = (clockNanos() - draftStartNs) / 1_000_000L
-            val trippedByLatency = outcome.timedOut || draftMs > maxDraftLatencyMs
+
+            val totalMs = (clockNanos() - draftStartNs) / 1_000_000L
+            val outcome = sessionResult.outcome
+            val trippedByLatency = outcome.timedOut || totalMs > maxDraftLatencyMs
             if (trippedByLatency) {
-                val reason = if (outcome.timedOut) "timeout (${draftMs}ms)" else "latency ${draftMs}ms > ${maxDraftLatencyMs}ms"
+                val reason = if (outcome.timedOut) "timeout (${totalMs}ms)" else "latency ${totalMs}ms > ${maxDraftLatencyMs}ms"
                 synchronized(lifecycleLock) {
                     tripCircuitBreakerLocked(reason)
                 }
@@ -351,14 +570,24 @@ class EdgeTpuExternalDrafter private constructor(
             } else {
                 tokenIds
             }
-            if (result.isNotEmpty() && !trippedByLatency) {
-                synchronized(lifecycleLock) {
+            val (step, totalAcc, totalDrf) = synchronized(lifecycleLock) {
+                draftStepCount++
+                draftedTokenCount += result.size.toLong()
+                if (result.isNotEmpty() && !trippedByLatency) {
                     if (pendingDrafts.size >= MAX_PENDING_DRAFTS) {
                         pendingDrafts.removeFirst()
                     }
                     pendingDrafts.addLast(PendingDraft(currentTail, result.copyOf()))
                 }
+                Triple(draftStepCount, acceptedTokenCount, draftedTokenCount)
             }
+            val mode = if (sessionResult.usedClone) "session+clone" else "fallback"
+            safeLogInfo(
+                "draft step=$step mode=$mode reset=${sessionResult.didReset} " +
+                    "prefillTok=${sessionResult.prefillTokens} prefillMs=${sessionResult.prefillMs} " +
+                    "draftMs=${sessionResult.draftMs} totalMs=$totalMs drafted=${result.size} " +
+                    "accTotal=$totalAcc/$totalDrf"
+            )
             result
         } catch (e: Throwable) {
             if (draftStartNs >= 0L) {
@@ -377,19 +606,24 @@ class EdgeTpuExternalDrafter private constructor(
     override fun onSync(acceptedTokens: IntArray) {
         if (closed.get()) return
         synchronized(lifecycleLock) {
-            acceptedTokenCount += acceptedTokens.size
             if (pendingDrafts.isNotEmpty()) {
                 val entry = pendingDrafts.removeLast()
                 val matched = countAcceptedPrefix(entry.draftedTokens, acceptedTokens)
+                acceptedTokenCount += matched.toLong()
                 recordAcceptanceLocked(matched)
             }
         }
     }
 
     override fun onReset() {
-        cancelActiveConversation()
+        cancelActiveOperations()
+        synchronized(sessionLock) {
+            closeBaseSessionLocked()
+        }
         synchronized(lifecycleLock) {
-            acceptedTokenCount = 0
+            draftStepCount = 0L
+            acceptedTokenCount = 0L
+            draftedTokenCount = 0L
             consecutiveZeroAccepted = 0
             circuitBreakerCooldownSteps = 0
             pendingDrafts.clear()
@@ -404,14 +638,19 @@ class EdgeTpuExternalDrafter private constructor(
         if (!closed.compareAndSet(false, true)) {
             return
         }
-        cancelActiveConversation()
+        cancelActiveOperations()
+        synchronized(sessionLock) {
+            closeBaseSessionLocked()
+        }
         synchronized(lifecycleLock) {
             try {
                 engine?.close()
             } catch (_: Throwable) {
             }
             engine = null
-            acceptedTokenCount = 0
+            draftStepCount = 0L
+            acceptedTokenCount = 0L
+            draftedTokenCount = 0L
             consecutiveZeroAccepted = 0
             circuitBreakerCooldownSteps = 0
             pendingDrafts.clear()
@@ -420,6 +659,226 @@ class EdgeTpuExternalDrafter private constructor(
             lastBypassContextHash = 0
         }
         onCloseHook?.invoke()
+    }
+
+    private fun resolveSessionFactory(): DraftSessionFactory? {
+        if (testSessionFactory != null) return testSessionFactory
+        val eng = synchronized(lifecycleLock) {
+            if (closed.get()) null else engine
+        } ?: return null
+        return object : DraftSessionFactory {
+            override fun createSession(): DraftSession {
+                val sessionCfg = SessionConfig(
+                    samplerConfig = SamplerConfig(topK = 1, topP = 1.0, temperature = 0.0)
+                )
+                return LiteRtDraftSession(eng.createSession(sessionCfg))
+            }
+        }
+    }
+
+    private fun splitContextForSession(contextTokens: IntArray): ContextSplit? {
+        val maxWindow = (maxNumTokens - CONTEXT_HEADROOM_TOKENS).coerceAtLeast(128)
+        val effectiveTokens = if (contextTokens.size > maxWindow) {
+            contextTokens.copyOfRange(contextTokens.size - maxWindow, contextTokens.size)
+        } else {
+            contextTokens
+        }
+        val maxSuffix = minOf(MAX_TRIGGER_SUFFIX_TOKENS, effectiveTokens.size)
+        for (suffixLen in 1..maxSuffix) {
+            val splitIdx = effectiveTokens.size - suffixLen
+            val candidateTrigger = effectiveTokens.copyOfRange(splitIdx, effectiveTokens.size)
+            val candidateText = detokenizer(candidateTrigger)?.trimEnd('\u0000')
+            if (!candidateText.isNullOrEmpty() && !candidateText.contains('\uFFFD')) {
+                val baseTokens = if (splitIdx == 0) IntArray(0) else effectiveTokens.copyOfRange(0, splitIdx)
+                return ContextSplit(baseTokens, candidateText)
+            }
+        }
+        for (suffixLen in 1..maxSuffix) {
+            val splitIdx = effectiveTokens.size - suffixLen
+            val candidateTrigger = effectiveTokens.copyOfRange(splitIdx, effectiveTokens.size)
+            val candidateText = detokenizer(candidateTrigger)?.trimEnd('\u0000')
+            if (!candidateText.isNullOrEmpty()) {
+                val baseTokens = if (splitIdx == 0) IntArray(0) else effectiveTokens.copyOfRange(0, splitIdx)
+                return ContextSplit(baseTokens, candidateText)
+            }
+        }
+        val fullText = detokenizer(effectiveTokens)?.trimEnd('\u0000')
+        if (fullText.isNullOrBlank()) return null
+        return ContextSplit(IntArray(0), fullText)
+    }
+
+    private fun detokenizeFallbackTail(contextTokens: IntArray): String? {
+        val tailCount = minOf(contextTokens.size, FALLBACK_CONTEXT_TAIL_TOKENS)
+        val tailTokens = if (tailCount == contextTokens.size) {
+            contextTokens
+        } else {
+            contextTokens.copyOfRange(contextTokens.size - tailCount, contextTokens.size)
+        }
+        return detokenizer(tailTokens)?.trimEnd('\u0000')
+    }
+
+    private fun runStatefulOrFallbackDraft(contextTokens: IntArray, cappedK: Int): SessionDraftResult? {
+        val canUseClone = synchronized(lifecycleLock) { cloneSupported }
+        if (canUseClone) {
+            val factory = resolveSessionFactory()
+            if (factory != null) {
+                val split = splitContextForSession(contextTokens) ?: return null
+                val stateful = runStatefulSessionDraft(factory, split, cappedK)
+                if (stateful != null) {
+                    return stateful
+                }
+            }
+        }
+        val fallbackStartNs = clockNanos()
+        val decodedContext = detokenizeFallbackTail(contextTokens)
+        if (closed.get() || decodedContext.isNullOrBlank()) {
+            return null
+        }
+        val outcome = if (testFallbackDraftProvider != null) {
+            testFallbackDraftProvider.invoke(decodedContext, cappedK)
+        } else {
+            runFallbackConversationDraft(decodedContext, cappedK)
+        }
+        val draftMs = (clockNanos() - fallbackStartNs) / 1_000_000L
+        return SessionDraftResult(
+            outcome = outcome,
+            usedClone = false,
+            didReset = false,
+            prefillTokens = 0,
+            prefillMs = 0L,
+            draftMs = draftMs
+        )
+    }
+
+    private fun runStatefulSessionDraft(
+        factory: DraftSessionFactory,
+        split: ContextSplit,
+        cappedK: Int
+    ): SessionDraftResult? {
+        return synchronized(sessionLock) {
+            if (closed.get()) return@synchronized null
+            val stillCloneSupported = synchronized(lifecycleLock) { cloneSupported }
+            if (!stillCloneSupported) return@synchronized null
+
+            val baseTokens = split.baseTokens
+            val triggerTokenReserve = MAX_TRIGGER_SUFFIX_TOKENS
+            val maxCommittedBudget = (maxNumTokens - CONTEXT_HEADROOM_TOKENS - triggerTokenReserve).coerceAtLeast(128)
+            var didReset = false
+            var prefillTokenCount = 0
+            val prefillStartNs = clockNanos()
+
+            try {
+                val existing = baseSession
+                val overlapLen = if (existing != null && !lastPrefillHadReplacementChar) {
+                    findSlidingOverlapLength(committedTokens, baseTokens)
+                } else {
+                    -1
+                }
+                val canReuseIncremental = overlapLen >= 0 &&
+                    (committedTotalTokens + (baseTokens.size - overlapLen)) <= maxCommittedBudget
+                var reused = false
+                if (existing != null && canReuseIncremental) {
+                    val deltaCount = baseTokens.size - overlapLen
+                    if (deltaCount == 0) {
+                        committedTokens = baseTokens.copyOf()
+                        reused = true
+                    } else {
+                        val deltaTokens = baseTokens.copyOfRange(overlapLen, baseTokens.size)
+                        val deltaText = detokenizer(deltaTokens)?.trimEnd('\u0000')
+                        if (deltaText == null || !deltaText.contains('\uFFFD')) {
+                            if (!deltaText.isNullOrEmpty()) {
+                                existing.runPrefill(deltaText)
+                            }
+                            prefillTokenCount = deltaCount
+                            committedTokens = baseTokens.copyOf()
+                            committedTotalTokens += deltaCount
+                            reused = true
+                        }
+                    }
+                }
+                if (!reused) {
+                    closeBaseSessionLocked()
+                    val fresh = factory.createSession()
+                    baseSession = fresh
+                    didReset = true
+                    if (baseTokens.isNotEmpty()) {
+                        val baseText = detokenizer(baseTokens)?.trimEnd('\u0000')
+                        if (!baseText.isNullOrEmpty()) {
+                            fresh.runPrefill(baseText)
+                            lastPrefillHadReplacementChar = baseText.contains('\uFFFD')
+                        } else {
+                            lastPrefillHadReplacementChar = false
+                        }
+                        prefillTokenCount = baseTokens.size
+                        committedTokens = baseTokens.copyOf()
+                        committedTotalTokens = baseTokens.size
+                    } else {
+                        committedTokens = IntArray(0)
+                        committedTotalTokens = 0
+                        lastPrefillHadReplacementChar = false
+                    }
+                }
+            } catch (e: Throwable) {
+                closeBaseSessionLocked()
+                throw e
+            }
+
+            val prefillMs = (clockNanos() - prefillStartNs) / 1_000_000L
+            if (closed.get()) return@synchronized null
+
+            val activeBase = baseSession ?: return@synchronized null
+            val cloned = try {
+                activeBase.clone()
+            } catch (e: Throwable) {
+                closeBaseSessionLocked()
+                synchronized(lifecycleLock) {
+                    cloneSupported = false
+                }
+                safeLogWarn(
+                    "Session.clone() unsupported on ${activeBackendLabel.get()} (${e.message}); " +
+                        "falling back to stateless Conversation without cancelProcess()"
+                )
+                return@synchronized null
+            }
+
+            val draftStartNs = clockNanos()
+            activeDraftSession.set(cloned)
+            val outcome = try {
+                cloned.use { draftSession ->
+                    draftSession.generateStream(
+                        inputText = split.triggerText,
+                        maxDraftK = cappedK,
+                        timeoutMs = timeoutMs,
+                        isClosed = { closed.get() }
+                    )
+                }
+            } finally {
+                activeDraftSession.compareAndSet(cloned, null)
+            }
+            val draftMs = (clockNanos() - draftStartNs) / 1_000_000L
+            SessionDraftResult(
+                outcome = outcome,
+                usedClone = true,
+                didReset = didReset,
+                prefillTokens = prefillTokenCount,
+                prefillMs = prefillMs,
+                draftMs = draftMs
+            )
+        }
+    }
+
+    private fun closeBaseSessionLocked() {
+        val session = baseSession
+        baseSession = null
+        committedTokens = IntArray(0)
+        committedTotalTokens = 0
+        lastPrefillHadReplacementChar = false
+        if (session != null) {
+            try {
+                session.close()
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     private fun evaluateMatchingPendingDraftLocked(contextTokens: IntArray) {
@@ -433,6 +892,7 @@ class EdgeTpuExternalDrafter private constructor(
             if (offset >= 0) {
                 pendingDrafts.removeAt(idx)
                 val matched = countAcceptedPrefix(entry.draftedTokens, contextTokens, offset)
+                acceptedTokenCount += matched.toLong()
                 recordAcceptanceLocked(matched)
                 return
             }
@@ -461,7 +921,7 @@ class EdgeTpuExternalDrafter private constructor(
         safeLogWarn("EdgeTPU drafter circuit-breaker tripped ($reason); bypassing for $circuitBreakerCooldownSteps steps")
     }
 
-    private fun runLiteRtDraft(decodedContext: String, maxDraftK: Int): LiteRtDraftOutcome {
+    private fun runFallbackConversationDraft(decodedContext: String, maxDraftK: Int): LiteRtDraftOutcome {
         val eng = synchronized(lifecycleLock) {
             if (closed.get()) null else engine
         } ?: return LiteRtDraftOutcome(null, timedOut = false)
@@ -469,7 +929,6 @@ class EdgeTpuExternalDrafter private constructor(
         val prompt = "Continue the following text verbatim without repeating it:\n$decodedContext"
         val outBuf = StringBuilder()
         val latch = CountDownLatch(1)
-        val cancelled = AtomicBoolean(false)
         var timedOut = false
 
         val convCfg = ConversationConfig(
@@ -487,17 +946,13 @@ class EdgeTpuExternalDrafter private constructor(
                     Message.user(prompt),
                     object : MessageCallback {
                         override fun onMessage(message: Message) {
-                            if (closed.get() || cancelled.get()) return
-                            for (c in message.contents.contents) {
-                                if (c is Content.Text) {
-                                    outBuf.append(c.text)
+                            if (closed.get()) return
+                            synchronized(outBuf) {
+                                for (c in message.contents.contents) {
+                                    if (c is Content.Text) {
+                                        outBuf.append(c.text)
+                                    }
                                 }
-                            }
-                            if (outBuf.length >= maxDraftK * 6) {
-                                if (cancelled.compareAndSet(false, true)) {
-                                    try { conv.cancelProcess() } catch (_: Throwable) {}
-                                }
-                                latch.countDown()
                             }
                         }
 
@@ -515,24 +970,39 @@ class EdgeTpuExternalDrafter private constructor(
                 val completed = latch.await(timeoutMs, TimeUnit.MILLISECONDS)
                 if (!completed) {
                     timedOut = true
-                    if (cancelled.compareAndSet(false, true)) {
-                        try { conv.cancelProcess() } catch (_: Throwable) {}
-                    }
                 }
             } finally {
                 activeConversation.compareAndSet(conv, null)
             }
         }
-        return if (closed.get()) LiteRtDraftOutcome(null, timedOut = false) else LiteRtDraftOutcome(outBuf.toString(), timedOut = timedOut)
+        if (closed.get()) {
+            return LiteRtDraftOutcome(null, timedOut = false)
+        }
+        val text = synchronized(outBuf) { outBuf.toString() }
+        return LiteRtDraftOutcome(text, timedOut = timedOut)
     }
 
-    private fun cancelActiveConversation() {
+    private fun cancelActiveOperations() {
+        val draftSession = activeDraftSession.getAndSet(null)
+        if (draftSession != null) {
+            try {
+                draftSession.cancel()
+            } catch (_: Throwable) {
+            }
+        }
         val conv = activeConversation.getAndSet(null)
         if (conv != null) {
             try {
                 conv.cancelProcess()
             } catch (_: Throwable) {
             }
+        }
+    }
+
+    private fun safeLogInfo(message: String) {
+        try {
+            Log.i(TAG, message)
+        } catch (_: Throwable) {
         }
     }
 
