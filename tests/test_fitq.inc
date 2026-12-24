@@ -1391,7 +1391,7 @@ static void test_fitq2_code_table_and_descriptors() {
 
     EXPECT_TRUE(is_valid_rotation(1u, 16u, false));
     EXPECT_TRUE(!is_valid_rotation(1u, 16u, true));
-    EXPECT_TRUE(!is_valid_rotation(64u, 128u, true));
+    EXPECT_TRUE(!is_valid_rotation(8u, 128u, true));
     EXPECT_TRUE(is_valid_rotation(128u, 256u, true));
     EXPECT_TRUE(!is_valid_rotation(128u, 192u, true));
     EXPECT_TRUE(!is_valid_rotation(192u, 384u, true));
@@ -1801,7 +1801,7 @@ static void test_fitq2_malformed_and_bounds_rejection() {
             "{\"format\":\"FITQ\",\"version\":2,\"tile_order\":\"input_major\","
             "\"meta\":{\"shards\":[{\"file\":\"s.safetensors\",\"bytes\":100,\"data_offset\":16,\"sha256\":\"" + hex + "\",\"group\":\"g\"}],"
             "\"tensor_sha256\":{\"s\":\"" + hex + "\"},\"weights_sha256\":\"" + hex + "\"},"
-            "\"tensors\":{\"s\":{\"kind\":\"signs\",\"shape\":[64],\"parts\":{\"bits\":\"b\"},\"shard\":0,\"layer\":0,\"role\":\"signs\",\"n\":64,\"block\":64}}}";
+            "\"tensors\":{\"s\":{\"kind\":\"signs\",\"shape\":[8],\"parts\":{\"bits\":\"b\"},\"shard\":0,\"layer\":0,\"role\":\"signs\",\"n\":8,\"block\":8}}}";
         (void)Fitq2Manifest::parse_bytes(bad_rot.data(), bad_rot.size(), false);
     }));
     EXPECT_TRUE(expect_throws([]() {
@@ -1825,4 +1825,68 @@ static void test_fitq2_malformed_and_bounds_rejection() {
             "}}";
         (void)Fitq2Manifest::parse_bytes(bad_sign_on_exact.data(), bad_sign_on_exact.size(), false);
     }));
+}
+
+static void test_fitq2_cuda_helpers_and_tp_slicing() {
+    using namespace ink::fitq2;
+    for (size_t i = 0; i < kFitq2CodeCount; ++i) {
+        EXPECT_EQ(code_index_by_id(FITQ2_CODE_TABLE[i].code_id), static_cast<int>(i));
+    }
+    EXPECT_EQ(code_index_by_id(999999), -1);
+
+    EXPECT_TRUE(is_valid_rotation(16u, 4304u, true));
+    EXPECT_TRUE(!is_valid_rotation(8u, 4304u, true));
+
+    const Fitq2CodeDesc& desc = lookup("fq3p5");
+    const size_t N = 256u;
+    const size_t K = 256u;
+    const size_t n_tiles = (N / 16u) * (K / 16u);
+    std::vector<uint8_t> streams(n_tiles * tile_bytes(desc));
+    uint32_t st = 0x13579BDFu;
+    for (size_t i = 0; i < streams.size(); ++i) {
+        st = st * 1664525u + 1013904223u;
+        streams[i] = static_cast<uint8_t>(st >> 24u);
+    }
+    std::vector<float> srow(N);
+    for (size_t i = 0; i < N; ++i) srow[i] = 0.05f + 0.001f * static_cast<float>(i);
+    std::vector<uint32_t> sin(K / 32u, 0xA5A55A5Au);
+    std::vector<uint32_t> sout(N / 32u, 0x3C3CC3C3u);
+
+    std::vector<float> full_w(N * K);
+    reconstruct_unrotated_f32(
+        desc, streams.data(), streams.size(), srow.data(), N, N, K,
+        128u, sin.data(), sin.size(), 128u, sout.data(), sout.size(),
+        full_w.data(), full_w.size(), 0.0f);
+
+    std::vector<uint8_t> r0_st, r1_st;
+    slice_packed_rows(desc, streams.data(), N, K, 0u, 128u, r0_st);
+    slice_packed_rows(desc, streams.data(), N, K, 128u, 128u, r1_st);
+    std::vector<float> w_r0(128u * K), w_r1(128u * K);
+    reconstruct_unrotated_f32(
+        desc, r0_st.data(), r0_st.size(), srow.data(), 128u, 128u, K,
+        128u, sin.data(), sin.size(), 128u, sout.data(), 4u, w_r0.data(), w_r0.size(), 0.0f);
+    reconstruct_unrotated_f32(
+        desc, r1_st.data(), r1_st.size(), srow.data() + 128u, 128u, 128u, K,
+        128u, sin.data(), sin.size(), 128u, sout.data() + 4u, 4u, w_r1.data(), w_r1.size(), 0.0f);
+    for (size_t i = 0; i < 128u * K; ++i) {
+        EXPECT_TRUE(std::fabs(w_r0[i] - full_w[i]) <= 1e-6f);
+        EXPECT_TRUE(std::fabs(w_r1[i] - full_w[128u * K + i]) <= 1e-6f);
+    }
+
+    std::vector<uint8_t> c0_st, c1_st;
+    slice_packed_cols(desc, streams.data(), N, K, 0u, 128u, c0_st);
+    slice_packed_cols(desc, streams.data(), N, K, 128u, 128u, c1_st);
+    std::vector<float> w_c0(N * 128u), w_c1(N * 128u);
+    reconstruct_unrotated_f32(
+        desc, c0_st.data(), c0_st.size(), srow.data(), N, N, 128u,
+        128u, sin.data(), 4u, 128u, sout.data(), sout.size(), w_c0.data(), w_c0.size(), 0.0f);
+    reconstruct_unrotated_f32(
+        desc, c1_st.data(), c1_st.size(), srow.data(), N, N, 128u,
+        128u, sin.data() + 4u, 4u, 128u, sout.data(), sout.size(), w_c1.data(), w_c1.size(), 0.0f);
+    for (size_t r = 0; r < N; ++r) {
+        for (size_t c = 0; c < 128u; ++c) {
+            EXPECT_TRUE(std::fabs(w_c0[r * 128u + c] - full_w[r * K + c]) <= 1e-6f);
+            EXPECT_TRUE(std::fabs(w_c1[r * 128u + c] - full_w[r * K + 128u + c]) <= 1e-6f);
+        }
+    }
 }

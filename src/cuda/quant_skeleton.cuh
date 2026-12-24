@@ -388,7 +388,7 @@ inline void launch_fwht_rot(
 }
 
 /** Accumulates one 16-row tile strip across K for M==1 using a Decoder policy. */
-template <typename Decoder, uint32_t WARPS_K, bool DirectOut, bool OutBf16>
+template <typename Decoder, uint32_t WARPS_K, bool DirectOut, bool OutBf16, bool InputMajor = false>
 __global__ void quant_linear_tiled_gemv_kernel(
     const float* __restrict__ x_rot,
     const uint32_t* __restrict__ streams,
@@ -415,7 +415,8 @@ __global__ void quant_linear_tiled_gemv_kernel(
     float x_sum = 0.0f;
 
     for (uint32_t tj = warp_id; tj < nt_k; tj += WARPS_K) {
-        const uint32_t* tw = streams + (tile_base + tj) * Decoder::kWordsPerTile;
+        size_t tile_idx = InputMajor ? (static_cast<size_t>(tj) * nt_n + ti) : (tile_base + tj);
+        const uint32_t* tw = streams + tile_idx * Decoder::kWordsPerTile;
         typename Decoder::TileRegs tr;
         Decoder::load_tile(tr, tw, lane);
         float4 xv = *reinterpret_cast<const float4*>(x_rot + (tj << 4u) + lc);
@@ -469,7 +470,7 @@ __global__ void quant_linear_tiled_gemv_kernel(
 }
 
 /** Multi-token tiled GEMM kernel reusing decoded weights across up to TM tokens. */
-template <typename Decoder, uint32_t WARPS_K, uint32_t TM, bool DirectOut, bool OutBf16>
+template <typename Decoder, uint32_t WARPS_K, uint32_t TM, bool DirectOut, bool OutBf16, bool InputMajor = false>
 __global__ void quant_linear_tiled_gemm_kernel(
     const float* __restrict__ x_rot,
     const uint32_t* __restrict__ streams,
@@ -505,7 +506,8 @@ __global__ void quant_linear_tiled_gemm_kernel(
     }
 
     for (uint32_t tj = warp_id; tj < nt_k; tj += WARPS_K) {
-        const uint32_t* tw = streams + (tile_base + tj) * Decoder::kWordsPerTile;
+        size_t tile_idx = InputMajor ? (static_cast<size_t>(tj) * nt_n + ti) : (tile_base + tj);
+        const uint32_t* tw = streams + tile_idx * Decoder::kWordsPerTile;
         typename Decoder::TileRegs tr;
         Decoder::load_tile(tr, tw, lane);
         uint32_t r0 = Decoder::decode_step(tr, lane);
@@ -578,7 +580,7 @@ __global__ void quant_linear_tiled_gemm_kernel(
 }
 
 /** Policy-based quantized linear projection for 16x16 tiled decoders. */
-template <typename Decoder>
+template <typename Decoder, bool InputMajor = false>
 struct QuantLinear {
     static void launch_f32(
         const float* x,
@@ -610,28 +612,37 @@ struct QuantLinear {
         if (M == 1u) {
             if (direct_out) {
                 if (nt_n <= 48u && nt_k >= 64u) {
-                    quant_linear_tiled_gemv_kernel<Decoder, 8u, true, false><<<nt_n, 256u, 0, stream>>>(
+                    quant_linear_tiled_gemv_kernel<Decoder, 8u, true, false, InputMajor><<<nt_n, 256u, 0, stream>>>(
                         x_eff, streams, s_row_f16, sign_out_bits, y_eff, N, K, unit, centre);
                 } else {
-                    quant_linear_tiled_gemv_kernel<Decoder, 4u, true, false><<<nt_n, 128u, 0, stream>>>(
+                    quant_linear_tiled_gemv_kernel<Decoder, 4u, true, false, InputMajor><<<nt_n, 128u, 0, stream>>>(
                         x_eff, streams, s_row_f16, sign_out_bits, y_eff, N, K, unit, centre);
                 }
             } else {
                 if (nt_n <= 48u && nt_k >= 64u) {
-                    quant_linear_tiled_gemv_kernel<Decoder, 8u, false, false><<<nt_n, 256u, 0, stream>>>(
+                    quant_linear_tiled_gemv_kernel<Decoder, 8u, false, false, InputMajor><<<nt_n, 256u, 0, stream>>>(
                         x_eff, streams, s_row_f16, nullptr, y_eff, N, K, unit, centre);
                 } else {
-                    quant_linear_tiled_gemv_kernel<Decoder, 4u, false, false><<<nt_n, 128u, 0, stream>>>(
+                    quant_linear_tiled_gemv_kernel<Decoder, 4u, false, false, InputMajor><<<nt_n, 128u, 0, stream>>>(
                         x_eff, streams, s_row_f16, nullptr, y_eff, N, K, unit, centre);
                 }
+            }
+        } else if (M > 16u) {
+            dim3 grid(nt_n, (M + 7u) >> 3u, 1u);
+            if (direct_out) {
+                quant_linear_tiled_gemm_kernel<Decoder, 4u, 8u, true, false, InputMajor><<<grid, 128u, 0, stream>>>(
+                    x_eff, streams, s_row_f16, sign_out_bits, y_eff, M, N, K, unit, centre);
+            } else {
+                quant_linear_tiled_gemm_kernel<Decoder, 4u, 8u, false, false, InputMajor><<<grid, 128u, 0, stream>>>(
+                    x_eff, streams, s_row_f16, nullptr, y_eff, M, N, K, unit, centre);
             }
         } else {
             dim3 grid(nt_n, (M + 3u) >> 2u, 1u);
             if (direct_out) {
-                quant_linear_tiled_gemm_kernel<Decoder, 4u, 4u, true, false><<<grid, 128u, 0, stream>>>(
+                quant_linear_tiled_gemm_kernel<Decoder, 4u, 4u, true, false, InputMajor><<<grid, 128u, 0, stream>>>(
                     x_eff, streams, s_row_f16, sign_out_bits, y_eff, M, N, K, unit, centre);
             } else {
-                quant_linear_tiled_gemm_kernel<Decoder, 4u, 4u, false, false><<<grid, 128u, 0, stream>>>(
+                quant_linear_tiled_gemm_kernel<Decoder, 4u, 4u, false, false, InputMajor><<<grid, 128u, 0, stream>>>(
                     x_eff, streams, s_row_f16, nullptr, y_eff, M, N, K, unit, centre);
             }
         }
@@ -669,37 +680,51 @@ struct QuantLinear {
             if (direct_out) {
                 if (out_bf16) {
                     if (nt_n <= 48u && nt_k >= 64u) {
-                        quant_linear_tiled_gemv_kernel<Decoder, 8u, true, true><<<nt_n, 256u, 0, stream>>>(
+                        quant_linear_tiled_gemv_kernel<Decoder, 8u, true, true, InputMajor><<<nt_n, 256u, 0, stream>>>(
                             x_rot_scratch, streams, s_row_f16, sign_out_bits, y_direct, N, K, unit, centre);
                     } else {
-                        quant_linear_tiled_gemv_kernel<Decoder, 4u, true, true><<<nt_n, 128u, 0, stream>>>(
+                        quant_linear_tiled_gemv_kernel<Decoder, 4u, true, true, InputMajor><<<nt_n, 128u, 0, stream>>>(
                             x_rot_scratch, streams, s_row_f16, sign_out_bits, y_direct, N, K, unit, centre);
                     }
                 } else {
-                    quant_linear_tiled_gemv_kernel<Decoder, 4u, true, false><<<nt_n, 128u, 0, stream>>>(
+                    quant_linear_tiled_gemv_kernel<Decoder, 4u, true, false, InputMajor><<<nt_n, 128u, 0, stream>>>(
                         x_rot_scratch, streams, s_row_f16, sign_out_bits, y_direct, N, K, unit, centre);
                 }
             } else {
                 if (nt_n <= 48u && nt_k >= 64u) {
-                    quant_linear_tiled_gemv_kernel<Decoder, 8u, false, false><<<nt_n, 256u, 0, stream>>>(
+                    quant_linear_tiled_gemv_kernel<Decoder, 8u, false, false, InputMajor><<<nt_n, 256u, 0, stream>>>(
                         x_rot_scratch, streams, s_row_f16, nullptr, y_tilde_scratch, N, K, unit, centre);
                 } else {
-                    quant_linear_tiled_gemv_kernel<Decoder, 4u, false, false><<<nt_n, 128u, 0, stream>>>(
+                    quant_linear_tiled_gemv_kernel<Decoder, 4u, false, false, InputMajor><<<nt_n, 128u, 0, stream>>>(
                         x_rot_scratch, streams, s_row_f16, nullptr, y_tilde_scratch, N, K, unit, centre);
                 }
+            }
+        } else if (M > 16u) {
+            dim3 grid(nt_n, (M + 7u) >> 3u, 1u);
+            if (direct_out) {
+                if (out_bf16) {
+                    quant_linear_tiled_gemm_kernel<Decoder, 4u, 8u, true, true, InputMajor><<<grid, 128u, 0, stream>>>(
+                        x_rot_scratch, streams, s_row_f16, sign_out_bits, y_direct, M, N, K, unit, centre);
+                } else {
+                    quant_linear_tiled_gemm_kernel<Decoder, 4u, 8u, true, false, InputMajor><<<grid, 128u, 0, stream>>>(
+                        x_rot_scratch, streams, s_row_f16, sign_out_bits, y_direct, M, N, K, unit, centre);
+                }
+            } else {
+                quant_linear_tiled_gemm_kernel<Decoder, 4u, 8u, false, false, InputMajor><<<grid, 128u, 0, stream>>>(
+                    x_rot_scratch, streams, s_row_f16, nullptr, y_tilde_scratch, M, N, K, unit, centre);
             }
         } else {
             dim3 grid(nt_n, (M + 3u) >> 2u, 1u);
             if (direct_out) {
                 if (out_bf16) {
-                    quant_linear_tiled_gemm_kernel<Decoder, 4u, 4u, true, true><<<grid, 128u, 0, stream>>>(
+                    quant_linear_tiled_gemm_kernel<Decoder, 4u, 4u, true, true, InputMajor><<<grid, 128u, 0, stream>>>(
                         x_rot_scratch, streams, s_row_f16, sign_out_bits, y_direct, M, N, K, unit, centre);
                 } else {
-                    quant_linear_tiled_gemm_kernel<Decoder, 4u, 4u, true, false><<<grid, 128u, 0, stream>>>(
+                    quant_linear_tiled_gemm_kernel<Decoder, 4u, 4u, true, false, InputMajor><<<grid, 128u, 0, stream>>>(
                         x_rot_scratch, streams, s_row_f16, sign_out_bits, y_direct, M, N, K, unit, centre);
                 }
             } else {
-                quant_linear_tiled_gemm_kernel<Decoder, 4u, 4u, false, false><<<grid, 128u, 0, stream>>>(
+                quant_linear_tiled_gemm_kernel<Decoder, 4u, 4u, false, false, InputMajor><<<grid, 128u, 0, stream>>>(
                     x_rot_scratch, streams, s_row_f16, nullptr, y_tilde_scratch, M, N, K, unit, centre);
             }
         }
@@ -1039,7 +1064,7 @@ struct QuantLinearRowwise {
 };
 
 /** Warp-tiled MoE projection kernel parameterized on a DecoderDispatcher policy. */
-template <typename DecoderDispatcher, typename ExpertDesc, uint32_t WARPS_K, bool IsGateUp>
+template <typename DecoderDispatcher, typename ExpertDesc, uint32_t WARPS_K, bool IsGateUp, bool InputMajor = false>
 __global__ void quant_moe_proj_tiled_kernel(
     const float* __restrict__ x_rot,
     const int32_t* __restrict__ topk_ids,
@@ -1078,8 +1103,13 @@ __global__ void quant_moe_proj_tiled_kernel(
     uint32_t lr = lane >> 2u;
     float acc0 = 0.0f;
     float acc1 = 0.0f;
-    DecoderDispatcher::template dot_tile_strip<WARPS_K>(
-        code_id, base_st, xm, ti, nt_k, warp_id, lane, centre, acc0, acc1);
+    if constexpr (InputMajor) {
+        DecoderDispatcher::template dot_tile_strip_im<WARPS_K>(
+            code_id, base_st, xm, ti, nt_n, nt_k, warp_id, lane, centre, acc0, acc1);
+    } else {
+        DecoderDispatcher::template dot_tile_strip<WARPS_K>(
+            code_id, base_st, xm, ti, nt_k, warp_id, lane, centre, acc0, acc1);
+    }
 
     if ((lane & 3u) == 0u) {
         smem[warp_id][lr] = acc0;
@@ -1099,7 +1129,7 @@ __global__ void quant_moe_proj_tiled_kernel(
 }
 
 /** Fused MoE gate_up -> post-rot -> SwiGLU -> pre-rot kernel operating on chunk-aligned slices. */
-template <typename DecoderDispatcher, typename ExpertDesc, uint32_t WARPS>
+template <typename DecoderDispatcher, typename ExpertDesc, uint32_t WARPS, bool InputMajor = false>
 __global__ void quant_moe_fused_gu_swiglu_prerot_kernel(
     const float* __restrict__ x_rot,
     const int32_t* __restrict__ topk_ids,
@@ -1135,6 +1165,7 @@ __global__ void quant_moe_fused_gu_swiglu_prerot_kernel(
     const float* xm = x_rot + static_cast<size_t>(tok) * D;
     const uint32_t* base_st = gu_streams + d.gu_streams_off;
     uint32_t nt_k = D >> 4u;
+    uint32_t nt_n = (inter * 2u) >> 4u;
     uint32_t n_tiles = chunk >> 4u;
     uint32_t warp_id = threadIdx.x >> 5u;
     uint32_t lane = threadIdx.x & 31u;
@@ -1148,8 +1179,13 @@ __global__ void quant_moe_fused_gu_swiglu_prerot_kernel(
         uint32_t ti = (is_up ? ti_up0 : ti_gate0) + local_t;
         float acc0 = 0.0f;
         float acc1 = 0.0f;
-        DecoderDispatcher::template dot_tile_strip<1u>(
-            d.gu_code_id, base_st, xm, ti, nt_k, 0u, lane, d.gu_centre, acc0, acc1);
+        if constexpr (InputMajor) {
+            DecoderDispatcher::template dot_tile_strip_im<1u>(
+                d.gu_code_id, base_st, xm, ti, nt_n, nt_k, 0u, lane, d.gu_centre, acc0, acc1);
+        } else {
+            DecoderDispatcher::template dot_tile_strip<1u>(
+                d.gu_code_id, base_st, xm, ti, nt_k, 0u, lane, d.gu_centre, acc0, acc1);
+        }
         if ((lane & 3u) == 0u) {
             uint32_t r0 = (local_t << 4u) + lr;
             uint32_t r1 = r0 + 8u;
@@ -1392,7 +1428,7 @@ __global__ void quant_moe_reduce_smem_bf16_kernel(
 }
 
 /** Fused MoE down -> post-rot -> weighted top-K reduce kernel with zero dn_tilde global traffic. */
-template <typename DecoderDispatcher, typename ExpertDesc, uint32_t WARPS>
+template <typename DecoderDispatcher, typename ExpertDesc, uint32_t WARPS, bool InputMajor = false>
 __global__ void quant_moe_fused_down_reduce_bf16_kernel(
     const float* __restrict__ act_rot,
     const int32_t* __restrict__ topk_ids,
@@ -1420,6 +1456,7 @@ __global__ void quant_moe_fused_down_reduce_bf16_kernel(
     uint32_t warp_id = threadIdx.x >> 5u;
     uint32_t lane = threadIdx.x & 31u;
     uint32_t lr = lane >> 2u;
+    uint32_t nt_n = D >> 4u;
     uint32_t nt_k = inter >> 4u;
     uint32_t n_tiles = B >> 4u;
     uint32_t ti0 = base >> 4u;
@@ -1437,8 +1474,13 @@ __global__ void quant_moe_fused_down_reduce_bf16_kernel(
             uint32_t ti = ti0 + t;
             float acc0 = 0.0f;
             float acc1 = 0.0f;
-            DecoderDispatcher::template dot_tile_strip<1u>(
-                d.dn_code_id, base_st, xm, ti, nt_k, 0u, lane, d.dn_centre, acc0, acc1);
+            if constexpr (InputMajor) {
+                DecoderDispatcher::template dot_tile_strip_im<1u>(
+                    d.dn_code_id, base_st, xm, ti, nt_n, nt_k, 0u, lane, d.dn_centre, acc0, acc1);
+            } else {
+                DecoderDispatcher::template dot_tile_strip<1u>(
+                    d.dn_code_id, base_st, xm, ti, nt_k, 0u, lane, d.dn_centre, acc0, acc1);
+            }
             if ((lane & 3u) == 0u) {
                 uint32_t r0 = (t << 4u) + lr;
                 uint32_t r1 = r0 + 8u;
@@ -1471,7 +1513,7 @@ __global__ void quant_moe_fused_down_reduce_bf16_kernel(
 }
 
 /** Policy-based fused quantized MoE layer launcher. */
-template <typename DecoderDispatcher, typename ExpertDesc>
+template <typename DecoderDispatcher, typename ExpertDesc, bool InputMajor = false>
 struct QuantMoE {
     static void launch_bf16(
         const __nv_bfloat16* x_bf16,
@@ -1513,14 +1555,14 @@ struct QuantMoE {
                                  (slots * (inter / chunk) >= 32u);
         if (can_fuse_gu) {
             dim3 grid(inter / chunk, slots, 1u);
-            quant_moe_fused_gu_swiglu_prerot_kernel<DecoderDispatcher, ExpertDesc, 8u>
+            quant_moe_fused_gu_swiglu_prerot_kernel<DecoderDispatcher, ExpertDesc, 8u, InputMajor>
                 <<<grid, 256u, static_cast<size_t>(chunk * 2u) * sizeof(float), stream>>>(
                     x_rot_scratch, topk_ids, descs, gu_streams, gu_srow_f16,
                     gu_osigns, dn_isigns, act_rot_scratch,
                     slots, K_top, D, inter, chunk, gu_rot_out, dn_rot_in);
         } else {
             dim3 gu_grid(inter2 >> 4u, slots, 1u);
-            quant_moe_proj_tiled_kernel<DecoderDispatcher, ExpertDesc, 4u, true><<<gu_grid, 128u, 0, stream>>>(
+            quant_moe_proj_tiled_kernel<DecoderDispatcher, ExpertDesc, 4u, true, InputMajor><<<gu_grid, 128u, 0, stream>>>(
                 x_rot_scratch, topk_ids, descs, gu_streams, gu_srow_f16,
                 gu_tilde_scratch, slots, K_top, inter2, D);
             quant_moe_mid_kernel<ExpertDesc><<<slots, 256u, static_cast<size_t>(inter2) * sizeof(float), stream>>>(
@@ -1534,7 +1576,7 @@ struct QuantMoE {
                                  (T * (D / drout) >= 32u);
         if (can_fuse_dn) {
             dim3 grid(D / drout, T, 1u);
-            quant_moe_fused_down_reduce_bf16_kernel<DecoderDispatcher, ExpertDesc, 8u>
+            quant_moe_fused_down_reduce_bf16_kernel<DecoderDispatcher, ExpertDesc, 8u, InputMajor>
                 <<<grid, 256u, static_cast<size_t>(drout * 2u) * sizeof(float), stream>>>(
                     act_rot_scratch, topk_ids, topk_w, descs, dn_streams, dn_srow_f16,
                     dn_osigns, out_bf16, T, K_top, D, inter, drout);
@@ -1543,7 +1585,7 @@ struct QuantMoE {
 
         {
             dim3 dn_grid(D >> 4u, slots, 1u);
-            quant_moe_proj_tiled_kernel<DecoderDispatcher, ExpertDesc, 4u, false><<<dn_grid, 128u, 0, stream>>>(
+            quant_moe_proj_tiled_kernel<DecoderDispatcher, ExpertDesc, 4u, false, InputMajor><<<dn_grid, 128u, 0, stream>>>(
                 act_rot_scratch, topk_ids, descs, dn_streams, dn_srow_f16,
                 dn_tilde_scratch, slots, K_top, D, inter);
         }
@@ -2419,6 +2461,622 @@ __global__ void quant_h128_moe_down_accum_kernel(
         atomicAdd(&oh[3], rw * v3 * f16_bits_to_f32(ds[3]));
     }
 }
+
+enum class Fitq2Family : uint8_t {
+    V16Lin = 0,
+    V16Tern = 1,
+    U4V8 = 2,
+    Q2 = 3,
+    Q3 = 4,
+    Q4 = 5
+};
+
+/** Device-side FITQ 2.0 trellis decoder covering all 15 trellis codes (fq0p5..fq6) and 6 trellis families. */
+template <uint32_t CodeIdx>
+struct Fitq2TrellisDecoder {
+    static constexpr Fitq2Family kFamily =
+        (CodeIdx == 0u) ? Fitq2Family::V16Lin :
+        (CodeIdx == 1u) ? Fitq2Family::V16Tern :
+        (CodeIdx == 2u) ? Fitq2Family::U4V8 :
+        (CodeIdx == 3u || CodeIdx == 4u || CodeIdx == 5u || CodeIdx == 8u || CodeIdx == 9u) ? Fitq2Family::Q2 :
+        (CodeIdx == 14u) ? Fitq2Family::Q4 : Fitq2Family::Q3;
+
+    static constexpr uint32_t kV =
+        (CodeIdx <= 1u) ? 16u :
+        (CodeIdx <= 4u) ? 8u : 4u;
+
+    static constexpr uint32_t kL =
+        (CodeIdx == 9u || CodeIdx == 13u) ? 24u : 32u;
+
+    static constexpr uint32_t kKs =
+        (CodeIdx == 0u || CodeIdx == 2u || CodeIdx == 6u || CodeIdx == 8u || CodeIdx == 10u || CodeIdx == 12u || CodeIdx == 14u) ? 8u :
+        (CodeIdx == 1u || CodeIdx == 4u) ? 12u :
+        (CodeIdx == 3u || CodeIdx == 7u || CodeIdx == 11u) ? 10u :
+        (CodeIdx == 5u) ? 7u : 6u;
+
+    static constexpr uint32_t kFineBits =
+        (CodeIdx <= 7u) ? 0u :
+        (CodeIdx == 8u) ? 1u :
+        (CodeIdx <= 11u) ? 2u :
+        (CodeIdx == 12u) ? 3u : 4u;
+
+    static constexpr uint32_t kSc =
+        (CodeIdx == 12u) ? 4u :
+        (CodeIdx >= 13u) ? 3u : 1u;
+
+    static constexpr uint32_t kDelta =
+        (CodeIdx <= 7u) ? 0u :
+        (CodeIdx == 8u) ? 8u :
+        (CodeIdx == 12u) ? 7u : 4u;
+
+    static constexpr uint32_t kWc = (8u * kKs) / kV;
+    static constexpr uint32_t kWordsPerTile = kWc + 8u * kFineBits;
+
+    struct TileRegs {
+        uint32_t w0;
+        uint32_t w1;
+
+        __device__ __forceinline__ uint32_t get_lo(uint32_t idx) const {
+            return __shfl_sync(0xFFFFFFFFu, w0, idx);
+        }
+
+        __device__ __forceinline__ uint32_t get(uint32_t idx) const {
+            if constexpr (kWordsPerTile <= 32u) {
+                return __shfl_sync(0xFFFFFFFFu, w0, idx);
+            } else {
+                uint32_t lo = __shfl_sync(0xFFFFFFFFu, w0, idx & 31u);
+                uint32_t hi = __shfl_sync(0xFFFFFFFFu, w1, idx & 31u);
+                return (idx < 32u) ? lo : hi;
+            }
+        }
+    };
+
+    __device__ __forceinline__ static void load_tile(TileRegs& tr, const uint32_t* __restrict__ tw, uint32_t lane) {
+        if constexpr (kWordsPerTile <= 32u) {
+            tr.w0 = (lane < kWordsPerTile) ? __ldg(tw + lane) : 0u;
+            tr.w1 = 0u;
+        } else {
+            tr.w0 = __ldg(tw + lane);
+            tr.w1 = (lane + 32u < kWordsPerTile) ? __ldg(tw + lane + 32u) : 0u;
+        }
+    }
+
+    __device__ __forceinline__ static uint32_t window(const TileRegs& tr, uint32_t t) {
+        uint32_t end = kKs * (t + 1u);
+        uint32_t w = (end - 1u) >> 5u;
+        uint32_t prev_idx = (w != 0u) ? (w - 1u) : (kWc - 1u);
+        uint32_t prev = tr.get_lo(prev_idx);
+        uint32_t cur = tr.get_lo(w);
+        uint32_t shift = ((w + 1u) << 5u) - end;
+        uint32_t val = __funnelshift_r(cur, prev, shift);
+        if constexpr (kL == 32u) return val;
+        else return val & ((1u << kL) - 1u);
+    }
+
+    __device__ __forceinline__ static uint32_t decode_fine_u32(const TileRegs& tr, uint32_t t) {
+        if constexpr (kFineBits == 0u) {
+            return 0u;
+        } else if constexpr (kFineBits == 1u) {
+            uint32_t u = tr.get_lo(kWc + (t >> 3u));
+            return (u >> (t & 7u)) & 0x01010101u;
+        } else if constexpr (kFineBits == 2u) {
+            uint32_t u = tr.get(kWc + (t >> 2u));
+            return (u >> (2u * (t & 3u))) & 0x03030303u;
+        } else if constexpr (kFineBits == 3u) {
+            uint32_t base_w = kWc + 3u * (t >> 3u);
+            uint32_t s = t & 7u;
+            uint32_t u0 = tr.get(base_w + 0u);
+            uint32_t u1 = tr.get(base_w + 1u);
+            uint32_t u2 = tr.get(base_w + 2u);
+            uint32_t r0 = u0 & 0x07070707u;
+            uint32_t r1 = (u0 >> 3u) & 0x07070707u;
+            uint32_t r2 = u1 & 0x07070707u;
+            uint32_t r3 = (u1 >> 3u) & 0x07070707u;
+            uint32_t r4 = u2 & 0x07070707u;
+            uint32_t r5 = (u2 >> 3u) & 0x07070707u;
+            uint32_t r6 = ((u0 >> 6u) & 0x03030303u) | ((u1 >> 4u) & 0x04040404u);
+            uint32_t r7 = ((u1 >> 7u) & 0x01010101u) | ((u2 >> 5u) & 0x06060606u);
+            uint32_t lo = (s < 2u) ? ((s == 0u) ? r0 : r1) : ((s == 2u) ? r2 : r3);
+            uint32_t hi = (s < 6u) ? ((s == 4u) ? r4 : r5) : ((s == 6u) ? r6 : r7);
+            return (s < 4u) ? lo : hi;
+        } else {
+            uint32_t u = tr.get(kWc + (t >> 1u));
+            return (u >> (4u * (t & 1u))) & 0x0F0F0F0Fu;
+        }
+    }
+
+    __device__ __forceinline__ static uint32_t decode_step(const TileRegs& tr, uint32_t step4) {
+        constexpr uint32_t k0_0 = 0xA4B0A0D3u;
+        constexpr uint32_t k0_1 = 0x56A38BFBu;
+        constexpr uint32_t k0_2 = 0x67BC822Du;
+        constexpr uint32_t k0_3 = 0xED744423u;
+        constexpr uint32_t k1_0 = 0xCA260199u;
+        constexpr uint32_t k1_1 = 0xE0A3BAE7u;
+        constexpr uint32_t k1_2 = 0x30541CA5u;
+        constexpr uint32_t k1_3 = 0x6764AA37u;
+
+        uint32_t t = (kV == 16u) ? (step4 >> 2u) : ((kV == 8u) ? (step4 >> 1u) : step4);
+        uint32_t group = (kV == 16u) ? (step4 & 3u) : ((kV == 8u) ? (step4 & 1u) : 0u);
+        uint32_t x = window(tr, t);
+        uint32_t ph = t & 3u;
+        uint32_t m0 = (ph == 0u) ? k0_0 : ((ph == 1u) ? k0_1 : ((ph == 2u) ? k0_2 : k0_3));
+        uint32_t a = x * m0;
+
+        if constexpr (kFamily == Fitq2Family::V16Lin) {
+            return (a >> (2u * group)) & 0x03030303u;
+        } else if constexpr (kFamily == Fitq2Family::V16Tern) {
+            uint32_t v = (a >> (2u * group)) & 0x03030303u;
+            return (v & 0x01010101u) + ((v >> 1u) & 0x01010101u);
+        } else if constexpr (kFamily == Fitq2Family::U4V8) {
+            return (a >> (4u * group)) & 0x0F0F0F0Fu;
+        } else {
+            uint32_t m1 = (ph == 0u) ? k1_0 : ((ph == 1u) ? k1_1 : ((ph == 2u) ? k1_2 : k1_3));
+            uint32_t b = x * m1;
+            uint32_t u = (kV == 8u && group != 0u) ? b : a;
+            uint32_t coarse = (u & 0x0F0F0F0Fu) + ((u >> 4u) & 0x0F0F0F0Fu);
+            if constexpr (kFamily == Fitq2Family::Q3 || kFamily == Fitq2Family::Q4) {
+                coarse += (b & 0x0F0F0F0Fu);
+            }
+            if constexpr (kFamily == Fitq2Family::Q4) {
+                coarse += ((b >> 4u) & 0x0F0F0F0Fu);
+            }
+            if constexpr (kFineBits == 0u) {
+                return coarse;
+            } else {
+                uint32_t fv = decode_fine_u32(tr, t);
+                return kSc * coarse + kDelta * fv;
+            }
+        }
+    }
+};
+
+/** Device-side FITQ 2.0 plain8 row-wise decoder (7th family). */
+struct Fitq2Plain8Decoder {
+    __device__ __forceinline__ static void accumulate_u16(
+        uint4 wv, float4 x0, float4 x1, float4 x2, float4 x3, float& acc, float& x_sum) {
+        x_sum += (x0.x + x0.y + x0.z + x0.w) + (x1.x + x1.y + x1.z + x1.w) +
+                 (x2.x + x2.y + x2.z + x2.w) + (x3.x + x3.y + x3.z + x3.w);
+        acc = fmaf(static_cast<float>(wv.x & 0xFFu), x0.x, acc);
+        acc = fmaf(static_cast<float>((wv.x >> 8u) & 0xFFu), x0.y, acc);
+        acc = fmaf(static_cast<float>((wv.x >> 16u) & 0xFFu), x0.z, acc);
+        acc = fmaf(static_cast<float>((wv.x >> 24u) & 0xFFu), x0.w, acc);
+        acc = fmaf(static_cast<float>(wv.y & 0xFFu), x1.x, acc);
+        acc = fmaf(static_cast<float>((wv.y >> 8u) & 0xFFu), x1.y, acc);
+        acc = fmaf(static_cast<float>((wv.y >> 16u) & 0xFFu), x1.z, acc);
+        acc = fmaf(static_cast<float>((wv.y >> 24u) & 0xFFu), x1.w, acc);
+        acc = fmaf(static_cast<float>(wv.z & 0xFFu), x2.x, acc);
+        acc = fmaf(static_cast<float>((wv.z >> 8u) & 0xFFu), x2.y, acc);
+        acc = fmaf(static_cast<float>((wv.z >> 16u) & 0xFFu), x2.z, acc);
+        acc = fmaf(static_cast<float>((wv.z >> 24u) & 0xFFu), x2.w, acc);
+        acc = fmaf(static_cast<float>(wv.w & 0xFFu), x3.x, acc);
+        acc = fmaf(static_cast<float>((wv.w >> 8u) & 0xFFu), x3.y, acc);
+        acc = fmaf(static_cast<float>((wv.w >> 16u) & 0xFFu), x3.z, acc);
+        acc = fmaf(static_cast<float>((wv.w >> 24u) & 0xFFu), x3.w, acc);
+    }
+
+    __device__ __forceinline__ static void accumulate_u8(
+        uint2 wv, float4 x0, float4 x1, float& acc, float& x_sum) {
+        x_sum += (x0.x + x0.y + x0.z + x0.w) + (x1.x + x1.y + x1.z + x1.w);
+        acc = fmaf(static_cast<float>(wv.x & 0xFFu), x0.x, acc);
+        acc = fmaf(static_cast<float>((wv.x >> 8u) & 0xFFu), x0.y, acc);
+        acc = fmaf(static_cast<float>((wv.x >> 16u) & 0xFFu), x0.z, acc);
+        acc = fmaf(static_cast<float>((wv.x >> 24u) & 0xFFu), x0.w, acc);
+        acc = fmaf(static_cast<float>(wv.y & 0xFFu), x1.x, acc);
+        acc = fmaf(static_cast<float>((wv.y >> 8u) & 0xFFu), x1.y, acc);
+        acc = fmaf(static_cast<float>((wv.y >> 16u) & 0xFFu), x1.z, acc);
+        acc = fmaf(static_cast<float>((wv.y >> 24u) & 0xFFu), x1.w, acc);
+    }
+
+    __device__ __forceinline__ static float decode_u8(uint8_t b) {
+        return static_cast<float>(static_cast<int>(b) - 128);
+    }
+
+    __device__ __forceinline__ static float finalize_lane(float acc, float x_sum) {
+        return fmaf(-128.0f, x_sum, acc);
+    }
+};
+
+/** Device descriptor for a FITQ 2.0 matrix (trellis packed or plain8). */
+struct Fitq2Matrix {
+    const uint32_t* streams = nullptr;
+    const uint8_t* u8 = nullptr;
+    const uint16_t* s_row = nullptr;
+    const uint32_t* sign_in = nullptr;
+    const uint32_t* sign_out = nullptr;
+    uint32_t N = 0u;
+    uint32_t K = 0u;
+    uint32_t code_idx = 0u;
+    uint32_t rot_in = 1u;
+    uint32_t rot_out = 1u;
+    float unit = 0.0f;
+    float centre = 0.0f;
+    bool is_plain8 = false;
+};
+
+/** Input-major FITQ 2.0 tile strip dispatcher for MoE layers with mixed codes per expert. */
+struct Fitq2MoeDecoderDispatcher {
+    template <typename Decoder, uint32_t WARPS_K>
+    __device__ __forceinline__ static void dot_strip_im_impl(
+        const uint32_t* __restrict__ base_st,
+        const float* __restrict__ xm,
+        uint32_t ti,
+        uint32_t nt_n,
+        uint32_t nt_k,
+        uint32_t warp_id,
+        uint32_t lane,
+        float centre,
+        float& acc0,
+        float& acc1) {
+        uint32_t lc = (lane & 3u) << 2u;
+        float a0 = 0.0f;
+        float a1 = 0.0f;
+        float x_sum = 0.0f;
+        for (uint32_t tj = warp_id; tj < nt_k; tj += WARPS_K) {
+            size_t tile_idx = static_cast<size_t>(tj) * nt_n + ti;
+            const uint32_t* tw = base_st + tile_idx * Decoder::kWordsPerTile;
+            typename Decoder::TileRegs tr;
+            Decoder::load_tile(tr, tw, lane);
+            float4 xv = *reinterpret_cast<const float4*>(xm + (tj << 4u) + lc);
+            x_sum += (xv.x + xv.y + xv.z + xv.w);
+            uint32_t r0 = Decoder::decode_step(tr, lane);
+            uint32_t r1 = Decoder::decode_step(tr, lane + 32u);
+            a0 = fmaf(static_cast<float>(r0 & 0xFFu), xv.x, a0);
+            a0 = fmaf(static_cast<float>((r0 >> 8u) & 0xFFu), xv.y, a0);
+            a0 = fmaf(static_cast<float>((r0 >> 16u) & 0xFFu), xv.z, a0);
+            a0 = fmaf(static_cast<float>((r0 >> 24u) & 0xFFu), xv.w, a0);
+            a1 = fmaf(static_cast<float>(r1 & 0xFFu), xv.x, a1);
+            a1 = fmaf(static_cast<float>((r1 >> 8u) & 0xFFu), xv.y, a1);
+            a1 = fmaf(static_cast<float>((r1 >> 16u) & 0xFFu), xv.z, a1);
+            a1 = fmaf(static_cast<float>((r1 >> 24u) & 0xFFu), xv.w, a1);
+        }
+        a0 = fmaf(-centre, x_sum, a0);
+        a1 = fmaf(-centre, x_sum, a1);
+        a0 += __shfl_xor_sync(0xFFFFFFFFu, a0, 1u);
+        a0 += __shfl_xor_sync(0xFFFFFFFFu, a0, 2u);
+        a1 += __shfl_xor_sync(0xFFFFFFFFu, a1, 1u);
+        a1 += __shfl_xor_sync(0xFFFFFFFFu, a1, 2u);
+        acc0 = a0;
+        acc1 = a1;
+    }
+
+    template <uint32_t WARPS_K>
+    __device__ __noinline__ static void dot_strip_im_cold(
+        uint32_t code_idx,
+        const uint32_t* __restrict__ base_st,
+        const float* __restrict__ xm,
+        uint32_t ti,
+        uint32_t nt_n,
+        uint32_t nt_k,
+        uint32_t warp_id,
+        uint32_t lane,
+        float centre,
+        float& acc0,
+        float& acc1) {
+        switch (code_idx) {
+            case 0u: dot_strip_im_impl<Fitq2TrellisDecoder<0u>, WARPS_K>(base_st, xm, ti, nt_n, nt_k, warp_id, lane, centre, acc0, acc1); break;
+            case 1u: dot_strip_im_impl<Fitq2TrellisDecoder<1u>, WARPS_K>(base_st, xm, ti, nt_n, nt_k, warp_id, lane, centre, acc0, acc1); break;
+            case 2u: dot_strip_im_impl<Fitq2TrellisDecoder<2u>, WARPS_K>(base_st, xm, ti, nt_n, nt_k, warp_id, lane, centre, acc0, acc1); break;
+            case 3u: dot_strip_im_impl<Fitq2TrellisDecoder<3u>, WARPS_K>(base_st, xm, ti, nt_n, nt_k, warp_id, lane, centre, acc0, acc1); break;
+            case 11u: dot_strip_im_impl<Fitq2TrellisDecoder<11u>, WARPS_K>(base_st, xm, ti, nt_n, nt_k, warp_id, lane, centre, acc0, acc1); break;
+            case 12u: dot_strip_im_impl<Fitq2TrellisDecoder<12u>, WARPS_K>(base_st, xm, ti, nt_n, nt_k, warp_id, lane, centre, acc0, acc1); break;
+            case 13u: dot_strip_im_impl<Fitq2TrellisDecoder<13u>, WARPS_K>(base_st, xm, ti, nt_n, nt_k, warp_id, lane, centre, acc0, acc1); break;
+            default: dot_strip_im_impl<Fitq2TrellisDecoder<14u>, WARPS_K>(base_st, xm, ti, nt_n, nt_k, warp_id, lane, centre, acc0, acc1); break;
+        }
+    }
+
+    template <uint32_t WARPS_K>
+    __device__ __forceinline__ static void dot_tile_strip_im(
+        uint32_t code_idx,
+        const uint32_t* __restrict__ base_st,
+        const float* __restrict__ xm,
+        uint32_t ti,
+        uint32_t nt_n,
+        uint32_t nt_k,
+        uint32_t warp_id,
+        uint32_t lane,
+        float centre,
+        float& acc0,
+        float& acc1) {
+        switch (code_idx) {
+            case 4u: dot_strip_im_impl<Fitq2TrellisDecoder<4u>, WARPS_K>(base_st, xm, ti, nt_n, nt_k, warp_id, lane, centre, acc0, acc1); break;
+            case 5u: dot_strip_im_impl<Fitq2TrellisDecoder<5u>, WARPS_K>(base_st, xm, ti, nt_n, nt_k, warp_id, lane, centre, acc0, acc1); break;
+            case 6u: dot_strip_im_impl<Fitq2TrellisDecoder<6u>, WARPS_K>(base_st, xm, ti, nt_n, nt_k, warp_id, lane, centre, acc0, acc1); break;
+            case 7u: dot_strip_im_impl<Fitq2TrellisDecoder<7u>, WARPS_K>(base_st, xm, ti, nt_n, nt_k, warp_id, lane, centre, acc0, acc1); break;
+            case 8u: dot_strip_im_impl<Fitq2TrellisDecoder<8u>, WARPS_K>(base_st, xm, ti, nt_n, nt_k, warp_id, lane, centre, acc0, acc1); break;
+            case 9u: dot_strip_im_impl<Fitq2TrellisDecoder<9u>, WARPS_K>(base_st, xm, ti, nt_n, nt_k, warp_id, lane, centre, acc0, acc1); break;
+            case 10u: dot_strip_im_impl<Fitq2TrellisDecoder<10u>, WARPS_K>(base_st, xm, ti, nt_n, nt_k, warp_id, lane, centre, acc0, acc1); break;
+            default: dot_strip_im_cold<WARPS_K>(code_idx, base_st, xm, ti, nt_n, nt_k, warp_id, lane, centre, acc0, acc1); break;
+        }
+    }
+};
+
+/** NemoChonk MoE tiled projection kernel for FITQ 2.0 input-major experts with TP e_start/e_count filtering. */
+template <typename DecoderDispatcher, typename ExpertDesc, uint32_t WARPS_K, bool IsW1>
+__global__ void quant_nemochonk_moe_proj_tiled_kernel(
+    const float* __restrict__ x_rot,
+    const int32_t* __restrict__ topk_ids,
+    const ExpertDesc* __restrict__ descs,
+    const uint32_t* __restrict__ streams,
+    const uint16_t* __restrict__ srow_f16,
+    float* __restrict__ y_tilde,
+    uint32_t slots,
+    uint32_t K_top,
+    uint32_t N,
+    uint32_t K,
+    uint32_t e_start,
+    uint32_t e_count) {
+    __shared__ float smem[WARPS_K][16];
+    uint32_t ti = blockIdx.x;
+    uint32_t slot = blockIdx.y;
+    uint32_t nt_n = N >> 4u;
+    uint32_t nt_k = K >> 4u;
+    if (ti >= nt_n || slot >= slots) return;
+    int32_t eid = topk_ids[slot];
+    if (eid < static_cast<int32_t>(e_start) || eid >= static_cast<int32_t>(e_start + e_count)) {
+        if (threadIdx.x < 16u) {
+            y_tilde[static_cast<size_t>(slot) * N + (ti << 4u) + threadIdx.x] = 0.0f;
+        }
+        return;
+    }
+    uint32_t le = static_cast<uint32_t>(eid) - e_start;
+    ExpertDesc d = descs[le];
+    uint32_t x_row = IsW1 ? (slot / K_top) : slot;
+    const float* xm = x_rot + static_cast<size_t>(x_row) * K;
+    const uint32_t* base_st = streams + (IsW1 ? d.w1_streams_off : d.w2_streams_off);
+    const uint64_t srow_off = IsW1 ? d.w1_srow_off : d.w2_srow_off;
+    const uint32_t code_idx = IsW1 ? d.w1_code_idx : d.w2_code_idx;
+    const float unit = IsW1 ? d.w1_unit : d.w2_unit;
+    const float centre = IsW1 ? d.w1_centre : d.w2_centre;
+
+    uint32_t warp_id = threadIdx.x >> 5u;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t lr = lane >> 2u;
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    DecoderDispatcher::template dot_tile_strip_im<WARPS_K>(
+        code_idx, base_st, xm, ti, nt_n, nt_k, warp_id, lane, centre, acc0, acc1);
+
+    if ((lane & 3u) == 0u) {
+        smem[warp_id][lr] = acc0;
+        smem[warp_id][lr + 8u] = acc1;
+    }
+    __syncthreads();
+
+    if (threadIdx.x < 16u) {
+        uint32_t r = threadIdx.x;
+        float sum = 0.0f;
+        #pragma unroll
+        for (uint32_t w = 0u; w < WARPS_K; ++w) sum += smem[w][r];
+        uint32_t row = (ti << 4u) + r;
+        float sr = __half2float(__ushort_as_half(__ldg(srow_f16 + srow_off + row)));
+        y_tilde[static_cast<size_t>(slot) * N + row] = sum * unit * sr;
+    }
+}
+
+/** NemoChonk MoE mid kernel: inv-FWHT(w1_rot_out) -> clamped ReLU^2 -> pre-FWHT(w2_rot_in). */
+template <typename ExpertDesc>
+__global__ void quant_nemochonk_moe_mid_kernel(
+    const float* __restrict__ w1_tilde,
+    const int32_t* __restrict__ topk_ids,
+    const ExpertDesc* __restrict__ descs,
+    const uint32_t* __restrict__ w1_osigns,
+    const uint32_t* __restrict__ w2_isigns,
+    float* __restrict__ act_rot,
+    uint32_t slots,
+    uint32_t inter,
+    uint32_t e_start,
+    uint32_t e_count,
+    uint32_t w1_rot_out,
+    uint32_t w2_rot_in,
+    float clamp_scale) {
+    extern __shared__ float sbuf[];
+    uint32_t slot = blockIdx.x;
+    if (slot >= slots) return;
+    int32_t eid = topk_ids[slot];
+    float* dst = act_rot + static_cast<size_t>(slot) * inter;
+    if (eid < static_cast<int32_t>(e_start) || eid >= static_cast<int32_t>(e_start + e_count)) {
+        for (uint32_t i = threadIdx.x; i < inter; i += blockDim.x) dst[i] = 0.0f;
+        return;
+    }
+    uint32_t le = static_cast<uint32_t>(eid) - e_start;
+    ExpertDesc d = descs[le];
+    const float* src = w1_tilde + static_cast<size_t>(slot) * inter;
+    for (uint32_t i = threadIdx.x; i < inter; i += blockDim.x) sbuf[i] = src[i];
+    __syncthreads();
+
+    if (w1_rot_out > 1u) {
+        uint32_t n_blk = inter / w1_rot_out;
+        float inv_sqrt = rsqrtf(static_cast<float>(w1_rot_out));
+        for (uint32_t b = 0u; b < n_blk; ++b) {
+            fwht_block_smem(sbuf + b * w1_rot_out, w1_rot_out);
+        }
+        const uint32_t* os = (w1_osigns != nullptr) ? (w1_osigns + d.w1_osigns_off) : nullptr;
+        for (uint32_t i = threadIdx.x; i < inter; i += blockDim.x) {
+            float v = sbuf[i] * inv_sqrt;
+            if (os != nullptr && (((__ldg(os + (i >> 5u)) >> (i & 31u)) & 1u) != 0u)) v = -v;
+            sbuf[i] = v;
+        }
+        __syncthreads();
+    }
+
+    const uint32_t* is = (w2_isigns != nullptr) ? (w2_isigns + d.w2_isigns_off) : nullptr;
+    for (uint32_t i = threadIdx.x; i < inter; i += blockDim.x) {
+        float x = sbuf[i];
+        float c = clamp_scale * tanhf(x / clamp_scale);
+        float cb = __bfloat162float(__float2bfloat16(c));
+        float r = (cb > 0.0f) ? cb : 0.0f;
+        float a = r * r;
+        if (w2_rot_in > 1u && is != nullptr && (((__ldg(is + (i >> 5u)) >> (i & 31u)) & 1u) != 0u)) a = -a;
+        sbuf[i] = a;
+    }
+    __syncthreads();
+
+    if (w2_rot_in > 1u) {
+        uint32_t n_blk = inter / w2_rot_in;
+        float inv_sqrt = rsqrtf(static_cast<float>(w2_rot_in));
+        for (uint32_t b = 0u; b < n_blk; ++b) {
+            fwht_block_smem(sbuf + b * w2_rot_in, w2_rot_in);
+        }
+        for (uint32_t i = threadIdx.x; i < inter; i += blockDim.x) dst[i] = sbuf[i] * inv_sqrt;
+    } else {
+        for (uint32_t i = threadIdx.x; i < inter; i += blockDim.x) dst[i] = sbuf[i];
+    }
+}
+
+/** NemoChonk MoE post-rot + weighted top-K reduction kernel (optional per-slot REAP F32 output). */
+template <typename ExpertDesc>
+__global__ void quant_nemochonk_moe_reduce_kernel(
+    const float* __restrict__ w2_tilde,
+    const int32_t* __restrict__ topk_ids,
+    const float* __restrict__ topk_w,
+    const ExpertDesc* __restrict__ descs,
+    const uint32_t* __restrict__ w2_osigns,
+    __nv_bfloat16* __restrict__ out_bf16,
+    float* __restrict__ per_slot_out_f32,
+    uint32_t T,
+    uint32_t K_top,
+    uint32_t D,
+    uint32_t e_start,
+    uint32_t e_count,
+    uint32_t B) {
+    extern __shared__ float smem[];
+    uint32_t blk_idx = blockIdx.x;
+    uint32_t tok = blockIdx.y;
+    if (tok >= T) return;
+    if (B <= 1u) {
+        uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i >= D) return;
+        float sum = 0.0f;
+        for (uint32_t k = 0u; k < K_top; ++k) {
+            uint32_t slot = tok * K_top + k;
+            int32_t eid = topk_ids[slot];
+            if (eid < static_cast<int32_t>(e_start) || eid >= static_cast<int32_t>(e_start + e_count)) {
+                if (per_slot_out_f32 != nullptr) per_slot_out_f32[static_cast<size_t>(slot) * D + i] = 0.0f;
+                continue;
+            }
+            float v = w2_tilde[static_cast<size_t>(slot) * D + i];
+            if (per_slot_out_f32 != nullptr) per_slot_out_f32[static_cast<size_t>(slot) * D + i] = v;
+            sum = fmaf(topk_w[slot], v, sum);
+        }
+        if (out_bf16 != nullptr) out_bf16[static_cast<size_t>(tok) * D + i] = __float2bfloat16(sum);
+        return;
+    }
+    uint32_t base = blk_idx * B;
+    if (base >= D) return;
+    float* sbuf = smem;
+    float* acc = smem + B;
+    for (uint32_t i = threadIdx.x; i < B; i += blockDim.x) acc[i] = 0.0f;
+    __syncthreads();
+    float inv_sqrt = rsqrtf(static_cast<float>(B));
+    for (uint32_t k = 0u; k < K_top; ++k) {
+        uint32_t slot = tok * K_top + k;
+        int32_t eid = topk_ids[slot];
+        if (eid < static_cast<int32_t>(e_start) || eid >= static_cast<int32_t>(e_start + e_count)) {
+            if (per_slot_out_f32 != nullptr) {
+                float* ps = per_slot_out_f32 + static_cast<size_t>(slot) * D + base;
+                for (uint32_t i = threadIdx.x; i < B; i += blockDim.x) ps[i] = 0.0f;
+            }
+            continue;
+        }
+        uint32_t le = static_cast<uint32_t>(eid) - e_start;
+        ExpertDesc d = descs[le];
+        float wt = topk_w[slot];
+        const float* src = w2_tilde + static_cast<size_t>(slot) * D + base;
+        for (uint32_t i = threadIdx.x; i < B; i += blockDim.x) sbuf[i] = src[i];
+        __syncthreads();
+        fwht_block_smem(sbuf, B);
+        const uint32_t* os = (w2_osigns != nullptr) ? (w2_osigns + d.w2_osigns_off) : nullptr;
+        float* ps = (per_slot_out_f32 != nullptr) ? (per_slot_out_f32 + static_cast<size_t>(slot) * D + base) : nullptr;
+        for (uint32_t i = threadIdx.x; i < B; i += blockDim.x) {
+            float v = sbuf[i] * inv_sqrt;
+            if (os != nullptr) {
+                uint32_t gidx = base + i;
+                if (((__ldg(os + (gidx >> 5u)) >> (gidx & 31u)) & 1u) != 0u) v = -v;
+            }
+            if (ps != nullptr) ps[i] = v;
+            acc[i] = fmaf(wt, v, acc[i]);
+        }
+        __syncthreads();
+    }
+    if (out_bf16 != nullptr) {
+        __nv_bfloat16* dst = out_bf16 + static_cast<size_t>(tok) * D + base;
+        for (uint32_t i = threadIdx.x; i < B; i += blockDim.x) dst[i] = __float2bfloat16(acc[i]);
+    }
+}
+
+/** Policy-based NemoChonk FITQ 2.0 MoE launcher with clamped ReLU^2 and TP expert filtering. */
+template <typename DecoderDispatcher, typename ExpertDesc>
+struct QuantNemoChonkMoE {
+    static void launch_bf16(
+        const __nv_bfloat16* x_bf16,
+        const int32_t* topk_ids,
+        const float* topk_w,
+        const ExpertDesc* descs,
+        const uint32_t* w1_streams,
+        const uint16_t* w1_srow_f16,
+        const uint32_t* w1_osigns,
+        const uint32_t* w1_isigns,
+        const uint32_t* w2_streams,
+        const uint16_t* w2_srow_f16,
+        const uint32_t* w2_osigns,
+        const uint32_t* w2_isigns,
+        float* x_rot_scratch,
+        float* w1_tilde_scratch,
+        float* act_rot_scratch,
+        float* w2_tilde_scratch,
+        __nv_bfloat16* out_bf16,
+        float* per_slot_out_f32,
+        uint32_t T,
+        uint32_t K_top,
+        uint32_t D,
+        uint32_t inter,
+        uint32_t e_start,
+        uint32_t e_count,
+        uint32_t w1_rot_in,
+        uint32_t w1_rot_out,
+        uint32_t w2_rot_in,
+        uint32_t w2_rot_out,
+        float clamp_scale,
+        cudaStream_t stream) {
+        if (T == 0u || K_top == 0u) return;
+        const uint32_t slots = T * K_top;
+
+        launch_fwht_rot<true, false, false>(
+            x_bf16, w1_isigns, x_rot_scratch, T, D, std::max(1u, w1_rot_in), stream);
+
+        {
+            dim3 w1_grid(inter >> 4u, slots, 1u);
+            quant_nemochonk_moe_proj_tiled_kernel<DecoderDispatcher, ExpertDesc, 4u, true><<<w1_grid, 128u, 0, stream>>>(
+                x_rot_scratch, topk_ids, descs, w1_streams, w1_srow_f16,
+                w1_tilde_scratch, slots, K_top, inter, D, e_start, e_count);
+            quant_nemochonk_moe_mid_kernel<ExpertDesc><<<slots, 256u, static_cast<size_t>(inter) * sizeof(float), stream>>>(
+                w1_tilde_scratch, topk_ids, descs, w1_osigns, w2_isigns,
+                act_rot_scratch, slots, inter, e_start, e_count, w1_rot_out, w2_rot_in, clamp_scale);
+        }
+
+        {
+            dim3 w2_grid(D >> 4u, slots, 1u);
+            quant_nemochonk_moe_proj_tiled_kernel<DecoderDispatcher, ExpertDesc, 4u, false><<<w2_grid, 128u, 0, stream>>>(
+                act_rot_scratch, topk_ids, descs, w2_streams, w2_srow_f16,
+                w2_tilde_scratch, slots, K_top, D, inter, e_start, e_count);
+        }
+
+        const uint32_t brout = std::max(1u, w2_rot_out);
+        if (brout <= 1u) {
+            dim3 grid((D + 255u) / 256u, T, 1u);
+            quant_nemochonk_moe_reduce_kernel<ExpertDesc><<<grid, 256u, 0, stream>>>(
+                w2_tilde_scratch, topk_ids, topk_w, descs, w2_osigns, out_bf16, per_slot_out_f32,
+                T, K_top, D, e_start, e_count, 1u);
+        } else {
+            dim3 grid(D / brout, T, 1u);
+            uint32_t threads = std::min<uint32_t>(std::max<uint32_t>(brout >> 1u, 32u), 256u);
+            quant_nemochonk_moe_reduce_kernel<ExpertDesc>
+                <<<grid, threads, static_cast<size_t>(brout * 2u) * sizeof(float), stream>>>(
+                    w2_tilde_scratch, topk_ids, topk_w, descs, w2_osigns, out_bf16, per_slot_out_f32,
+                    T, K_top, D, e_start, e_count, brout);
+        }
+    }
+};
 
 }
 }

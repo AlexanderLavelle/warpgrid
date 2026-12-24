@@ -23,6 +23,7 @@
 #endif
 #endif
 #include "cache_reclaim.hpp"
+#include "fitq2_format.hpp"
 #include "ha_proxy.hpp"
 #include "pp_comm.hpp"
 #include "pp_wan_scheduler.hpp"
@@ -2672,20 +2673,24 @@ int main(int argc, char** argv) {
         {
             std::error_code fec;
             if (!model_dir.empty() && std::filesystem::is_directory(model_dir, fec)) {
-                size_t fitq_count = 0u;
-                for (const auto& entry : std::filesystem::directory_iterator(model_dir, fec)) {
-                    if (fec) break;
-                    std::error_code rfec;
-                    if (entry.is_regular_file(rfec) && entry.path().extension() == ".fitq") ++fitq_count;
-                }
-                if (fitq_count > 1u) {
-                    (void)ink::find_fitq_file(model_dir);
-                }
-                if (fitq_count == 1u) {
-                    const ink::ModelFamilyInfo fam = ink::detect_model_family(model_dir);
-                    if (ink::routes_to_generic(fam)) {
-                        if (tp_size > 1) throw std::runtime_error("--tp-size > 1 is not supported by the generic CPU engine");
-                        return run_generic_model(make_generic_run_opts(), fam);
+                if (ink::is_fitq2_model_dir(model_dir)) {
+                    fprintf(stderr, "[warpgrid] Detected FITQ 2.0 checkpoint: %s\n", model_dir.c_str());
+                } else {
+                    size_t fitq_count = 0u;
+                    for (const auto& entry : std::filesystem::directory_iterator(model_dir, fec)) {
+                        if (fec) break;
+                        std::error_code rfec;
+                        if (entry.is_regular_file(rfec) && entry.path().extension() == ".fitq") ++fitq_count;
+                    }
+                    if (fitq_count > 1u) {
+                        (void)ink::find_fitq_file(model_dir);
+                    }
+                    if (fitq_count == 1u) {
+                        const ink::ModelFamilyInfo fam = ink::detect_model_family(model_dir);
+                        if (ink::routes_to_generic(fam)) {
+                            if (tp_size > 1) throw std::runtime_error("--tp-size > 1 is not supported by the generic CPU engine");
+                            return run_generic_model(make_generic_run_opts(), fam);
+                        }
                     }
                 }
             }

@@ -17949,6 +17949,7 @@ int main(int argc, char** argv) {
     run_test("test_fitq2_decode_all_7_families_and_16_codes", test_fitq2_decode_all_7_families_and_16_codes);
     run_test("test_fitq2_manifest_parse_and_dir_detection", test_fitq2_manifest_parse_and_dir_detection);
     run_test("test_fitq2_malformed_and_bounds_rejection", test_fitq2_malformed_and_bounds_rejection);
+    run_test("test_fitq2_cuda_helpers_and_tp_slicing", test_fitq2_cuda_helpers_and_tp_slicing);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
     run_test("test_safetensors_portable_read_into_and_errors", test_safetensors_portable_read_into_and_errors);
     run_test("test_tokenizer_render_chat_and_tools", test_tokenizer_render_chat_and_tools);
