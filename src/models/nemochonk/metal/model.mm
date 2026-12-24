@@ -3788,6 +3788,11 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
                 if (nb > 0u) ar.read_part(tname, part, b.contents, nb);
                 return b;
             };
+            auto upload_srow = [&](const std::string& tname, size_t count) -> id<MTLBuffer> {
+                std::vector<uint16_t> f16(count);
+                ar.read_srow_as_f16(tname, f16.data(), count);
+                return upload_vec(f16.data(), f16.size() * sizeof(uint16_t));
+            };
             auto load_exact_bf16 = [&](const std::string& name) -> id<MTLBuffer> {
                 std::vector<uint16_t> v;
                 ar.read_exact_as_bf16(name, v);
@@ -3826,9 +3831,12 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
                     return w;
                 }
                 if (m.kind == fitq2::Fitq2Kind::Plain8) {
+                    if (m.shape.size() != 2u || m.shape[0] <= 0) {
+                        throw std::runtime_error("FITQ 2.0 invalid NemoChonk linear shape: " + tname);
+                    }
                     w.is_fitq2_plain8 = true;
                     w.fitq2_w = upload_part(tname, "u8");
-                    w.fitq2_srow = upload_part(tname, "s_row");
+                    w.fitq2_srow = upload_srow(tname, static_cast<size_t>(m.shape[0]));
                     w.fitq2_rot_in = m.rot_in;
                     w.fitq2_rot_out = m.rot_out;
                     if (m.has_sign_in) w.fitq2_in_signs = upload_part(m.sign_in, "bits");
@@ -3836,11 +3844,14 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
                     return w;
                 }
                 if (m.kind == fitq2::Fitq2Kind::Packed) {
+                    if (m.shape.size() != 2u || m.shape[0] <= 0) {
+                        throw std::runtime_error("FITQ 2.0 invalid NemoChonk linear shape: " + tname);
+                    }
                     const uint32_t ci = fitq2::code_idx_from_id(m.code_id);
                     const auto& desc = fitq2::FITQ2_CODE_TABLE[ci];
                     w.is_fitq2_packed = true;
                     w.fitq2_w = upload_part(tname, "streams");
-                    w.fitq2_srow = upload_part(tname, "s_row");
+                    w.fitq2_srow = upload_srow(tname, static_cast<size_t>(m.shape[0]));
                     w.fitq2_code_idx = ci;
                     w.fitq2_W = static_cast<uint32_t>(desc.words());
                     w.fitq2_unit = fitq2::effective_unit(m, desc);
@@ -4093,7 +4104,7 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
                         desc.gu_centre = d1.centre;
                         w1_streams.resize(w1_streams.size() + s1_w);
                         ar.read_part(e1, "streams", w1_streams.data() + desc.gu_streams_off, s1_w * sizeof(uint32_t));
-                        ar.read_part(e1, "s_row", w1_srow.data() + desc.gu_srow_off, (size_t)I_exp * sizeof(uint16_t));
+                        ar.read_srow_as_f16(e1, w1_srow.data() + desc.gu_srow_off, (size_t)I_exp);
                         if (has_w1_os) ar.read_part(e1, "out_signs", w1_osigns.data() + desc.gu_osigns_off, w1_os_w * sizeof(uint32_t));
 
                         desc.dn_streams_off = w2_streams.size();
@@ -4106,7 +4117,7 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
                         desc.dn_centre = d2.centre;
                         w2_streams.resize(w2_streams.size() + s2_w);
                         ar.read_part(e2, "streams", w2_streams.data() + desc.dn_streams_off, s2_w * sizeof(uint32_t));
-                        ar.read_part(e2, "s_row", w2_srow.data() + desc.dn_srow_off, (size_t)D_lat * sizeof(uint16_t));
+                        ar.read_srow_as_f16(e2, w2_srow.data() + desc.dn_srow_off, (size_t)D_lat);
                         if (has_w2_os) ar.read_part(e2, "out_signs", w2_osigns.data() + desc.dn_osigns_off, w2_os_w * sizeof(uint32_t));
                         if (has_w2_is) ar.read_part(m2.sign_in, "bits", w2_isigns.data() + desc.dn_isigns_off, w2_is_w * sizeof(uint32_t));
 

@@ -412,6 +412,9 @@ NemoChonkLinearWeight NemoChonkModel::upload_fitq2_linear(const std::string& bas
         nc_hip_check(hipMemcpy(w.bf16, bf16.data(), bf16.size() * sizeof(__hip_bfloat16), hipMemcpyHostToDevice), "upload_fitq2_lin_bf16");
         return w;
     }
+    if (m.shape.size() != 2u || m.shape[0] <= 0 || m.shape[1] <= 0) {
+        throw std::runtime_error("FITQ 2.0 invalid NemoChonk linear shape: " + name);
+    }
     w.fitq2_rot_in = m.rot_in;
     w.fitq2_rot_out = m.rot_out;
     if (m.has_sign_in) {
@@ -427,7 +430,17 @@ NemoChonkLinearWeight NemoChonkModel::upload_fitq2_linear(const std::string& bas
     if (m.parts.count("out_signs") > 0u) {
         w.fitq2_out_signs = reinterpret_cast<const uint32_t*>(upload_part(name, "out_signs"));
     }
-    w.fitq2_srow = reinterpret_cast<const uint16_t*>(upload_part(name, "s_row"));
+    {
+        const size_t nrows = static_cast<size_t>(m.shape[0]);
+        std::vector<uint16_t> srow_f16(nrows);
+        fitq2_store.read_srow_as_f16(name, srow_f16.data(), nrows);
+        const size_t nb = srow_f16.size() * sizeof(uint16_t);
+        void* dptr = gpu_alloc(std::max<size_t>(nb, 16u));
+        if (nb > 0u) {
+            nc_hip_check(hipMemcpy(dptr, srow_f16.data(), nb, hipMemcpyHostToDevice), "upload_fitq2_srow");
+        }
+        w.fitq2_srow = reinterpret_cast<const uint16_t*>(dptr);
+    }
     if (m.kind == fitq2::Fitq2Kind::Plain8) {
         w.is_fitq2_plain8 = true;
         w.fitq2_u8 = reinterpret_cast<const uint8_t*>(upload_part(name, "u8"));

@@ -6222,6 +6222,11 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                 if (nb > 0u) std::memcpy(b.contents, data, nb);
                 return b;
             };
+            auto upload_fitq2_srow = [&](const std::string& tname, size_t count) -> id<MTLBuffer> {
+                std::vector<uint16_t> f16(count);
+                ar.read_srow_as_f16(tname, f16.data(), count);
+                return upload_vec(f16.data(), f16.size() * sizeof(uint16_t));
+            };
             auto load_fitq2_exact = [&](const std::string& name) -> id<MTLBuffer> {
                 std::vector<uint16_t> bf16;
                 ar.read_exact_as_bf16(name, bf16);
@@ -6241,9 +6246,12 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                     return lin;
                 }
                 if (m.kind == fitq2::Fitq2Kind::Plain8) {
+                    if (m.shape.size() != 2u || m.shape[0] <= 0) {
+                        throw std::runtime_error("FITQ 2.0 invalid linear shape: " + name);
+                    }
                     lin.is_fitq_plain8 = true;
                     lin.w = upload_fitq2_part(name, "u8");
-                    lin.w_sc = upload_fitq2_part(name, "s_row");
+                    lin.w_sc = upload_fitq2_srow(name, static_cast<size_t>(m.shape[0]));
                     lin.fitq_rot_in = m.rot_in;
                     lin.fitq_rot_out = m.rot_out;
                     if (m.has_sign_in) {
@@ -6254,6 +6262,9 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                     return lin;
                 }
                 if (m.kind == fitq2::Fitq2Kind::Packed) {
+                    if (m.shape.size() != 2u || m.shape[0] <= 0) {
+                        throw std::runtime_error("FITQ 2.0 invalid linear shape: " + name);
+                    }
                     const uint32_t ci = fitq2::code_idx_from_id(m.code_id);
                     const auto& desc = fitq2::FITQ2_CODE_TABLE[ci];
                     if (desc.family == fitq2::Family::plain8) {
@@ -6261,7 +6272,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                     }
                     lin.is_fitq2_packed = true;
                     lin.w = upload_fitq2_part(name, "streams");
-                    lin.w_sc = upload_fitq2_part(name, "s_row");
+                    lin.w_sc = upload_fitq2_srow(name, static_cast<size_t>(m.shape[0]));
                     lin.fitq_code_id = ci;
                     lin.fitq_W = static_cast<uint32_t>(desc.words());
                     lin.fitq_unit = fitq2::effective_unit(m, desc);
