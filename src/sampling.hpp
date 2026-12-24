@@ -1992,4 +1992,19 @@ public:
     }
 };
 
+class ChannelRepetitionLoopDetector {
+    RepetitionLoopDetector thinking_;
+    RepetitionLoopDetector content_;
+
+public:
+    // Persistent per-channel state (never reset on Thinking <-> Content transitions):
+    // - Revisiting a prompt phrase in Thinking cannot poison its first emission in Content.
+    // - Real loops inside Thinking or inside Content still trigger normally.
+    // - Pathological Thinking <-> Content oscillation still accumulates in each persistent
+    //   channel detector and triggers cleanly.
+    LoopDetection push(int32_t tok, bool is_thinking) {
+        return is_thinking ? thinking_.push(tok) : content_.push(tok);
+    }
+};
+
 }

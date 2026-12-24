@@ -476,7 +476,7 @@ kernel void mg_nvfp4_gemv_t1(
     }
 }
 
-constant uint kMgMultiM [[function_constant(0)]];
+constant uint kMgMultiM [[function_constant(1)]];
 
 inline float4 mg_unpack4(uint w16, float sc) {
     return float4(kMgE2M1Lut[w16 & 0xFu],         kMgE2M1Lut[(w16 >> 4u) & 0xFu],

@@ -193,6 +193,40 @@ void launch_mg_argmax_f32(
     int32_t* d_out_ids,
     cudaStream_t stream);
 
+struct MgSampleRowParams {
+    float temp;
+    float top_p;
+    float min_p;
+    int32_t top_k;
+    int32_t bias_tok;
+    float bias_val;
+    double uniform_u;
+    int32_t dry_offset;
+    int32_t dry_count;
+};
+
+void launch_mg_sample_f32_batch(
+    const float* logits,
+    int B,
+    int V,
+    const MgSampleRowParams* d_params,
+    const int32_t* d_dry_toks,
+    const float* d_dry_vals,
+    int32_t* d_out_ids,
+    cudaStream_t stream);
+
+void launch_mg_gather_kv_ptrs(
+    const int32_t* d_batch_slots,
+    __nv_bfloat16* const* d_slot_k_ptrs,
+    __nv_bfloat16* const* d_slot_v_ptrs,
+    __nv_bfloat16** d_batch_k_ptrs,
+    __nv_bfloat16** d_batch_v_ptrs,
+    int B,
+    int layer_begin,
+    int layer_end,
+    int num_layers,
+    cudaStream_t stream);
+
 void launch_mg_swizzle_nvfp4_scales(
     const uint8_t* src,
     uint8_t* dst,

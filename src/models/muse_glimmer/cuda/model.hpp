@@ -2,6 +2,7 @@
 #include "ds_tp_comm.hpp"
 #include "elastic_decode.hpp"
 #include "models/muse_glimmer/config.hpp"
+#include "models/muse_glimmer/sampled_dispatch_policy.hpp"
 #include "models/muse_glimmer/cuda/dflash2.hpp"
 #include "models/muse_glimmer/cuda/kernels.cuh"
 #include "ngram_drafter.hpp"
@@ -81,6 +82,11 @@ public:
     bool has_blackwell_tc = false;
     bool use_nvfp4_tc_prefill = false;
     bool use_nvfp4_tc_attn = false;
+    int decode_lt_min_b = 8;
+    bool decode_lt_down = true;
+    bool decode_lt_o = true;
+    bool decode_lt_gateup = true;
+    int decode_lt_qkvg_min_b = 16;
 
     int max_seq_len = 32768;
     int max_batch_tokens = 1024;
@@ -139,15 +145,32 @@ public:
     float* d_logits_f32 = nullptr;
 
     int32_t* d_batch_positions = nullptr;
+    int32_t* d_batch_slots = nullptr;
+    __nv_bfloat16** d_slot_k_ptrs = nullptr;
+    __nv_bfloat16** d_slot_v_ptrs = nullptr;
     __nv_bfloat16** d_batch_k_ptrs = nullptr;
     __nv_bfloat16** d_batch_v_ptrs = nullptr;
     std::vector<__nv_bfloat16*> h_batch_k_ptrs;
     std::vector<__nv_bfloat16*> h_batch_v_ptrs;
 
+    MgSampleRowParams* d_sample_params = nullptr;
+    int32_t* d_dry_toks = nullptr;
+    float* d_dry_vals = nullptr;
+    size_t dry_buf_cap_ = 0;
+
+    int32_t* h_tokens_pinned = nullptr;
+    int32_t* h_slots_pinned = nullptr;
+    int32_t* h_positions_pinned = nullptr;
+    int32_t* h_out_ids_pinned = nullptr;
+    MgSampleRowParams* h_sample_params_pinned = nullptr;
+    int32_t* h_dry_toks_pinned = nullptr;
+    float* h_dry_vals_pinned = nullptr;
+
     bool use_cuda_graph = true;
     bool profile_stages = false;
     std::vector<cudaGraphExec_t> decode_graphs;
     std::vector<cudaGraphExec_t> batch_decode_graphs;
+    std::vector<cudaGraphExec_t> batch_decode_logits_graphs;
     std::vector<std::array<cudaGraphExec_t, 17>> verify_greedy_graphs;
     std::vector<std::array<cudaGraphExec_t, 17>> verify_logits_graphs;
     std::vector<std::vector<int32_t>> slot_ngram_hist;
@@ -181,6 +204,7 @@ public:
     size_t weight_bytes_total_ = 0;
     bool unified_memory_ = false;
     std::vector<void*> owned_allocs;
+    std::vector<void*> owned_pinned_allocs;
 
     ~MuseGlimmerModel();
 
@@ -344,6 +368,8 @@ private:
     void* gpu_alloc(size_t bytes);
     void gpu_free(void* ptr);
     void release_nvfp4_weight(MuseGlimmerNvfp4Weight& w);
+    void* host_pinned_alloc(size_t bytes);
+    void host_pinned_free(void* ptr);
     __nv_bfloat16* load_bf16_tensor(const std::string& name);
     MuseGlimmerNvfp4Weight load_nvfp4_tensor(const std::string& prefix, int N, int K, bool need_swiz = false);
     MuseGlimmerNvfp4Weight load_nvfp4_tensor_sharded(
@@ -362,6 +388,8 @@ private:
     void forward_batch_decode_logits_impl(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
         int B, std::vector<float>& h_logits_flat);
+    const Fp4LtPlan& ensure_fp4_lt_plan(int M_pad, int N, int K, const uint8_t* a_scale_ptr);
+    void prewarm_decode_lt_plans(int B);
     void linear_proj(int M, const __nv_bfloat16* A, const MuseGlimmerNvfp4Weight& W, __nv_bfloat16* C);
     void linear_proj_nvfp4_lt(int M, const __nv_bfloat16* A, const MuseGlimmerNvfp4Weight& W, __nv_bfloat16* C, bool reuse_quant_x = false);
     void ensure_pp_taps_buffer(size_t need_bytes);

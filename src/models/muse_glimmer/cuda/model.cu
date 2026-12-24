@@ -43,6 +43,10 @@ MuseGlimmerModel::~MuseGlimmerModel() {
         if (p) (void)cudaFree(p);
     }
     owned_allocs.clear();
+    for (void* p : owned_pinned_allocs) {
+        if (p) (void)cudaFreeHost(p);
+    }
+    owned_pinned_allocs.clear();
     if (cublas) {
         (void)cublasDestroy(cublas);
         cublas = nullptr;
@@ -68,6 +72,13 @@ void MuseGlimmerModel::destroy_graphs() {
         }
     }
     batch_decode_graphs.clear();
+    for (auto& g : batch_decode_logits_graphs) {
+        if (g) {
+            (void)cudaGraphExecDestroy(g);
+            g = nullptr;
+        }
+    }
+    batch_decode_logits_graphs.clear();
     for (auto& arr : verify_greedy_graphs) {
         for (auto& g : arr) {
             if (g) {
@@ -110,6 +121,23 @@ void MuseGlimmerModel::release_nvfp4_weight(MuseGlimmerNvfp4Weight& w) {
     gpu_free(w.sc);
     gpu_free(w.sc_swiz);
     w = MuseGlimmerNvfp4Weight{};
+}
+
+void* MuseGlimmerModel::host_pinned_alloc(size_t bytes) {
+    void* p = nullptr;
+    MG_CHECK_CUDA(cudaMallocHost(&p, std::max<size_t>(bytes, 16)));
+    owned_pinned_allocs.push_back(p);
+    return p;
+}
+
+void MuseGlimmerModel::host_pinned_free(void* ptr) {
+    if (!ptr) return;
+    auto it = std::find(owned_pinned_allocs.begin(), owned_pinned_allocs.end(), ptr);
+    if (it != owned_pinned_allocs.end()) {
+        *it = owned_pinned_allocs.back();
+        owned_pinned_allocs.pop_back();
+    }
+    (void)cudaFreeHost(ptr);
 }
 
 __nv_bfloat16* MuseGlimmerModel::load_bf16_tensor(const std::string& name) {
@@ -243,6 +271,26 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         use_nvfp4_tc_attn = use_nvfp4_tc_prefill && (std::atoi(ev) != 0);
     } else {
         use_nvfp4_tc_attn = use_nvfp4_tc_prefill;
+    }
+    decode_lt_min_b = 8;
+    decode_lt_down = use_nvfp4_tc_prefill;
+    decode_lt_o = use_nvfp4_tc_attn;
+    decode_lt_gateup = use_nvfp4_tc_prefill;
+    decode_lt_qkvg_min_b = 16;
+    if (const char* ev = std::getenv("WARPGRID_MG_DECODE_LT_MIN_B"); ev) {
+        decode_lt_min_b = std::atoi(ev);
+    }
+    if (const char* ev = std::getenv("WARPGRID_MG_DECODE_LT_DOWN"); ev) {
+        decode_lt_down = use_nvfp4_tc_prefill && (std::atoi(ev) != 0);
+    }
+    if (const char* ev = std::getenv("WARPGRID_MG_DECODE_LT_O"); ev) {
+        decode_lt_o = use_nvfp4_tc_attn && (std::atoi(ev) != 0);
+    }
+    if (const char* ev = std::getenv("WARPGRID_MG_DECODE_LT_GATEUP"); ev) {
+        decode_lt_gateup = use_nvfp4_tc_prefill && (std::atoi(ev) != 0);
+    }
+    if (const char* ev = std::getenv("WARPGRID_MG_DECODE_LT_QKVG_MIN_B"); ev) {
+        decode_lt_qkvg_min_b = std::atoi(ev);
     }
 
     MG_CHECK_CUDA(cudaStreamCreate(&stream));
@@ -524,6 +572,28 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     d_logits_f32 = reinterpret_cast<float*>(gpu_alloc((size_t)max_L * (size_t)cfg.vocab_size * sizeof(float)));
 
     d_batch_positions = reinterpret_cast<int32_t*>(gpu_alloc((size_t)max_L * sizeof(int32_t)));
+    if (tp_size == 1 && !pp_cfg.enabled()) {
+        d_batch_slots = reinterpret_cast<int32_t*>(gpu_alloc((size_t)max_L * sizeof(int32_t)));
+        const size_t total_slot_layer_ptrs = (size_t)max_slots * (size_t)cfg.num_hidden_layers;
+        d_slot_k_ptrs = reinterpret_cast<__nv_bfloat16**>(gpu_alloc(total_slot_layer_ptrs * sizeof(__nv_bfloat16*)));
+        d_slot_v_ptrs = reinterpret_cast<__nv_bfloat16**>(gpu_alloc(total_slot_layer_ptrs * sizeof(__nv_bfloat16*)));
+        {
+            std::vector<__nv_bfloat16*> h_sk(total_slot_layer_ptrs, nullptr);
+            std::vector<__nv_bfloat16*> h_sv(total_slot_layer_ptrs, nullptr);
+            for (int s = 0; s < max_slots; ++s) {
+                for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+                    const size_t idx = (size_t)s * (size_t)cfg.num_hidden_layers + (size_t)l;
+                    if (s < (int)slots.size() && l < (int)slots[s].k_caches.size()) {
+                        h_sk[idx] = slots[s].k_caches[l];
+                        h_sv[idx] = slots[s].v_caches[l];
+                    }
+                }
+            }
+            MG_CHECK_CUDA(cudaMemcpyAsync(d_slot_k_ptrs, h_sk.data(), total_slot_layer_ptrs * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice, stream));
+            MG_CHECK_CUDA(cudaMemcpyAsync(d_slot_v_ptrs, h_sv.data(), total_slot_layer_ptrs * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice, stream));
+            MG_CHECK_CUDA(cudaStreamSynchronize(stream));
+        }
+    }
     d_batch_k_ptrs = reinterpret_cast<__nv_bfloat16**>(
         gpu_alloc((size_t)cfg.num_hidden_layers * (size_t)max_L * sizeof(__nv_bfloat16*)));
     d_batch_v_ptrs = reinterpret_cast<__nv_bfloat16**>(
@@ -531,8 +601,23 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     h_batch_k_ptrs.resize((size_t)cfg.num_hidden_layers * (size_t)max_L);
     h_batch_v_ptrs.resize((size_t)cfg.num_hidden_layers * (size_t)max_L);
 
+    if (tp_size == 1 && !pp_cfg.enabled()) {
+        d_sample_params = reinterpret_cast<MgSampleRowParams*>(gpu_alloc((size_t)max_slots * sizeof(MgSampleRowParams)));
+        dry_buf_cap_ = (size_t)std::max(max_slots * 32, 1024);
+        d_dry_toks = reinterpret_cast<int32_t*>(gpu_alloc(dry_buf_cap_ * sizeof(int32_t)));
+        d_dry_vals = reinterpret_cast<float*>(gpu_alloc(dry_buf_cap_ * sizeof(float)));
+
+        h_tokens_pinned = reinterpret_cast<int32_t*>(host_pinned_alloc((size_t)max_L * sizeof(int32_t)));
+        h_slots_pinned = reinterpret_cast<int32_t*>(host_pinned_alloc((size_t)max_L * sizeof(int32_t)));
+        h_positions_pinned = reinterpret_cast<int32_t*>(host_pinned_alloc((size_t)max_L * sizeof(int32_t)));
+        h_out_ids_pinned = reinterpret_cast<int32_t*>(host_pinned_alloc((size_t)max_slots * sizeof(int32_t)));
+        h_sample_params_pinned = reinterpret_cast<MgSampleRowParams*>(host_pinned_alloc((size_t)max_slots * sizeof(MgSampleRowParams)));
+        h_dry_toks_pinned = reinterpret_cast<int32_t*>(host_pinned_alloc(dry_buf_cap_ * sizeof(int32_t)));
+        h_dry_vals_pinned = reinterpret_cast<float*>(host_pinned_alloc(dry_buf_cap_ * sizeof(float)));
+    }
     decode_graphs.assign(max_slots, nullptr);
     batch_decode_graphs.assign(max_slots + 1, nullptr);
+    batch_decode_logits_graphs.assign(max_slots + 1, nullptr);
     verify_greedy_graphs.assign(max_slots, {});
     verify_logits_graphs.assign(max_slots, {});
     slot_ngram_hist.assign(max_slots, {});
@@ -1095,6 +1180,80 @@ void MuseGlimmerModel::reset_cache(int slot_id) {
     }
 }
 
+const MuseGlimmerModel::Fp4LtPlan& MuseGlimmerModel::ensure_fp4_lt_plan(
+    int M_pad, int N, int K, const uint8_t* a_scale_ptr) {
+    const uint64_t key = ((uint64_t)M_pad << 32) | ((uint64_t)N << 16) | (uint64_t)K;
+    auto it = fp4_lt_plans.find(key);
+    if (it != fp4_lt_plans.end()) return it->second;
+
+    if (a_scale_ptr) {
+        MG_CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(
+            fp4_lt_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a_scale_ptr, sizeof(a_scale_ptr)));
+    }
+    if (d_act_sc_swiz) {
+        MG_CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(
+            fp4_lt_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &d_act_sc_swiz, sizeof(d_act_sc_swiz)));
+    }
+
+    Fp4LtPlan plan;
+    MG_CHECK_CUBLAS(cublasLtMatrixLayoutCreate(&plan.layoutA, CUDA_R_4F_E2M1, K, N, K));
+    MG_CHECK_CUBLAS(cublasLtMatrixLayoutCreate(&plan.layoutB, CUDA_R_4F_E2M1, K, M_pad, K));
+    MG_CHECK_CUBLAS(cublasLtMatrixLayoutCreate(&plan.layoutD, CUDA_R_16BF, N, M_pad, N));
+    cublasLtMatmulPreference_t pref = nullptr;
+    MG_CHECK_CUBLAS(cublasLtMatmulPreferenceCreate(&pref));
+    size_t ws_bytes = kLtWorkspaceBytes;
+    MG_CHECK_CUBLAS(cublasLtMatmulPreferenceSetAttribute(
+        pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes)));
+    cublasLtMatmulHeuristicResult_t heur{};
+    int returned = 0;
+    MG_CHECK_CUBLAS(cublasLtMatmulAlgoGetHeuristic(
+        cublas_lt, fp4_lt_desc, plan.layoutA, plan.layoutB, plan.layoutD, plan.layoutD,
+        pref, 1, &heur, &returned));
+    (void)cublasLtMatmulPreferenceDestroy(pref);
+    if (returned == 0) {
+        (void)cublasLtMatrixLayoutDestroy(plan.layoutA);
+        (void)cublasLtMatrixLayoutDestroy(plan.layoutB);
+        (void)cublasLtMatrixLayoutDestroy(plan.layoutD);
+        throw std::runtime_error("cuBLASLt MuseGlimmer NVFP4: no heuristic found");
+    }
+    plan.algo = heur.algo;
+    return fp4_lt_plans.emplace(key, plan).first->second;
+}
+
+void MuseGlimmerModel::prewarm_decode_lt_plans(int B) {
+    if (!use_nvfp4_tc_prefill || B <= 0 || decode_lt_min_b <= 0 || !d_act_sc_swiz) return;
+    const MuseGlimmerLayerWeightsCuda* ref_lw = nullptr;
+    for (const auto& lw : layers) {
+        if (lw.mlp_down_proj.sc_swiz || lw.o_proj.sc_swiz) {
+            ref_lw = &lw;
+            break;
+        }
+    }
+    if (!ref_lw) return;
+
+    const int D = cfg.hidden_size;
+    const int I = (tp_inter_local_ > 0) ? tp_inter_local_ : cfg.intermediate_size;
+    const int Hq = (tp_q_heads_ > 0) ? tp_q_heads_ : cfg.num_attention_heads;
+    const int Hkv = (tp_kv_heads_ > 0) ? tp_kv_heads_ : cfg.num_key_value_heads;
+    const int Qdim = Hq * cfg.head_dim;
+    const int KVdim = Hkv * cfg.head_dim;
+    const int M_pad = ((B + 15) / 16) * 16;
+
+    if (use_nvfp4_tc_attn && decode_lt_qkvg_min_b > 0 && B >= decode_lt_qkvg_min_b) {
+        if (ref_lw->q_proj.sc_swiz) (void)ensure_fp4_lt_plan(M_pad, Qdim, D, ref_lw->q_proj.sc_swiz);
+        if (ref_lw->k_proj.sc_swiz) (void)ensure_fp4_lt_plan(M_pad, KVdim, D, ref_lw->k_proj.sc_swiz);
+    }
+    if (use_nvfp4_tc_attn && decode_lt_o && B >= decode_lt_min_b && ref_lw->o_proj.sc_swiz) {
+        (void)ensure_fp4_lt_plan(M_pad, D, Qdim, ref_lw->o_proj.sc_swiz);
+    }
+    if (decode_lt_gateup && B >= decode_lt_min_b && ref_lw->mlp_gate_proj.sc_swiz) {
+        (void)ensure_fp4_lt_plan(M_pad, I, D, ref_lw->mlp_gate_proj.sc_swiz);
+    }
+    if (decode_lt_down && B >= decode_lt_min_b && ref_lw->mlp_down_proj.sc_swiz) {
+        (void)ensure_fp4_lt_plan(M_pad, D, I, ref_lw->mlp_down_proj.sc_swiz);
+    }
+}
+
 void MuseGlimmerModel::linear_proj_nvfp4_lt(
     int M, const __nv_bfloat16* A, const MuseGlimmerNvfp4Weight& W, __nv_bfloat16* C, bool reuse_quant_x) {
     const int M_pad = ((M + 15) / 16) * 16;
@@ -1107,35 +1266,7 @@ void MuseGlimmerModel::linear_proj_nvfp4_lt(
     MG_CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(
         fp4_lt_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &d_act_sc_swiz, sizeof(d_act_sc_swiz)));
 
-    const uint64_t key = ((uint64_t)M_pad << 32) | ((uint64_t)W.N << 16) | (uint64_t)W.K;
-    auto it = fp4_lt_plans.find(key);
-    if (it == fp4_lt_plans.end()) {
-        Fp4LtPlan plan;
-        MG_CHECK_CUBLAS(cublasLtMatrixLayoutCreate(&plan.layoutA, CUDA_R_4F_E2M1, W.K, W.N, W.K));
-        MG_CHECK_CUBLAS(cublasLtMatrixLayoutCreate(&plan.layoutB, CUDA_R_4F_E2M1, W.K, M_pad, W.K));
-        MG_CHECK_CUBLAS(cublasLtMatrixLayoutCreate(&plan.layoutD, CUDA_R_16BF, W.N, M_pad, W.N));
-        cublasLtMatmulPreference_t pref = nullptr;
-        MG_CHECK_CUBLAS(cublasLtMatmulPreferenceCreate(&pref));
-        size_t ws_bytes = kLtWorkspaceBytes;
-        MG_CHECK_CUBLAS(cublasLtMatmulPreferenceSetAttribute(
-            pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes)));
-        cublasLtMatmulHeuristicResult_t heur{};
-        int returned = 0;
-        MG_CHECK_CUBLAS(cublasLtMatmulAlgoGetHeuristic(
-            cublas_lt, fp4_lt_desc, plan.layoutA, plan.layoutB, plan.layoutD, plan.layoutD,
-            pref, 1, &heur, &returned));
-        (void)cublasLtMatmulPreferenceDestroy(pref);
-        if (returned == 0) {
-            (void)cublasLtMatrixLayoutDestroy(plan.layoutA);
-            (void)cublasLtMatrixLayoutDestroy(plan.layoutB);
-            (void)cublasLtMatrixLayoutDestroy(plan.layoutD);
-            throw std::runtime_error("cuBLASLt MuseGlimmer NVFP4: no heuristic found");
-        }
-        plan.algo = heur.algo;
-        it = fp4_lt_plans.emplace(key, plan).first;
-    }
-
-    const Fp4LtPlan& plan = it->second;
+    const Fp4LtPlan& plan = ensure_fp4_lt_plan(M_pad, W.N, W.K, W.sc_swiz);
     const float alpha = W.global_scale;
     const float beta = 0.0f;
     MG_CHECK_CUBLAS(cublasLtMatmul(
@@ -1979,21 +2110,38 @@ void MuseGlimmerModel::forward_batch_decode_kernels_gpu(
     }
 
     if (eff_begin <= eff_end) {
+        if (tp_size == 1 && !pp_cfg.enabled()) launch_mg_gather_kv_ptrs(
+            d_batch_slots, d_slot_k_ptrs, d_slot_v_ptrs,
+            d_batch_k_ptrs, d_batch_v_ptrs,
+            B, eff_begin, eff_end, cfg.num_hidden_layers, stream);
         launch_mg_rmsnorm(d_hidden, layers[eff_begin].input_layernorm, d_norm, B, D, cfg.rms_norm_eps, true, stream);
     }
+
+    const bool use_lt_base = (tp_size == 1 && !pp_cfg.enabled() && decode_lt_min_b > 0 && B >= decode_lt_min_b);
+    const bool use_lt_qkvg = (tp_size == 1 && !pp_cfg.enabled() && decode_lt_min_b > 0 && use_nvfp4_tc_attn && decode_lt_qkvg_min_b > 0 && B >= decode_lt_qkvg_min_b);
+    const bool use_lt_o = (use_lt_base && use_nvfp4_tc_attn && decode_lt_o);
+    const bool use_lt_gateup = (use_lt_base && use_nvfp4_tc_prefill && decode_lt_gateup);
+    const bool use_lt_down = (use_lt_base && use_nvfp4_tc_prefill && decode_lt_down);
 
     for (int l = eff_begin; l <= eff_end; ++l) {
         const auto& lw = layers[l];
         __nv_bfloat16** k_ptrs_l = d_batch_k_ptrs + (size_t)l * (size_t)B;
         __nv_bfloat16** v_ptrs_l = d_batch_v_ptrs + (size_t)l * (size_t)B;
 
-        launch_mg_nvfp4_gemv_qkvg(
-            d_norm,
-            lw.q_proj.fp4, lw.q_proj.sc, lw.q_proj.global_scale, Qdim, d_q,
-            lw.k_proj.fp4, lw.k_proj.sc, lw.k_proj.global_scale, KVdim, d_k,
-            lw.v_proj.fp4, lw.v_proj.sc, lw.v_proj.global_scale, KVdim, d_v,
-            lw.gate_proj.fp4, lw.gate_proj.sc, lw.gate_proj.global_scale, Qdim, d_gate,
-            B, D, stream);
+        if (use_lt_qkvg && lw.q_proj.sc_swiz && lw.k_proj.sc_swiz && lw.v_proj.sc_swiz && lw.gate_proj.sc_swiz) {
+            linear_proj_nvfp4_lt(B, d_norm, lw.q_proj, d_q, false);
+            linear_proj_nvfp4_lt(B, d_norm, lw.k_proj, d_k, true);
+            linear_proj_nvfp4_lt(B, d_norm, lw.v_proj, d_v, true);
+            linear_proj_nvfp4_lt(B, d_norm, lw.gate_proj, d_gate, true);
+        } else {
+            launch_mg_nvfp4_gemv_qkvg(
+                d_norm,
+                lw.q_proj.fp4, lw.q_proj.sc, lw.q_proj.global_scale, Qdim, d_q,
+                lw.k_proj.fp4, lw.k_proj.sc, lw.k_proj.global_scale, KVdim, d_k,
+                lw.v_proj.fp4, lw.v_proj.sc, lw.v_proj.global_scale, KVdim, d_v,
+                lw.gate_proj.fp4, lw.gate_proj.sc, lw.gate_proj.global_scale, Qdim, d_gate,
+                B, D, stream);
+        }
 
         launch_mg_qk_norm_rope_kv_write_batch(
             d_q, d_k, d_v, k_ptrs_l, v_ptrs_l, d_batch_positions,
@@ -2003,7 +2151,11 @@ void MuseGlimmerModel::forward_batch_decode_kernels_gpu(
             d_q, d_gate, k_ptrs_l, v_ptrs_l, d_attn_out, d_batch_positions,
             B, Hq, Hkv, HD, lw.kv_cap, lw.is_sliding ? cfg.sliding_window : 0, stream);
 
-        linear_proj(B, d_attn_out, lw.o_proj, d_sub_out);
+        if (use_lt_o && lw.o_proj.sc_swiz) {
+            linear_proj_nvfp4_lt(B, d_attn_out, lw.o_proj, d_sub_out, false);
+        } else {
+            linear_proj(B, d_attn_out, lw.o_proj, d_sub_out);
+        }
         if (tp_size > 1) {
             tp_comm.allreduce_sum_bf16(reinterpret_cast<uint16_t*>(d_sub_out), (size_t)B * (size_t)D, stream);
         }
@@ -2012,12 +2164,32 @@ void MuseGlimmerModel::forward_batch_decode_kernels_gpu(
             lw.pre_feedforward_layernorm, d_norm,
             B, D, cfg.post_norm_eps, cfg.rms_norm_eps, true, stream);
 
-        launch_mg_nvfp4_gate_up_swiglu(
-            d_norm,
-            lw.mlp_gate_proj.fp4, lw.mlp_gate_proj.sc, lw.mlp_gate_proj.global_scale,
-            lw.mlp_up_proj.fp4, lw.mlp_up_proj.sc, lw.mlp_up_proj.global_scale,
-            d_mlp_act, B, I, D, stream);
-        linear_proj(B, d_mlp_act, lw.mlp_down_proj, d_sub_out);
+        const bool layer_lt_gu = use_lt_gateup && lw.mlp_gate_proj.sc_swiz && lw.mlp_up_proj.sc_swiz;
+        const bool layer_lt_dn = use_lt_down && lw.mlp_down_proj.sc_swiz;
+        if (layer_lt_gu && layer_lt_dn) {
+            linear_proj_nvfp4_lt(B, d_norm, lw.mlp_gate_proj, d_mlp_gate, false);
+            linear_proj_nvfp4_lt(B, d_norm, lw.mlp_up_proj, d_mlp_up, true);
+            const int M_pad = ((B + 15) / 16) * 16;
+            const int M_s_pad = ((M_pad + 127) / 128) * 128;
+            launch_mg_swiglu_quant_nvfp4_swiz(d_mlp_gate, d_mlp_up, d_act_fp4, d_act_sc_swiz, B, M_pad, M_s_pad, I, stream);
+            linear_proj_nvfp4_lt(B, nullptr, lw.mlp_down_proj, d_sub_out, true);
+        } else if (layer_lt_gu) {
+            linear_proj_nvfp4_lt(B, d_norm, lw.mlp_gate_proj, d_mlp_gate, false);
+            linear_proj_nvfp4_lt(B, d_norm, lw.mlp_up_proj, d_mlp_up, true);
+            launch_mg_swiglu(d_mlp_gate, d_mlp_up, d_mlp_act, B * I, stream);
+            linear_proj(B, d_mlp_act, lw.mlp_down_proj, d_sub_out);
+        } else {
+            launch_mg_nvfp4_gate_up_swiglu(
+                d_norm,
+                lw.mlp_gate_proj.fp4, lw.mlp_gate_proj.sc, lw.mlp_gate_proj.global_scale,
+                lw.mlp_up_proj.fp4, lw.mlp_up_proj.sc, lw.mlp_up_proj.global_scale,
+                d_mlp_act, B, I, D, stream);
+            if (layer_lt_dn) {
+                linear_proj_nvfp4_lt(B, d_mlp_act, lw.mlp_down_proj, d_sub_out, false);
+            } else {
+                linear_proj(B, d_mlp_act, lw.mlp_down_proj, d_sub_out);
+            }
+        }
         if (tp_size > 1) {
             tp_comm.allreduce_sum_bf16(reinterpret_cast<uint16_t*>(d_sub_out), (size_t)B * (size_t)D, stream);
         }
@@ -2070,9 +2242,23 @@ void MuseGlimmerModel::forward_batch_decode_gpu(
     const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
     int B, bool do_argmax, int layer_begin, int layer_end, bool run_embed, bool run_lm_head,
     bool record_ngram, int aux_tok_offset, const std::vector<uint16_t>* pp_tap_layers) {
+    if (B <= 0) return;
+    if (B > max_batch_rows_) {
+        throw std::runtime_error("forward_batch_decode_gpu: batch size exceeds max_batch_rows_");
+    }
     const int eff_begin = std::max(0, layer_begin);
     const int eff_end = (layer_end < 0) ? (cfg.num_hidden_layers - 1)
                                         : std::min(layer_end, cfg.num_hidden_layers - 1);
+    if (eff_begin <= eff_end) {
+        if (!h_slots) {
+            throw std::runtime_error("forward_batch_decode_gpu: null h_slots");
+        }
+        for (int b = 0; b < B; ++b) {
+            if (h_slots[b] < 0 || h_slots[b] >= max_slots) {
+                throw std::runtime_error("forward_batch_decode_gpu: slot id out of range");
+            }
+        }
+    }
     const bool full_local = run_embed && run_lm_head &&
                             eff_begin == 0 && eff_end == cfg.num_hidden_layers - 1;
     if (record_ngram && run_embed && spec_ngram && h_tokens) {
@@ -2087,35 +2273,56 @@ void MuseGlimmerModel::forward_batch_decode_gpu(
             }
         }
     }
-    if (run_embed && h_tokens) {
-        MG_CHECK_CUDA(cudaMemcpyAsync(d_tokens, h_tokens, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-    }
-    MG_CHECK_CUDA(cudaMemcpyAsync(d_batch_positions, h_positions, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-
-    if (eff_begin <= eff_end) {
-        for (int l = eff_begin; l <= eff_end; ++l) {
-            for (int b = 0; b < B; ++b) {
-                h_batch_k_ptrs[(size_t)l * (size_t)B + (size_t)b] = slots[h_slots[b]].k_caches[l];
-                h_batch_v_ptrs[(size_t)l * (size_t)B + (size_t)b] = slots[h_slots[b]].v_caches[l];
-            }
+    // PP may pack several rows per slot and reassign KV pages after load.
+    // Resolve pointers from the current host state for distributed batches.
+    const bool local_decode = tp_size == 1 && !pp_cfg.enabled();
+    if (!local_decode) {
+        if (run_embed && h_tokens) {
+            MG_CHECK_CUDA(cudaMemcpyAsync(d_tokens, h_tokens, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         }
-        const size_t ptr_off = (size_t)eff_begin * (size_t)B;
-        const size_t ptr_bytes = (size_t)(eff_end - eff_begin + 1) * (size_t)B * sizeof(__nv_bfloat16*);
-        MG_CHECK_CUDA(cudaMemcpyAsync(d_batch_k_ptrs + ptr_off, h_batch_k_ptrs.data() + ptr_off, ptr_bytes, cudaMemcpyHostToDevice, stream));
-        MG_CHECK_CUDA(cudaMemcpyAsync(d_batch_v_ptrs + ptr_off, h_batch_v_ptrs.data() + ptr_off, ptr_bytes, cudaMemcpyHostToDevice, stream));
+        MG_CHECK_CUDA(cudaMemcpyAsync(d_batch_positions, h_positions, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+
+        if (eff_begin <= eff_end) {
+            for (int l = eff_begin; l <= eff_end; ++l) {
+                for (int b = 0; b < B; ++b) {
+                    h_batch_k_ptrs[(size_t)l * (size_t)B + (size_t)b] = slots[h_slots[b]].k_caches[l];
+                    h_batch_v_ptrs[(size_t)l * (size_t)B + (size_t)b] = slots[h_slots[b]].v_caches[l];
+                }
+            }
+            const size_t ptr_off = (size_t)eff_begin * (size_t)B;
+            const size_t ptr_bytes = (size_t)(eff_end - eff_begin + 1) * (size_t)B * sizeof(__nv_bfloat16*);
+            MG_CHECK_CUDA(cudaMemcpyAsync(d_batch_k_ptrs + ptr_off, h_batch_k_ptrs.data() + ptr_off, ptr_bytes, cudaMemcpyHostToDevice, stream));
+            MG_CHECK_CUDA(cudaMemcpyAsync(d_batch_v_ptrs + ptr_off, h_batch_v_ptrs.data() + ptr_off, ptr_bytes, cudaMemcpyHostToDevice, stream));
+        }
+    } else {
+        if (run_embed && h_tokens) {
+            std::memcpy(h_tokens_pinned, h_tokens, (size_t)B * sizeof(int32_t));
+            MG_CHECK_CUDA(cudaMemcpyAsync(d_tokens, h_tokens_pinned, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        }
+        std::memcpy(h_positions_pinned, h_positions, (size_t)B * sizeof(int32_t));
+        MG_CHECK_CUDA(cudaMemcpyAsync(d_batch_positions, h_positions_pinned, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+
+        if (eff_begin <= eff_end) {
+            std::memcpy(h_slots_pinned, h_slots, (size_t)B * sizeof(int32_t));
+            MG_CHECK_CUDA(cudaMemcpyAsync(d_batch_slots, h_slots_pinned, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        }
     }
 
-    if (full_local && use_cuda_graph && B >= 2 && B <= max_slots && !profile_stages) {
-        if (!batch_decode_graphs[B]) {
+    if (full_local && (local_decode || (do_argmax && B >= 2)) && use_cuda_graph && B >= 1 && B <= max_slots && !profile_stages) {
+        auto& graph_vec = do_argmax ? batch_decode_graphs : batch_decode_logits_graphs;
+        if (!graph_vec[B]) {
+            if (local_decode) prewarm_decode_lt_plans(B);
             cudaGraph_t graph = nullptr;
             MG_CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
             forward_batch_decode_kernels_gpu(B);
-            launch_mg_argmax_f32(d_logits_f32, B, cfg.vocab_size, d_out_ids, stream);
+            if (do_argmax) {
+                launch_mg_argmax_f32(d_logits_f32, B, cfg.vocab_size, d_out_ids, stream);
+            }
             MG_CHECK_CUDA(cudaStreamEndCapture(stream, &graph));
-            MG_CHECK_CUDA(cudaGraphInstantiate(&batch_decode_graphs[B], graph, nullptr, nullptr, 0));
+            MG_CHECK_CUDA(cudaGraphInstantiate(&graph_vec[B], graph, nullptr, nullptr, 0));
             MG_CHECK_CUDA(cudaGraphDestroy(graph));
         }
-        MG_CHECK_CUDA(cudaGraphLaunch(batch_decode_graphs[B], stream));
+        MG_CHECK_CUDA(cudaGraphLaunch(graph_vec[B], stream));
         return;
     }
 
@@ -3431,6 +3638,132 @@ void MuseGlimmerModel::forward_batch_decode_sampled(
             return;
         }
     }
+
+    const float temp0 = temps ? temps[0] : 0.0f;
+    const bool can_gpu_sample = mg_should_use_gpu_batch_sampler(
+        B, tp_size, pp_cfg.enabled(), max_slots, temp0);
+
+    if (can_gpu_sample) {
+        forward_batch_decode_gpu(h_tokens, h_slots, h_positions, B, /*do_argmax=*/false);
+
+        std::vector<std::pair<int32_t, float>> dry_pens;
+        int32_t total_dry = 0;
+        std::uniform_real_distribution<double> udist(0.0, 1.0);
+        for (int b = 0; b < B; ++b) {
+            MgSampleRowParams rp{};
+            rp.temp = temps ? temps[b] : 0.0f;
+            rp.top_p = top_ps ? top_ps[b] : 1.0f;
+            rp.min_p = min_ps ? min_ps[b] : 0.0f;
+            rp.top_k = top_ks ? top_ks[b] : 0;
+            rp.bias_tok = -1;
+            rp.bias_val = 0.0f;
+            if (think_trackers && think_trackers[b]) {
+                const float tb = think_trackers[b]->end_message_bias();
+                if (tb > 0.0f) {
+                    rp.bias_tok = think_trackers[b]->end_message_id;
+                    rp.bias_val = tb;
+                }
+            }
+            rp.dry_offset = total_dry;
+            rp.dry_count = 0;
+            if (dry_trackers && dry_trackers[b] && dry_trackers[b]->is_armed()) {
+                dry_trackers[b]->compute_penalties(nullptr, 0, dry_pens);
+                if (!dry_pens.empty()) {
+                    const size_t need = (size_t)total_dry + dry_pens.size();
+                    if (need > dry_buf_cap_) {
+                        const size_t new_cap = std::max(need, dry_buf_cap_ * 2u);
+                        int32_t* new_h_toks = reinterpret_cast<int32_t*>(host_pinned_alloc(new_cap * sizeof(int32_t)));
+                        float* new_h_vals = reinterpret_cast<float*>(host_pinned_alloc(new_cap * sizeof(float)));
+                        if (total_dry > 0) {
+                            std::memcpy(new_h_toks, h_dry_toks_pinned, (size_t)total_dry * sizeof(int32_t));
+                            std::memcpy(new_h_vals, h_dry_vals_pinned, (size_t)total_dry * sizeof(float));
+                        }
+                        int32_t* new_d_toks = reinterpret_cast<int32_t*>(gpu_alloc(new_cap * sizeof(int32_t)));
+                        float* new_d_vals = reinterpret_cast<float*>(gpu_alloc(new_cap * sizeof(float)));
+                        host_pinned_free(h_dry_toks_pinned);
+                        host_pinned_free(h_dry_vals_pinned);
+                        gpu_free(d_dry_toks);
+                        gpu_free(d_dry_vals);
+                        h_dry_toks_pinned = new_h_toks;
+                        h_dry_vals_pinned = new_h_vals;
+                        d_dry_toks = new_d_toks;
+                        d_dry_vals = new_d_vals;
+                        dry_buf_cap_ = new_cap;
+                    }
+                    for (const auto& kv : dry_pens) {
+                        h_dry_toks_pinned[total_dry] = kv.first;
+                        h_dry_vals_pinned[total_dry] = kv.second;
+                        ++total_dry;
+                    }
+                    rp.dry_count = (int32_t)dry_pens.size();
+                }
+            }
+            rp.uniform_u = (rngs && rngs[b] && mg_sample_consumes_draw(
+                rp.temp, rp.dry_count, rp.bias_tok, rp.bias_val, cfg.vocab_size)) ? udist(*rngs[b]) : 0.0;
+            h_sample_params_pinned[b] = rp;
+        }
+
+        MG_CHECK_CUDA(cudaMemcpyAsync(
+            d_sample_params, h_sample_params_pinned,
+            (size_t)B * sizeof(MgSampleRowParams), cudaMemcpyHostToDevice, stream));
+        if (total_dry > 0) {
+            MG_CHECK_CUDA(cudaMemcpyAsync(
+                d_dry_toks, h_dry_toks_pinned, (size_t)total_dry * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+            MG_CHECK_CUDA(cudaMemcpyAsync(
+                d_dry_vals, h_dry_vals_pinned, (size_t)total_dry * sizeof(float), cudaMemcpyHostToDevice, stream));
+        }
+        launch_mg_sample_f32_batch(
+            d_logits_f32, B, cfg.vocab_size,
+            d_sample_params, d_dry_toks, d_dry_vals, d_out_ids, stream);
+        MG_CHECK_CUDA(cudaMemcpyAsync(
+            h_out_ids_pinned, d_out_ids, (size_t)B * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        MG_CHECK_CUDA(cudaStreamSynchronize(stream));
+
+        bool any_fallback = false;
+        for (int b = 0; b < B; ++b) {
+            h_out_tokens[b] = h_out_ids_pinned[b];
+            if (h_out_tokens[b] < 0) any_fallback = true;
+        }
+        if (any_fallback) {
+            // Use the CPU reference when candidate collection or ordering is ambiguous.
+            std::vector<float> row_logits((size_t)cfg.vocab_size);
+            for (int b = 0; b < B; ++b) {
+                if (h_out_tokens[b] >= 0) continue;
+                const MgSampleRowParams& rp = h_sample_params_pinned[b];
+                MG_CHECK_CUDA(cudaMemcpyAsync(
+                    row_logits.data(),
+                    d_logits_f32 + (size_t)b * (size_t)cfg.vocab_size,
+                    (size_t)cfg.vocab_size * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                MG_CHECK_CUDA(cudaStreamSynchronize(stream));
+                const std::vector<std::pair<int32_t, float>>* dp = nullptr;
+                if (rp.dry_count > 0) {
+                    dry_pens.clear();
+                    dry_pens.reserve((size_t)rp.dry_count);
+                    for (int j = 0; j < rp.dry_count; ++j) {
+                        dry_pens.emplace_back(
+                            h_dry_toks_pinned[rp.dry_offset + j],
+                            h_dry_vals_pinned[rp.dry_offset + j]);
+                    }
+                    dp = &dry_pens;
+                }
+                auto dist = build_filtered_distribution(
+                    row_logits.data(), cfg.vocab_size, rp.temp, rp.top_p,
+                    0.0f, rp.bias_tok, rp.bias_val, rp.top_k, rp.min_p, dp);
+                int32_t out_tok = dist.empty() ? 0 : dist.back().second;
+                double acc = 0.0;
+                for (const auto& kv : dist) {
+                    acc += kv.first;
+                    if (rp.uniform_u < acc) {
+                        out_tok = kv.second;
+                        break;
+                    }
+                }
+                h_out_tokens[b] = out_tok;
+            }
+        }
+        return;
+    }
+
     std::vector<float> logits_flat;
     forward_batch_decode_logits(h_tokens, h_slots, h_positions, B, logits_flat);
     std::vector<std::pair<int32_t, float>> dry_pens;

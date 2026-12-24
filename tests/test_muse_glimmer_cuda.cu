@@ -1,5 +1,7 @@
 #include "models/muse_glimmer/config.hpp"
+#include "models/muse_glimmer/sampled_dispatch_policy.hpp"
 #include "models/muse_glimmer/cuda/kernels.cuh"
+#include "sampling.hpp"
 #include <cublasLt.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -559,7 +561,7 @@ static void test_nvfp4_fused_and_tc(cudaStream_t stream) {
     std::mt19937 rng(321);
     std::uniform_real_distribution<float> xdist(-0.5f, 0.5f);
     std::uniform_int_distribution<int> bdist(0, 255);
-    const int K = 6656, N = 256, M_max = 16;
+    const int K = 6656, N = 256, M_max = 48;
     std::vector<__nv_bfloat16> h_x(M_max * K);
     std::vector<float> hf_x(M_max * K);
     for (int i = 0; i < M_max * K; ++i) {
@@ -644,7 +646,9 @@ static void test_nvfp4_fused_and_tc(cudaStream_t stream) {
         char label[64];
         snprintf(label, sizeof(label), "mg_nvfp4_tc_gemm_M%d", M);
         check_tol(label, md, 0.08f);
+    }
 
+    for (int M : {2, 8, 16, 32, 48}) {
         launch_mg_nvfp4_lm_head_softcap(d_x, dg_fp4, dg_sc, gsg, 0.196116f, 20.0f, d_logits, M, N, K, stream);
         cudaStreamSynchronize(stream);
         std::vector<float> got_l(M * N);
@@ -654,12 +658,542 @@ static void test_nvfp4_fused_and_tc(cudaStream_t stream) {
             float r = 20.0f * std::tanh(ref_g[i] * (0.196116f / 20.0f));
             mdl = std::max(mdl, std::fabs(got_l[i] - r));
         }
+        char label[64];
         snprintf(label, sizeof(label), "mg_nvfp4_lm_head_softcap_M%d", M);
         check_tol(label, mdl, 0.02f);
     }
 
     cudaFree(d_x); cudaFree(d_out); cudaFree(dg_fp4); cudaFree(dg_sc);
     cudaFree(du_fp4); cudaFree(du_sc); cudaFree(d_logits);
+}
+
+static void test_gpu_batched_sampling(cudaStream_t stream) {
+    const int B = 7;
+    const int V = 4096;
+    std::mt19937 rng(12345);
+    std::normal_distribution<float> nd(0.0f, 1.5f);
+
+    std::vector<float> h_logits((size_t)B * (size_t)V, 0.0f);
+    for (int b = 0; b < 4; ++b) {
+        for (int i = 0; i < V; ++i) {
+            h_logits[(size_t)b * V + i] = nd(rng);
+        }
+        // Plant distinct peaks so top_p/top_k candidate sets are sharp and well-tested
+        h_logits[(size_t)b * V + 17] = 10.0f;
+        h_logits[(size_t)b * V + 513] = 9.4f;
+        h_logits[(size_t)b * V + 2049] = 8.9f;
+        h_logits[(size_t)b * V + 3333] = 8.2f;
+    }
+    // Row 4: completely flat distribution (> 1024 surviving candidates) -> must emit -1 sentinel
+    for (int i = 0; i < V; ++i) h_logits[(size_t)4 * V + i] = 0.0f;
+
+    std::vector<int32_t> h_dry_toks = {17, 513};
+    std::vector<float> h_dry_vals = {4.0f, 1.5f};
+
+    std::vector<MgSampleRowParams> h_params(B);
+    // Row 0: greedy
+    h_params[0] = {0.0f, 1.0f, 0.0f, 0, -1, 0.0f, 0.0, 0, 0};
+    // Row 1: Fast Path A (temp=1.0, top_p=1.0, top_k=0)
+    h_params[1] = {1.0f, 1.0f, 0.0f, 0, -1, 0.0f, 0.37, 0, 0};
+    // Row 2: Fast Path B (temp=1.0, top_p=0.95, top_k=64, min_p=0.05)
+    h_params[2] = {1.0f, 0.95f, 0.05f, 64, -1, 0.0f, 0.61, 0, 0};
+    // Row 3: Fast Path B + bias + DRY penalties
+    h_params[3] = {0.8f, 0.90f, 0.0f, 0, 2049, 2.5f, 0.23, 0, 2};
+    std::fill(h_logits.begin() + 5 * V, h_logits.end(), -40.0f);
+    h_logits[5 * V] = h_logits[6 * V] = 0.0f;
+    h_logits[5 * V + 1] = 1.0f;
+    h_logits[6 * V + 1] = 1e-8f;
+    h_params[5] = {1.0f, 1.0f, 0.1f, 64, -1, 0.0f, 0.2, 0, 0};
+    h_params[6] = {1.0f, 1.0f, 0.0f, 1, -1, 0.0f, 0.2, 0, 0};
+    // Row 4: Flat distribution sentinel check
+    h_params[4] = {1.0f, 0.95f, 0.0f, 0, -1, 0.0f, 0.50, 0, 0};
+
+    float* d_logits = nullptr;
+    MgSampleRowParams* d_params = nullptr;
+    int32_t* d_dry_toks = nullptr;
+    float* d_dry_vals = nullptr;
+    int32_t* d_out_ids = nullptr;
+    cudaMalloc(&d_logits, h_logits.size() * sizeof(float));
+    cudaMalloc(&d_params, h_params.size() * sizeof(MgSampleRowParams));
+    cudaMalloc(&d_dry_toks, h_dry_toks.size() * sizeof(int32_t));
+    cudaMalloc(&d_dry_vals, h_dry_vals.size() * sizeof(float));
+    cudaMalloc(&d_out_ids, (size_t)B * sizeof(int32_t));
+
+    cudaMemcpy(d_logits, h_logits.data(), h_logits.size() * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_params, h_params.data(), h_params.size() * sizeof(MgSampleRowParams), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_dry_toks, h_dry_toks.data(), h_dry_toks.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_dry_vals, h_dry_vals.data(), h_dry_vals.size() * sizeof(float), cudaMemcpyHostToDevice);
+
+    launch_mg_sample_f32_batch(d_logits, B, V, d_params, d_dry_toks, d_dry_vals, d_out_ids, stream);
+    cudaStreamSynchronize(stream);
+
+    std::vector<int32_t> got(B, -999);
+    cudaMemcpy(got.data(), d_out_ids, (size_t)B * sizeof(int32_t), cudaMemcpyDeviceToHost);
+
+    for (int b = 0; b < 4; ++b) {
+        const auto& rp = h_params[b];
+        std::vector<std::pair<int32_t, float>> dp_vec;
+        const std::vector<std::pair<int32_t, float>>* dp = nullptr;
+        if (rp.dry_count > 0) {
+            for (int j = 0; j < rp.dry_count; ++j) {
+                dp_vec.emplace_back(h_dry_toks[rp.dry_offset + j], h_dry_vals[rp.dry_offset + j]);
+            }
+            dp = &dp_vec;
+        }
+        int32_t expected = 0;
+        if (rp.temp <= 0.0f) {
+            expected = argmax_token(h_logits.data() + (size_t)b * V, V);
+        } else {
+            auto dist = build_filtered_distribution(
+                h_logits.data() + (size_t)b * V, V, rp.temp, rp.top_p,
+                0.0f, rp.bias_tok, rp.bias_val, rp.top_k, rp.min_p, dp);
+            expected = dist.empty() ? 0 : dist.back().second;
+            double acc = 0.0;
+            for (const auto& kv : dist) {
+                acc += kv.first;
+                if (rp.uniform_u < acc) {
+                    expected = kv.second;
+                    break;
+                }
+            }
+        }
+        char label[64];
+        snprintf(label, sizeof(label), "mg_gpu_sample_row%d_tok_%d_vs_%d", b, got[b], expected);
+        check_tol(label, (got[b] == expected) ? 0.0f : 1.0f, 0.0f);
+    }
+    check_tol("mg_gpu_sample_preserve_cpu_order", got[5] == -1 ? 0.0f : 1.0f, 0.0f);
+    check_tol("mg_gpu_sample_near_tie", got[6] == 1 ? 0.0f : 1.0f, 0.0f);
+    check_tol("mg_gpu_sample_flat_sentinel", (got[4] == -1) ? 0.0f : 1.0f, 0.0f);
+
+    cudaFree(d_logits); cudaFree(d_params); cudaFree(d_dry_toks); cudaFree(d_dry_vals); cudaFree(d_out_ids);
+}
+
+static void test_cublaslt_nvfp4_graph_cold_start(cudaStream_t stream) {
+    cudaDeviceProp prop{};
+    cudaGetDeviceProperties(&prop, 0);
+    if (prop.major < 10) {
+        printf("SKIP mg_nvfp4_lt_graph_cold_start (sm_%d%d < sm_100)\n", prop.major, prop.minor);
+        return;
+    }
+
+    std::mt19937 rng(777);
+    std::uniform_real_distribution<float> xdist(-0.5f, 0.5f);
+    std::uniform_int_distribution<int> bdist(0, 255);
+    const int N = 256, K = 512, K_s = K / 16;
+    const float gscale = 0.02f;
+
+    std::vector<uint8_t> h_fp4((size_t)N * (K / 2));
+    std::vector<uint8_t> h_sc((size_t)N * K_s);
+    for (auto& b : h_fp4) b = (uint8_t)bdist(rng);
+    for (auto& s : h_sc) s = f32_to_e4m3_host(0.05f + 0.2f * ((float)bdist(rng) / 255.0f));
+
+    const int N_s_pad = ((N + 127) / 128) * 128;
+    const int K_s_pad = ((K_s + 3) / 4) * 4;
+    uint8_t *d_w_fp4 = nullptr, *d_w_sc = nullptr, *d_w_sc_swiz = nullptr;
+    cudaMalloc(&d_w_fp4, h_fp4.size());
+    cudaMalloc(&d_w_sc, h_sc.size());
+    cudaMalloc(&d_w_sc_swiz, (size_t)N_s_pad * (size_t)K_s_pad);
+    cudaMemcpy(d_w_fp4, h_fp4.data(), h_fp4.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_w_sc, h_sc.data(), h_sc.size(), cudaMemcpyHostToDevice);
+    launch_mg_swizzle_nvfp4_scales(d_w_sc, d_w_sc_swiz, N, K_s, stream);
+    cudaStreamSynchronize(stream);
+
+    for (int B : {8, 16}) {
+        const int M_pad = ((B + 15) / 16) * 16;
+        const int M_s_pad = ((M_pad + 127) / 128) * 128;
+        std::vector<__nv_bfloat16> h_x((size_t)B * K);
+        std::vector<float> hf_x((size_t)B * K);
+        for (int i = 0; i < B * K; ++i) {
+            h_x[i] = __float2bfloat16(xdist(rng));
+            hf_x[i] = __bfloat162float(h_x[i]);
+        }
+
+        __nv_bfloat16 *d_x = nullptr, *d_y = nullptr;
+        uint8_t *d_x_fp4 = nullptr, *d_x_sc_swiz = nullptr;
+        void* d_ws = nullptr;
+        size_t ws_bytes = 32ull * 1024ull * 1024ull;
+        cudaMalloc(&d_x, (size_t)M_pad * K * 2);
+        cudaMalloc(&d_y, (size_t)M_pad * N * 2);
+        cudaMalloc(&d_x_fp4, (size_t)M_pad * (K / 2));
+        cudaMalloc(&d_x_sc_swiz, (size_t)M_s_pad * K_s_pad);
+        cudaMalloc(&d_ws, ws_bytes);
+        cudaMemcpy(d_x, h_x.data(), (size_t)B * K * 2, cudaMemcpyHostToDevice);
+
+        // Fresh cuBLASLt handle & descriptor (cold start, no prior prefill call).
+        cublasLtHandle_t lt = nullptr;
+        cublasLtMatmulDesc_t desc = nullptr;
+        cublasLtMatrixLayout_t layA = nullptr, layB = nullptr, layD = nullptr;
+        cublasLtMatmulPreference_t pref = nullptr;
+        cublasLtCreate(&lt);
+        cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+        cublasOperation_t transA = CUBLAS_OP_T, transB = CUBLAS_OP_N;
+        cublasLtMatmulMatrixScale_t sm = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &transA, sizeof(transA));
+        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &transB, sizeof(transB));
+        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm, sizeof(sm));
+        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm, sizeof(sm));
+        // Bind valid A/B scale pointers BEFORE heuristic prewarm.
+        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &d_w_sc_swiz, sizeof(d_w_sc_swiz));
+        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &d_x_sc_swiz, sizeof(d_x_sc_swiz));
+
+        cublasLtMatrixLayoutCreate(&layA, CUDA_R_4F_E2M1, K, N, K);
+        cublasLtMatrixLayoutCreate(&layB, CUDA_R_4F_E2M1, K, M_pad, K);
+        cublasLtMatrixLayoutCreate(&layD, CUDA_R_16BF, N, M_pad, N);
+        cublasLtMatmulPreferenceCreate(&pref);
+        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
+        cublasLtMatmulHeuristicResult_t heur{};
+        int returned = 0;
+        cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(
+            lt, desc, layA, layB, layD, layD, pref, 1, &heur, &returned);
+        char hlabel[64];
+        snprintf(hlabel, sizeof(hlabel), "mg_nvfp4_lt_cold_heur_B%d", B);
+        check_tol(hlabel, (st == CUBLAS_STATUS_SUCCESS && returned > 0) ? 0.0f : 1.0f, 0.0f);
+
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t graph_exec = nullptr;
+        float alpha = gscale, beta = 0.0f;
+        cudaError_t c0 = cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
+        launch_mg_quant_bf16_to_nvfp4_swiz(d_x, d_x_fp4, d_x_sc_swiz, B, M_pad, M_s_pad, K, stream);
+        cublasStatus_t st_mm = cublasLtMatmul(
+            lt, desc, &alpha, d_w_fp4, layA, d_x_fp4, layB, &beta, d_y, layD, d_y, layD,
+            &heur.algo, d_ws, ws_bytes, stream);
+        cudaError_t c1 = cudaStreamEndCapture(stream, &graph);
+        cudaError_t c2 = (c1 == cudaSuccess && graph) ? cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0) : c1;
+        if (graph) cudaGraphDestroy(graph);
+        cudaError_t c3 = (c2 == cudaSuccess && graph_exec) ? cudaGraphLaunch(graph_exec, stream) : c2;
+        cudaError_t c4 = cudaStreamSynchronize(stream);
+
+        char glabel[64];
+        snprintf(glabel, sizeof(glabel), "mg_nvfp4_lt_graph_replay_B%d", B);
+        bool graph_ok = (c0 == cudaSuccess && st_mm == CUBLAS_STATUS_SUCCESS &&
+                         c1 == cudaSuccess && c2 == cudaSuccess && c3 == cudaSuccess && c4 == cudaSuccess);
+        check_tol(glabel, graph_ok ? 0.0f : 1.0f, 0.0f);
+
+        std::vector<__nv_bfloat16> got((size_t)B * N);
+        cudaMemcpy(got.data(), d_y, (size_t)B * N * 2, cudaMemcpyDeviceToHost);
+        double sum_sq_err = 0.0, sum_sq_ref = 0.0;
+        for (int m = 0; m < B; ++m) {
+            for (int n = 0; n < N; ++n) {
+                float acc = 0.0f;
+                for (int b = 0; b < K_s; ++b) {
+                    float sc = e4m3_to_f32_host(h_sc[n * K_s + b]);
+                    float bsum = 0.0f;
+                    for (int i = 0; i < 8; ++i) {
+                        uint8_t byte = h_fp4[n * (K / 2) + b * 8 + i];
+                        bsum += hf_x[m * K + b * 16 + 2 * i] * e2m1_host(byte & 0xFu);
+                        bsum += hf_x[m * K + b * 16 + 2 * i + 1] * e2m1_host((byte >> 4) & 0xFu);
+                    }
+                    acc += bsum * sc;
+                }
+                float r = acc * gscale;
+                double d = (double)__bfloat162float(got[m * N + n]) - (double)r;
+                sum_sq_err += d * d;
+                sum_sq_ref += (double)r * (double)r;
+            }
+        }
+        float rel_rmse = (float)std::sqrt(sum_sq_err / std::max(1e-12, sum_sq_ref));
+        char rlabel[64];
+        snprintf(rlabel, sizeof(rlabel), "mg_nvfp4_lt_graph_B%d_rel_rmse", B);
+        check_tol(rlabel, rel_rmse, 0.12f);
+
+        if (graph_exec) cudaGraphExecDestroy(graph_exec);
+        cublasLtMatmulPreferenceDestroy(pref);
+        cublasLtMatrixLayoutDestroy(layA);
+        cublasLtMatrixLayoutDestroy(layB);
+        cublasLtMatrixLayoutDestroy(layD);
+        cublasLtMatmulDescDestroy(desc);
+        cublasLtDestroy(lt);
+        cudaFree(d_x); cudaFree(d_y); cudaFree(d_x_fp4); cudaFree(d_x_sc_swiz); cudaFree(d_ws);
+    }
+    cudaFree(d_w_fp4); cudaFree(d_w_sc); cudaFree(d_w_sc_swiz);
+}
+
+static void test_b1_sampled_transition_b2_b1_b2(cudaStream_t stream) {
+    // Verify B=2 (GPU sampler) -> B=1 (CPU T=1 bypass) -> B=2 (GPU sampler) with shared RNG and armed DRY.
+    constexpr int V = 256;
+    std::mt19937 gen_logits(2029);
+    std::uniform_real_distribution<float> ldist(-2.0f, 2.0f);
+
+    std::mt19937 rng0_mix(7771), rng1_mix(8882);
+    std::mt19937 rng0_ref(7771), rng1_ref(8882);
+
+    auto make_dry = []() {
+        DryRepetitionTracker d;
+        d.multiplier = 0.8f;
+        d.base = 1.75f;
+        d.allowed_length = 2;
+        d.penalty_last_n = 64;
+        for (int32_t tok : {12, 24, 36, 12, 24}) d.on_token(tok);
+        return d;
+    };
+    DryRepetitionTracker dry0_mix = make_dry(), dry1_mix = make_dry();
+    DryRepetitionTracker dry0_ref = make_dry(), dry1_ref = make_dry();
+
+    float* d_logits = nullptr;
+    MgSampleRowParams* d_params = nullptr;
+    int32_t* d_dry_toks = nullptr;
+    float* d_dry_vals = nullptr;
+    int32_t* d_out_ids = nullptr;
+    cudaMalloc(&d_logits, (size_t)2 * V * sizeof(float));
+    cudaMalloc(&d_params, (size_t)2 * sizeof(MgSampleRowParams));
+    cudaMalloc(&d_dry_toks, 128 * sizeof(int32_t));
+    cudaMalloc(&d_dry_vals, 128 * sizeof(float));
+    cudaMalloc(&d_out_ids, 2 * sizeof(int32_t));
+
+    int mismatches = 0;
+    int rng_mismatches = 0;
+    const int seq[] = {2, 1, 2};
+    for (int step = 0; step < 3; ++step) {
+        const int B = seq[step];
+        const bool use_gpu = mg_should_use_gpu_batch_sampler(B, 1, false, 16, 1.0f);
+        std::vector<float> h_logits((size_t)B * V);
+        for (auto& v : h_logits) v = ldist(gen_logits);
+        for (int b = 0; b < B; ++b) {
+            h_logits[(size_t)b * V + 36] = 6.2f;
+            h_logits[(size_t)b * V + 37] = 5.8f;
+        }
+
+        std::vector<int32_t> out_mix(B, -1), out_ref(B, -1);
+        if (use_gpu) {
+            std::vector<MgSampleRowParams> h_params(B);
+            std::vector<int32_t> h_dt;
+            std::vector<float> h_dv;
+            std::uniform_real_distribution<double> udist(0.0, 1.0);
+            for (int b = 0; b < B; ++b) {
+                std::mt19937& rm = (b == 0) ? rng0_mix : rng1_mix;
+                DryRepetitionTracker& dm = (b == 0) ? dry0_mix : dry1_mix;
+                MgSampleRowParams rp{};
+                rp.temp = 1.0f;
+                rp.top_p = 0.95f;
+                rp.min_p = 0.0f;
+                rp.top_k = 64;
+                rp.bias_tok = -1;
+                rp.bias_val = 0.0f;
+                rp.uniform_u = udist(rm);
+                rp.dry_offset = (int32_t)h_dt.size();
+                std::vector<std::pair<int32_t, float>> pens;
+                dm.compute_penalties(nullptr, 0, pens);
+                for (const auto& kv : pens) {
+                    h_dt.push_back(kv.first);
+                    h_dv.push_back(kv.second);
+                }
+                rp.dry_count = (int32_t)pens.size();
+                h_params[b] = rp;
+            }
+            cudaMemcpyAsync(d_logits, h_logits.data(), (size_t)B * V * sizeof(float), cudaMemcpyHostToDevice, stream);
+            cudaMemcpyAsync(d_params, h_params.data(), (size_t)B * sizeof(MgSampleRowParams), cudaMemcpyHostToDevice, stream);
+            if (!h_dt.empty()) {
+                cudaMemcpyAsync(d_dry_toks, h_dt.data(), h_dt.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+                cudaMemcpyAsync(d_dry_vals, h_dv.data(), h_dv.size() * sizeof(float), cudaMemcpyHostToDevice, stream);
+            }
+            launch_mg_sample_f32_batch(d_logits, B, V, d_params, d_dry_toks, d_dry_vals, d_out_ids, stream);
+            cudaMemcpyAsync(out_mix.data(), d_out_ids, (size_t)B * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+            cudaStreamSynchronize(stream);
+        } else {
+            std::vector<std::pair<int32_t, float>> pens;
+            dry0_mix.compute_penalties(nullptr, 0, pens);
+            out_mix[0] = sample_token(
+                h_logits.data(), V, 1.0f, 0.95f, rng0_mix, 0.0f, -1, 0.0f, 64, 0.0f,
+                pens.empty() ? nullptr : &pens);
+        }
+
+        for (int b = 0; b < B; ++b) {
+            std::mt19937& rr = (b == 0) ? rng0_ref : rng1_ref;
+            DryRepetitionTracker& dr = (b == 0) ? dry0_ref : dry1_ref;
+            DryRepetitionTracker& dm = (b == 0) ? dry0_mix : dry1_mix;
+            std::mt19937& rm = (b == 0) ? rng0_mix : rng1_mix;
+            std::vector<std::pair<int32_t, float>> pens;
+            dr.compute_penalties(nullptr, 0, pens);
+            out_ref[b] = sample_token(
+                h_logits.data() + (size_t)b * V, V, 1.0f, 0.95f, rr, 0.0f, -1, 0.0f, 64, 0.0f,
+                pens.empty() ? nullptr : &pens);
+            if (out_mix[b] != out_ref[b]) ++mismatches;
+            if (!(rm == rr)) ++rng_mismatches;
+            dm.on_token(out_mix[b]);
+            dr.on_token(out_ref[b]);
+        }
+    }
+    check_tol("mg_b1_sampled_transition_b2_b1_b2_tok", (float)mismatches, 0.0f);
+    check_tol("mg_b1_sampled_transition_b2_b1_b2_rng", (float)rng_mismatches, 0.0f);
+
+    cudaFree(d_logits);
+    cudaFree(d_params);
+    cudaFree(d_dry_toks);
+    cudaFree(d_dry_vals);
+    cudaFree(d_out_ids);
+}
+
+static void test_b1_sampled_protocol_v202048_overflow_transition(cudaStream_t stream) {
+    // NOTE: Protocol-level CUDA test (NOT MuseGlimmerModel::forward_batch_decode_sampled wiring,
+    // which is validated E2E on the RTX server). Exercises mg_should_use_gpu_batch_sampler +
+    // launch_mg_sample_f32_batch at real V=202048 across B=2 -> B=1 -> B=2 with:
+    //   - Row 0 (slot 0): GPU-resolved (out_gpu[0] >= 0 confirmed)
+    //   - Row 1 (slot 1): confirmed kMaxCand overflow (out_gpu[1] == -1), testing exact reuse of
+    //                     uniform_u in the CPU fallback vs pure CPU sample_token reference
+    //   - Armed non-empty DRY penalties and identical std::mt19937 RNG progression across all steps.
+    constexpr int V = 202048;
+    std::mt19937 gen_logits(2030);
+    std::uniform_real_distribution<float> low_bg(-20.0f, -16.0f);
+    std::uniform_real_distribution<float> flat_bg(-2.0f, 2.0f);
+
+    std::mt19937 rng0_mix(5151), rng1_mix(6262);
+    std::mt19937 rng0_ref(5151), rng1_ref(6262);
+
+    auto make_dry = []() {
+        DryRepetitionTracker d;
+        d.multiplier = 0.8f;
+        d.base = 1.75f;
+        d.allowed_length = 2;
+        d.penalty_last_n = 64;
+        for (int32_t tok : {12, 24, 36, 12, 24}) d.on_token(tok);
+        return d;
+    };
+    DryRepetitionTracker dry0_mix = make_dry(), dry1_mix = make_dry();
+    DryRepetitionTracker dry0_ref = make_dry(), dry1_ref = make_dry();
+
+    float* d_logits = nullptr;
+    MgSampleRowParams* d_params = nullptr;
+    int32_t* d_dry_toks = nullptr;
+    float* d_dry_vals = nullptr;
+    int32_t* d_out_ids = nullptr;
+    cudaMalloc(&d_logits, (size_t)2 * (size_t)V * sizeof(float));
+    cudaMalloc(&d_params, (size_t)2 * sizeof(MgSampleRowParams));
+    cudaMalloc(&d_dry_toks, 128 * sizeof(int32_t));
+    cudaMalloc(&d_dry_vals, 128 * sizeof(float));
+    cudaMalloc(&d_out_ids, 2 * sizeof(int32_t));
+
+    int gpu_row_resolved = 0;
+    int overflow_row_hit = 0;
+    int dry_nonempty_rows = 0;
+    int total_rows = 0;
+    int tok_mismatches = 0;
+    int rng_mismatches = 0;
+    const int seq[] = {2, 1, 2};
+
+    for (int step = 0; step < 3; ++step) {
+        const int B = seq[step];
+        const bool use_gpu = mg_should_use_gpu_batch_sampler(B, 1, false, 16, 1.0f);
+
+        std::vector<float> h_logits((size_t)B * (size_t)V);
+        // Row 0: sparse peaks over low background -> guaranteed <= 16 surviving candidates (GPU-resolved).
+        for (int i = 0; i < V; ++i) h_logits[i] = low_bg(gen_logits);
+        for (int k = 0; k < 16; ++k) h_logits[30 + k] = 4.5f + 0.1f * (float)k;
+        h_logits[36] = 6.2f;  // DRY-penalized token
+        h_logits[37] = 5.8f;
+
+        if (B == 2) {
+            // Row 1: flat background within 11.51 of max_l with min_p=0 -> guaranteed kMaxCand=1024 overflow (-1).
+            float* row1 = h_logits.data() + (size_t)V;
+            for (int i = 0; i < V; ++i) row1[i] = flat_bg(gen_logits);
+            row1[36] = 6.2f;  // DRY-penalized token
+            row1[37] = 5.8f;
+        }
+
+        std::vector<int32_t> out_mix(B, -1);
+        if (use_gpu) {
+            std::vector<MgSampleRowParams> h_params(B);
+            std::vector<std::vector<std::pair<int32_t, float>>> step_pens(B);
+            std::vector<int32_t> h_dt;
+            std::vector<float> h_dv;
+            std::uniform_real_distribution<double> udist(0.0, 1.0);
+            for (int b = 0; b < B; ++b) {
+                std::mt19937& rm = (b == 0) ? rng0_mix : rng1_mix;
+                DryRepetitionTracker& dm = (b == 0) ? dry0_mix : dry1_mix;
+                MgSampleRowParams rp{};
+                rp.temp = 1.0f;
+                rp.top_p = 0.95f;
+                rp.min_p = (b == 0) ? 0.05f : 0.0f;
+                rp.top_k = 64;
+                rp.bias_tok = -1;
+                rp.bias_val = 0.0f;
+                rp.uniform_u = udist(rm);
+                rp.dry_offset = (int32_t)h_dt.size();
+                dm.compute_penalties(nullptr, 0, step_pens[b]);
+                if (!step_pens[b].empty()) ++dry_nonempty_rows;
+                for (const auto& kv : step_pens[b]) {
+                    h_dt.push_back(kv.first);
+                    h_dv.push_back(kv.second);
+                }
+                rp.dry_count = (int32_t)step_pens[b].size();
+                h_params[b] = rp;
+            }
+            cudaMemcpyAsync(d_logits, h_logits.data(), (size_t)B * (size_t)V * sizeof(float), cudaMemcpyHostToDevice, stream);
+            cudaMemcpyAsync(d_params, h_params.data(), (size_t)B * sizeof(MgSampleRowParams), cudaMemcpyHostToDevice, stream);
+            if (!h_dt.empty()) {
+                cudaMemcpyAsync(d_dry_toks, h_dt.data(), h_dt.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+                cudaMemcpyAsync(d_dry_vals, h_dv.data(), h_dv.size() * sizeof(float), cudaMemcpyHostToDevice, stream);
+            }
+            launch_mg_sample_f32_batch(d_logits, B, V, d_params, d_dry_toks, d_dry_vals, d_out_ids, stream);
+            cudaMemcpyAsync(out_mix.data(), d_out_ids, (size_t)B * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+            cudaStreamSynchronize(stream);
+
+            if (out_mix[0] >= 0) ++gpu_row_resolved;
+            if (B == 2 && out_mix[1] < 0) ++overflow_row_hit;
+
+            // Exact fallback protocol of forward_batch_decode_sampled: reuse rp.uniform_u (no extra RNG draw).
+            for (int b = 0; b < B; ++b) {
+                if (out_mix[b] >= 0) continue;
+                const MgSampleRowParams& rp = h_params[b];
+                const auto* dp = step_pens[b].empty() ? nullptr : &step_pens[b];
+                auto dist = build_filtered_distribution(
+                    h_logits.data() + (size_t)b * (size_t)V, V, rp.temp, rp.top_p,
+                    0.0f, rp.bias_tok, rp.bias_val, rp.top_k, rp.min_p, dp);
+                int32_t tok = dist.empty() ? 0 : dist.back().second;
+                double acc = 0.0;
+                for (const auto& kv : dist) {
+                    acc += kv.first;
+                    if (rp.uniform_u < acc) {
+                        tok = kv.second;
+                        break;
+                    }
+                }
+                out_mix[b] = tok;
+            }
+        } else {
+            // B==1 CPU bypass route (sample_token directly).
+            std::vector<std::pair<int32_t, float>> pens;
+            dry0_mix.compute_penalties(nullptr, 0, pens);
+            if (!pens.empty()) ++dry_nonempty_rows;
+            out_mix[0] = sample_token(
+                h_logits.data(), V, 1.0f, 0.95f, rng0_mix, 0.0f, -1, 0.0f, 64, 0.05f,
+                pens.empty() ? nullptr : &pens);
+        }
+
+        for (int b = 0; b < B; ++b) {
+            ++total_rows;
+            std::mt19937& rr = (b == 0) ? rng0_ref : rng1_ref;
+            std::mt19937& rm = (b == 0) ? rng0_mix : rng1_mix;
+            DryRepetitionTracker& dr = (b == 0) ? dry0_ref : dry1_ref;
+            DryRepetitionTracker& dm = (b == 0) ? dry0_mix : dry1_mix;
+            std::vector<std::pair<int32_t, float>> pens;
+            dr.compute_penalties(nullptr, 0, pens);
+            const float row_min_p = (b == 0) ? 0.05f : 0.0f;
+            const int32_t tok_ref = sample_token(
+                h_logits.data() + (size_t)b * (size_t)V, V, 1.0f, 0.95f, rr,
+                0.0f, -1, 0.0f, 64, row_min_p, pens.empty() ? nullptr : &pens);
+            if (out_mix[b] != tok_ref) ++tok_mismatches;
+            if (!(rm == rr)) ++rng_mismatches;
+            dm.on_token(out_mix[b]);
+            dr.on_token(tok_ref);
+            // Keep DRY actively armed on subsequent steps across the B=2->1->2 transition.
+            for (int32_t rep_tok : {12, 24}) {
+                dm.on_token(rep_tok);
+                dr.on_token(rep_tok);
+            }
+        }
+    }
+
+    check_tol("mg_b1_proto_v202048_dry_nonempty", (float)(total_rows - dry_nonempty_rows), 0.0f);
+    check_tol("mg_b1_proto_v202048_gpu_row_resolved", (float)(2 - gpu_row_resolved), 0.0f);
+    check_tol("mg_b1_proto_v202048_overflow_row_hit", (float)(2 - overflow_row_hit), 0.0f);
+    check_tol("mg_b1_proto_v202048_tok_parity", (float)tok_mismatches, 0.0f);
+    check_tol("mg_b1_proto_v202048_rng_parity", (float)rng_mismatches, 0.0f);
+
+    cudaFree(d_logits);
+    cudaFree(d_params);
+    cudaFree(d_dry_toks);
+    cudaFree(d_dry_vals);
+    cudaFree(d_out_ids);
 }
 
 int main() {
@@ -671,6 +1205,10 @@ int main() {
     test_nvfp4_gemv_and_bench(stream);
     test_nvfp4_fused_and_tc(stream);
     test_nvfp4_cublaslt_prefill(stream);
+    test_cublaslt_nvfp4_graph_cold_start(stream);
+    test_gpu_batched_sampling(stream);
+    test_b1_sampled_transition_b2_b1_b2(stream);
+    test_b1_sampled_protocol_v202048_overflow_transition(stream);
     cudaStreamDestroy(stream);
     printf("=== Summary: %d PASS, %d FAIL ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

@@ -386,7 +386,7 @@ struct MuseGlimmerModel::Impl {
 
     id<MTLComputePipelineState> make_pso_u32(const char* name, uint32_t c0) {
         MTLFunctionConstantValues* cv = [[MTLFunctionConstantValues alloc] init];
-        [cv setConstantValue:&c0 type:MTLDataTypeUInt atIndex:0];
+        [cv setConstantValue:&c0 type:MTLDataTypeUInt atIndex:1];
         NSError* err = nil;
         id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]
                                        constantValues:cv

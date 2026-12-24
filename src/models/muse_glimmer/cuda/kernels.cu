@@ -5,6 +5,7 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <cfloat>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <type_traits>
@@ -1968,6 +1969,7 @@ __global__ void mg_nvfp4_lm_head_softcap_tc_kernel(
 
     __shared__ __align__(16) __half sh_A[BM][BK];
 
+    const int m0 = blockIdx.y * BM;
     const int n0 = blockIdx.x * BN;
     const int wid = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -1990,8 +1992,9 @@ __global__ void mg_nvfp4_lm_head_softcap_tc_kernel(
             const int r = idx >> 4;
             const int c8 = (idx & 15) << 3;
             __half2* dst = reinterpret_cast<__half2*>(&sh_A[r][c8]);
-            if (r < M && k0 + c8 < K) {
-                const uint4 v = *reinterpret_cast<const uint4*>(A + (size_t)r * (size_t)K + (size_t)(k0 + c8));
+            const int gm = m0 + r;
+            if (gm < M && k0 + c8 < K) {
+                const uint4 v = *reinterpret_cast<const uint4*>(A + (size_t)gm * (size_t)K + (size_t)(k0 + c8));
                 dst[0] = mg_bf16x2_u32_to_h2(v.x, kXScale);
                 dst[1] = mg_bf16x2_u32_to_h2(v.y, kXScale);
                 dst[2] = mg_bf16x2_u32_to_h2(v.z, kXScale);
@@ -2041,8 +2044,8 @@ __global__ void mg_nvfp4_lm_head_softcap_tc_kernel(
         return val;
     };
 
-    const int gm0 = group;
-    const int gm1 = group + 8;
+    const int gm0 = m0 + group;
+    const int gm1 = m0 + group + 8;
     const int gn0 = n0 + wid * 8 + tid_g * 2;
     if (gm0 < M) {
         if (gn0 < V) logits_out[(size_t)gm0 * (size_t)V + (size_t)gn0] = finish(acc[0]);
@@ -2112,6 +2115,296 @@ __global__ void mg_argmax_f32_kernel(
         __syncthreads();
     }
     if (threadIdx.x == 0) d_out_ids[b] = sm_i[0];
+}
+
+__global__ void mg_gather_kv_ptrs_kernel(
+    const int32_t* __restrict__ d_batch_slots,
+    __nv_bfloat16* const* __restrict__ d_slot_k_ptrs,
+    __nv_bfloat16* const* __restrict__ d_slot_v_ptrs,
+    __nv_bfloat16** __restrict__ d_batch_k_ptrs,
+    __nv_bfloat16** __restrict__ d_batch_v_ptrs,
+    int B,
+    int layer_begin,
+    int layer_end,
+    int num_layers) {
+    const int n_layers = layer_end - layer_begin + 1;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_layers * B) return;
+    const int l = layer_begin + (idx / B);
+    const int b = idx % B;
+    const int sid = d_batch_slots[b];
+    const size_t src = (size_t)sid * (size_t)num_layers + (size_t)l;
+    const size_t dst = (size_t)l * (size_t)B + (size_t)b;
+    d_batch_k_ptrs[dst] = d_slot_k_ptrs[src];
+    d_batch_v_ptrs[dst] = d_slot_v_ptrs[src];
+}
+
+__device__ __forceinline__ float mg_sample_adj_logit(
+    const float* __restrict__ row,
+    int i,
+    const MgSampleRowParams& p,
+    const int32_t* __restrict__ dry_toks,
+    const float* __restrict__ dry_vals) {
+    float v = row[i];
+    if (p.bias_tok >= 0 && i == p.bias_tok && p.bias_val != 0.0f) {
+        v += p.bias_val;
+    }
+    if (p.dry_count > 0) {
+        const int end = p.dry_offset + p.dry_count;
+        for (int j = p.dry_offset; j < end; ++j) {
+            if (dry_toks[j] == i) {
+                v -= dry_vals[j];
+                break;
+            }
+        }
+    }
+    return v;
+}
+
+__global__ void mg_sample_f32_batch_kernel(
+    const float* __restrict__ logits,
+    int B,
+    int V,
+    const MgSampleRowParams* __restrict__ d_params,
+    const int32_t* __restrict__ d_dry_toks,
+    const float* __restrict__ d_dry_vals,
+    int32_t* __restrict__ d_out_ids) {
+    constexpr int kBlock = 256;
+    constexpr int kMaxCand = 1024;
+    const int b = blockIdx.x;
+    if (b >= B) return;
+    const int tid = threadIdx.x;
+    const MgSampleRowParams p = d_params[b];
+    const float* row = logits + (size_t)b * (size_t)V;
+
+    __shared__ float sm_v[kBlock];
+    __shared__ int32_t sm_i[kBlock];
+    __shared__ double sm_d[kBlock];
+    __shared__ double sm_cand_w[kMaxCand];
+    __shared__ int32_t sm_cand_id[kMaxCand];
+    __shared__ int32_t sm_count;
+    __shared__ int32_t sm_picked;
+
+    // Pass 1: exact max logit & argmax with lowest-index tie break.
+    float best_v = -FLT_MAX;
+    int32_t best_i = 0;
+    for (int i = tid; i < V; i += kBlock) {
+        const float v = mg_sample_adj_logit(row, i, p, d_dry_toks, d_dry_vals);
+        if (v > best_v || (v == best_v && i < best_i)) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    sm_v[tid] = best_v;
+    sm_i[tid] = best_i;
+    __syncthreads();
+    for (int s = kBlock >> 1; s > 0; s >>= 1) {
+        if (tid < s) {
+            const float ov = sm_v[tid + s];
+            const int32_t oi = sm_i[tid + s];
+            if (ov > sm_v[tid] || (ov == sm_v[tid] && oi < sm_i[tid])) {
+                sm_v[tid] = ov;
+                sm_i[tid] = oi;
+            }
+        }
+        __syncthreads();
+    }
+    const float max_l = sm_v[0];
+    const int32_t argmax_i = sm_i[0];
+    if (p.temp <= 0.0f) {
+        if (tid == 0) d_out_ids[b] = argmax_i;
+        return;
+    }
+
+    const double inv_t = (double)(1.0f / p.temp);
+    const double clamped_min_p = (p.min_p > 0.0f) ? fmin(1.0, (double)p.min_p) : 0.0;
+    const bool no_sort_path = (p.top_k <= 0 && p.top_p >= 1.0f);
+
+    if (no_sort_path) {
+        // Fast exact path: no sorting required (temp > 0, top_k == 0, top_p >= 1.0, optional min_p).
+        // Because max_w = exp(0) == 1.0, min_p threshold is exact: w >= clamped_min_p.
+        double local_sum = 0.0;
+        for (int i = tid; i < V; i += kBlock) {
+            const float v = mg_sample_adj_logit(row, i, p, d_dry_toks, d_dry_vals);
+            const double w = exp((double)(v - max_l) * inv_t);
+            if (w >= clamped_min_p) local_sum += w;
+        }
+        sm_d[tid] = local_sum;
+        __syncthreads();
+        for (int s = kBlock >> 1; s > 0; s >>= 1) {
+            if (tid < s) sm_d[tid] += sm_d[tid + s];
+            __syncthreads();
+        }
+        const double total_sum = sm_d[0];
+        if (total_sum <= 0.0) {
+            if (tid == 0) d_out_ids[b] = argmax_i;
+            return;
+        }
+        const double target = p.uniform_u * total_sum;
+        if (tid == 0) sm_picked = -1;
+        __syncthreads();
+        double prefix_base = 0.0;
+        for (int base = 0; base < V; base += kBlock) {
+            const int i = base + tid;
+            double w = 0.0;
+            if (i < V) {
+                const float v = mg_sample_adj_logit(row, i, p, d_dry_toks, d_dry_vals);
+                const double cand = exp((double)(v - max_l) * inv_t);
+                if (cand >= clamped_min_p) w = cand;
+            }
+            sm_d[tid] = w;
+            __syncthreads();
+            if (tid == 0) {
+                double run = prefix_base;
+                for (int k = 0; k < kBlock && (base + k) < V; ++k) {
+                    const double wk = sm_d[k];
+                    if (wk > 0.0) {
+                        run += wk;
+                        if (target < run) {
+                            sm_picked = base + k;
+                            break;
+                        }
+                    }
+                }
+                sm_d[0] = run;
+            }
+            __syncthreads();
+            if (sm_picked >= 0) {
+                if (tid == 0) d_out_ids[b] = sm_picked;
+                return;
+            }
+            prefix_base = sm_d[0];
+        }
+        if (tid == 0) d_out_ids[b] = argmax_i;
+        return;
+    }
+
+    // Exact top_k / min_p / top_p path using shared-memory candidate buffer (up to kMaxCand = 1024).
+    // Any ultra-flat row exceeding kMaxCand returns -1 so the host runs exact CPU fallback for ONLY that row.
+    const double collect_thresh = (p.min_p > 0.0f) ? clamped_min_p : 1e-4;
+    if (tid == 0) sm_count = 0;
+    __syncthreads();
+
+    double local_sum = 0.0;
+    for (int i = tid; i < V; i += kBlock) {
+        const float v = mg_sample_adj_logit(row, i, p, d_dry_toks, d_dry_vals);
+        const double w = exp((double)(v - max_l) * inv_t);
+        if (p.top_k > 0 || w >= clamped_min_p) {
+            local_sum += w;
+        }
+        if (w >= collect_thresh) {
+            const int pos = atomicAdd(&sm_count, 1);
+            if (pos < kMaxCand) {
+                sm_cand_w[pos] = w;
+                sm_cand_id[pos] = i;
+            }
+        }
+    }
+    sm_d[tid] = local_sum;
+    __syncthreads();
+    for (int s = kBlock >> 1; s > 0; s >>= 1) {
+        if (tid < s) sm_d[tid] += sm_d[tid + s];
+        __syncthreads();
+    }
+    const double total_sum = sm_d[0];
+    const int n_cand = sm_count;
+    if (n_cand == 0 || total_sum <= 0.0) {
+        if (tid == 0) d_out_ids[b] = argmax_i;
+        return;
+    }
+    // When min_p > 0, collect_thresh == clamped_min_p == min_p * max_w (since max_w == 1.0),
+    // so every token that can survive top_k + min_p has already been collected even if n_cand < top_k.
+    // Without nucleus sorting the CPU may retain token-ID order. The min-p
+    // prefilter can change whether partial_sort ran, so defer ambiguous rows.
+    const bool preserve_cpu_order = p.top_p >= 1.0f && (p.top_k <= 0 || n_cand <= p.top_k);
+    if (preserve_cpu_order || n_cand > kMaxCand || (p.top_k > 0 && p.min_p <= 0.0f && n_cand < p.top_k && n_cand < V)) {
+        if (tid == 0) d_out_ids[b] = -1;
+        return;
+    }
+
+    // Pad to next power of 2 <= kMaxCand and run parallel bitonic sort descending by (w, -id).
+    int n_pow2 = 1;
+    while (n_pow2 < n_cand) n_pow2 <<= 1;
+    for (int i = n_cand + tid; i < n_pow2; i += kBlock) {
+        sm_cand_w[i] = -1.0f;
+        sm_cand_id[i] = INT_MAX;
+    }
+    __syncthreads();
+
+    for (int k = 2; k <= n_pow2; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int i = tid; i < n_pow2; i += kBlock) {
+                const int ixj = i ^ j;
+                if (ixj > i) {
+                    const bool desc = ((i & k) == 0);
+                    const double wi = sm_cand_w[i];
+                    const double wj = sm_cand_w[ixj];
+                    const int32_t idi = sm_cand_id[i];
+                    const int32_t idj = sm_cand_id[ixj];
+                    const bool i_before_j = (wi > wj) || (wi == wj && idi < idj);
+                    const bool swap = desc ? (!i_before_j) : i_before_j;
+                    if (swap) {
+                        sm_cand_w[i] = wj;
+                        sm_cand_id[i] = idj;
+                        sm_cand_w[ixj] = wi;
+                        sm_cand_id[ixj] = idi;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid == 0) {
+        int n = n_cand;
+        if (p.top_k > 0 && p.top_k < n) n = p.top_k;
+        if (p.min_p > 0.0f && n > 1) {
+            const double thresh = clamped_min_p * (double)sm_cand_w[0];
+            int keep = 1;
+            while (keep < n && (double)sm_cand_w[keep] >= thresh) ++keep;
+            n = keep;
+        }
+        double kept_sum = 0.0;
+        for (int i = 0; i < n; ++i) kept_sum += (double)sm_cand_w[i];
+        if (kept_sum <= 0.0) {
+            d_out_ids[b] = argmax_i;
+            return;
+        }
+        if (p.top_p < 1.0f) {
+            const double denom = (p.top_k > 0 || p.min_p > 0.0f) ? kept_sum : total_sum;
+            if (p.top_k <= 0 && p.min_p <= 0.0f && kept_sum < (double)p.top_p * denom) {
+                // Nucleus extends beyond collect_thresh: exact host fallback for this row.
+                d_out_ids[b] = -1;
+                return;
+            }
+            int cut = 1;
+            if (p.top_p > 0.0f) {
+                double cum = 0.0;
+                cut = n;
+                for (int i = 0; i < n; ++i) {
+                    cum += (double)sm_cand_w[i] / denom;
+                    if (cum >= (double)p.top_p) {
+                        cut = i + 1;
+                        break;
+                    }
+                }
+            }
+            n = cut;
+            kept_sum = 0.0;
+            for (int i = 0; i < n; ++i) kept_sum += (double)sm_cand_w[i];
+        }
+        const double target = p.uniform_u * kept_sum;
+        double acc = 0.0;
+        int32_t out_tok = sm_cand_id[n - 1];
+        for (int i = 0; i < n; ++i) {
+            acc += (double)sm_cand_w[i];
+            if (target < acc) {
+                out_tok = sm_cand_id[i];
+                break;
+            }
+        }
+        d_out_ids[b] = out_tok;
+    }
 }
 
 }
@@ -2701,9 +2994,10 @@ void launch_mg_nvfp4_lm_head_softcap(
             x, w_fp4, w_sc, global_scale, output_multiplier, softcap, logits_out, V, K);
         return;
     }
-    if (M >= 2 && M <= 16 && (K & 127) == 0) {
+    if (M >= 2 && (K & 127) == 0) {
+        constexpr int BM = 16;
         constexpr int BN = 32;
-        dim3 grid((V + BN - 1) / BN);
+        dim3 grid((V + BN - 1) / BN, (M + BM - 1) / BM);
         mg_nvfp4_lm_head_softcap_tc_kernel<<<grid, dim3(128), 0, stream>>>(
             x, w_fp4, w_sc, global_scale, output_multiplier, softcap, logits_out, M, V, K);
         return;
@@ -2787,6 +3081,41 @@ void launch_mg_argmax_f32(
     if (B <= 0 || V <= 0) return;
     mg_argmax_f32_kernel<<<dim3(B), dim3(256), 0, stream>>>(
         logits, B, V, d_out_ids);
+}
+
+void launch_mg_sample_f32_batch(
+    const float* logits,
+    int B,
+    int V,
+    const MgSampleRowParams* d_params,
+    const int32_t* d_dry_toks,
+    const float* d_dry_vals,
+    int32_t* d_out_ids,
+    cudaStream_t stream) {
+    if (B <= 0 || V <= 0) return;
+    mg_sample_f32_batch_kernel<<<dim3(B), dim3(256), 0, stream>>>(
+        logits, B, V, d_params, d_dry_toks, d_dry_vals, d_out_ids);
+}
+
+void launch_mg_gather_kv_ptrs(
+    const int32_t* d_batch_slots,
+    __nv_bfloat16* const* d_slot_k_ptrs,
+    __nv_bfloat16* const* d_slot_v_ptrs,
+    __nv_bfloat16** d_batch_k_ptrs,
+    __nv_bfloat16** d_batch_v_ptrs,
+    int B,
+    int layer_begin,
+    int layer_end,
+    int num_layers,
+    cudaStream_t stream) {
+    const int n_layers = layer_end - layer_begin + 1;
+    const int total = n_layers * B;
+    if (total <= 0) return;
+    const int threads = 256;
+    const int blocks = (total + threads - 1) / threads;
+    mg_gather_kv_ptrs_kernel<<<dim3(blocks), dim3(threads), 0, stream>>>(
+        d_batch_slots, d_slot_k_ptrs, d_slot_v_ptrs, d_batch_k_ptrs, d_batch_v_ptrs,
+        B, layer_begin, layer_end, num_layers);
 }
 
 namespace {

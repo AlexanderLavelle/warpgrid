@@ -2849,7 +2849,7 @@ class OpenAIServer : public HttpServerBase {
         bool client_ok = true;
         bool loop_stopped = false;
         LoopDetection intra_loop_det;
-        RepetitionLoopDetector loop_detector;
+        ChannelRepetitionLoopDetector loop_detector;
         double ttft_ms = 0.0;
         bool got_first = false;
         while (client_ok) {
@@ -3165,7 +3165,7 @@ class OpenAIServer : public HttpServerBase {
                 }
             }
             if (loop_stop_) {
-                LoopDetection ld = loop_detector.push(tid);
+                LoopDetection ld = loop_detector.push(tid, mode == ParseMode::Thinking);
                 if (ld.triggered) {
                     int sid = st->assigned_slot.load(std::memory_order_acquire);
                     fprintf(stderr, "[warpgrid] warn: loop_stop req#%llu slot=%d gen=%d mode=%s kind=%s period=%d repeats=%d tail=\"%s\"\n",

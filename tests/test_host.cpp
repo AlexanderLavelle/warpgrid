@@ -132,6 +132,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "models/qwen4/loop_sidecar.hpp"
 #include "models/ergo/config.hpp"
 #include "models/muse_glimmer/config.hpp"
+#include "models/muse_glimmer/sampled_dispatch_policy.hpp"
 #if defined(WARPGRID_METAL)
 #include "models/muse_glimmer/metal/model.hpp"
 #endif
@@ -2334,6 +2335,93 @@ static void test_repetition_loop_detector() {
     EXPECT_TRUE(r40.triggered);
     EXPECT_EQ(r40.period, 40);
     EXPECT_EQ(r40.repeats, 6);
+}
+
+static void test_channel_repetition_loop_detector() {
+    auto emit_phrase = [](auto& det, int base_tok, int len, bool is_thinking) -> ink::LoopDetection {
+        ink::LoopDetection last{};
+        for (int i = 0; i < len; ++i) {
+            last = det.push(base_tok + i, is_thinking);
+            if (last.triggered) return last;
+        }
+        return last;
+    };
+    auto emit_filler = [](auto& det, int& unique_tok, int count, bool is_thinking) -> ink::LoopDetection {
+        ink::LoopDetection last{};
+        for (int i = 0; i < count; ++i) {
+            last = det.push(unique_tok++, is_thinking);
+            if (last.triggered) return last;
+        }
+        return last;
+    };
+
+    // 1. False-positive guard: 24-token prompt phrase revisited 9x in Thinking (>64 tokens apart),
+    //    then emitted 1x in Content must NOT trigger (whereas single-channel detector triggers on the 10th).
+    {
+        ink::ChannelRepetitionLoopDetector chan_det;
+        ink::RepetitionLoopDetector single_det;
+        int unique_tok = 50000;
+        for (int rep = 0; rep < 9; ++rep) {
+            for (int i = 0; i < 24; ++i) {
+                EXPECT_TRUE(!chan_det.push(1000 + i, true).triggered);
+                EXPECT_TRUE(!single_det.push(1000 + i).triggered);
+            }
+            for (int f = 0; f < 80; ++f) {
+                int t = unique_tok++;
+                EXPECT_TRUE(!chan_det.push(t, true).triggered);
+                EXPECT_TRUE(!single_det.push(t).triggered);
+            }
+        }
+        bool single_hit = false;
+        for (int i = 0; i < 24; ++i) {
+            EXPECT_TRUE(!chan_det.push(1000 + i, false).triggered);
+            if (single_det.push(1000 + i).triggered) single_hit = true;
+        }
+        EXPECT_TRUE(single_hit);
+    }
+
+    // 2. Real long-span n-gram loop inside Thinking still triggers on the 10th repeat.
+    {
+        ink::ChannelRepetitionLoopDetector det;
+        int unique_tok = 60000;
+        ink::LoopDetection trig{};
+        for (int rep = 0; rep < 10 && !trig.triggered; ++rep) {
+            trig = emit_phrase(det, 2000, 24, true);
+            if (!trig.triggered) trig = emit_filler(det, unique_tok, 80, true);
+        }
+        EXPECT_TRUE(trig.triggered);
+        EXPECT_TRUE(trig.ngram);
+        EXPECT_EQ(trig.period, 24);
+        EXPECT_EQ(trig.repeats, 10);
+    }
+
+    // 3. Real long-span n-gram loop inside Content still triggers on the 10th repeat.
+    {
+        ink::ChannelRepetitionLoopDetector det;
+        int unique_tok = 70000;
+        ink::LoopDetection trig{};
+        for (int rep = 0; rep < 10 && !trig.triggered; ++rep) {
+            trig = emit_phrase(det, 3000, 24, false);
+            if (!trig.triggered) trig = emit_filler(det, unique_tok, 80, false);
+        }
+        EXPECT_TRUE(trig.triggered);
+        EXPECT_TRUE(trig.ngram);
+        EXPECT_EQ(trig.period, 24);
+        EXPECT_EQ(trig.repeats, 10);
+    }
+
+    // 4. Pathological Thinking <-> Content alternation does NOT reset per-channel state and still triggers.
+    {
+        ink::ChannelRepetitionLoopDetector det;
+        ink::LoopDetection trig{};
+        for (int rep = 0; rep < 20 && !trig.triggered; ++rep) {
+            trig = emit_phrase(det, 4000, 8, true);
+            if (!trig.triggered) trig = emit_phrase(det, 4100, 8, false);
+        }
+        EXPECT_TRUE(trig.triggered);
+        EXPECT_EQ(trig.period, 8);
+        EXPECT_EQ(trig.repeats, 16);
+    }
 }
 
 static void test_multimodal_image_hashed_prefix_cache() {
@@ -17884,6 +17972,7 @@ int main(int argc, char** argv) {
     run_test("test_slot_live_stream_telemetry_and_utf8_tail", test_slot_live_stream_telemetry_and_utf8_tail);
     run_test("test_ragged_prefill_batch_planner", test_ragged_prefill_batch_planner);
     run_test("test_repetition_loop_detector", test_repetition_loop_detector);
+    run_test("test_channel_repetition_loop_detector", test_channel_repetition_loop_detector);
     run_test("test_multimodal_image_hashed_prefix_cache", test_multimodal_image_hashed_prefix_cache);
     run_test("test_inkling_loop_mitigations", test_inkling_loop_mitigations);
     run_test("test_block_verification_exact_enumeration_and_monte_carlo", test_block_verification_exact_enumeration_and_monte_carlo);
@@ -42023,6 +42112,120 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(hsnap.totals.hedge_sends >= 2u);
         EXPECT_TRUE(tsnap.totals.hedge_wins >= 1u);
         EXPECT_TRUE(tsnap.totals.hedge_dedup_drops >= 1u);
+    });
+    run_test("muse_glimmer_penalized_greedy_rng", []() {
+        std::mt19937 ref(42), gpu(42);
+        const float logits[] = {0, 1};
+        std::vector<std::pair<int32_t, float>> dry{{1, 0.5f}};
+        for (int step = 0; step < 4; ++step) {
+            float temp = step == 3 ? 1.0f : 0.0f;
+            int bias = step == 1 ? 0 : -1;
+            auto penalties = step == 2 ? &dry : nullptr;
+            ink::sample_token(logits, 2, temp, 1.0f, ref, 0, bias, 1, 0, 0, penalties);
+            if (ink::mg_sample_consumes_draw(temp, penalties ? 1 : 0, bias, 1, 2))
+                (void)std::uniform_real_distribution<double>(0, 1)(gpu);
+            EXPECT_TRUE(ref == gpu);
+        }
+    });
+
+    run_test("muse_glimmer_b1_sampled_dispatch_and_rng_dry_transitions", []() {
+        // 1. Dispatch predicate matrix: ONLY B==1 && temp>0 && tp_size==1 && !pp_enabled bypasses to T=1 CPU.
+        EXPECT_TRUE(!ink::mg_should_use_gpu_batch_sampler(1, 1, false, 16, 1.0f));
+        EXPECT_TRUE(!ink::mg_should_use_gpu_batch_sampler(1, 1, false, 16, 0.01f));
+        EXPECT_TRUE(ink::mg_should_use_gpu_batch_sampler(1, 1, false, 16, 0.0f));
+        EXPECT_TRUE(ink::mg_should_use_gpu_batch_sampler(2, 1, false, 16, 1.0f));
+        EXPECT_TRUE(ink::mg_should_use_gpu_batch_sampler(16, 1, false, 16, 1.0f));
+        EXPECT_TRUE(!ink::mg_should_use_gpu_batch_sampler(17, 1, false, 16, 1.0f));
+        EXPECT_TRUE(!ink::mg_should_use_gpu_batch_sampler(1, 2, false, 16, 1.0f));
+        EXPECT_TRUE(!ink::mg_should_use_gpu_batch_sampler(2, 2, false, 16, 1.0f));
+        // PP, including packed speculative rows, keeps the original dispatcher.
+        EXPECT_TRUE(!ink::mg_should_use_gpu_batch_sampler(1, 1, true, 16, 1.0f));
+        EXPECT_TRUE(!ink::mg_should_use_gpu_batch_sampler(8, 1, true, 16, 1.0f));
+        EXPECT_TRUE(!ink::mg_should_use_gpu_batch_sampler(32, 1, true, 16, 1.0f));
+        EXPECT_TRUE(!ink::mg_should_use_gpu_batch_sampler(0, 1, false, 16, 1.0f));
+
+        // 2. B=2 -> B=1 -> B=2 transitions with shared RNG and armed DRY tracker:
+        // verify exact token parity, DRY penalty parity, and identical RNG state progression.
+        constexpr int V = 256;
+        std::mt19937 gen_logits(1337);
+        std::uniform_real_distribution<float> ldist(-2.0f, 2.0f);
+
+        std::mt19937 rng_slot0_mixed(4242), rng_slot1_mixed(9999);
+        std::mt19937 rng_slot0_ref(4242), rng_slot1_ref(9999);
+
+        auto make_dry = []() {
+            ink::DryRepetitionTracker d;
+            d.multiplier = 0.8f;
+            d.base = 1.75f;
+            d.allowed_length = 2;
+            d.penalty_last_n = 64;
+            for (int32_t tok : {10, 20, 30, 10, 20}) d.on_token(tok);
+            return d;
+        };
+        ink::DryRepetitionTracker dry0_mixed = make_dry(), dry1_mixed = make_dry();
+        ink::DryRepetitionTracker dry0_ref = make_dry(), dry1_ref = make_dry();
+        EXPECT_TRUE(dry0_mixed.is_armed());
+
+        const int batch_seq[] = {2, 1, 2, 1, 2};
+        for (int step = 0; step < 5; ++step) {
+            const int B = batch_seq[step];
+            const bool use_gpu_route = ink::mg_should_use_gpu_batch_sampler(B, 1, false, 16, 1.0f);
+            EXPECT_EQ(use_gpu_route, (B > 1));
+
+            std::vector<float> logits((size_t)B * V);
+            for (auto& v : logits) v = ldist(gen_logits);
+            // Boost token 30 (which has an active DRY penalty) and token 31 so DRY visibly affects selection.
+            for (int b = 0; b < B; ++b) {
+                logits[(size_t)b * V + 30] = 6.0f;
+                logits[(size_t)b * V + 31] = 5.6f;
+            }
+
+            for (int b = 0; b < B; ++b) {
+                std::mt19937& r_mix = (b == 0) ? rng_slot0_mixed : rng_slot1_mixed;
+                std::mt19937& r_ref = (b == 0) ? rng_slot0_ref : rng_slot1_ref;
+                ink::DryRepetitionTracker& d_mix = (b == 0) ? dry0_mixed : dry1_mixed;
+                ink::DryRepetitionTracker& d_ref = (b == 0) ? dry0_ref : dry1_ref;
+                const float* row = logits.data() + (size_t)b * V;
+
+                std::vector<std::pair<int32_t, float>> dp_mix, dp_ref;
+                d_mix.compute_penalties(nullptr, 0, dp_mix);
+                d_ref.compute_penalties(nullptr, 0, dp_ref);
+                EXPECT_EQ(dp_mix.size(), dp_ref.size());
+                if (step == 0) EXPECT_TRUE(!dp_mix.empty());
+
+                int32_t tok_mix = -1;
+                if (use_gpu_route) {
+                    // Exact draw protocol of forward_batch_decode_sampled GPU/fallback path:
+                    // 1 draw of uniform_real_distribution<double>(0.0, 1.0) over build_filtered_distribution.
+                    std::uniform_real_distribution<double> udist(0.0, 1.0);
+                    const double u = udist(r_mix);
+                    auto dist = ink::build_filtered_distribution(
+                        row, V, 1.0f, 0.95f, 0.0f, -1, 0.0f, 64, 0.0f, dp_mix.empty() ? nullptr : &dp_mix);
+                    tok_mix = dist.empty() ? 0 : dist.back().second;
+                    double acc = 0.0;
+                    for (const auto& kv : dist) {
+                        acc += kv.first;
+                        if (u < acc) {
+                            tok_mix = kv.second;
+                            break;
+                        }
+                    }
+                } else {
+                    // Exact CPU route called by forward_batch_decode_sampled when can_gpu_sample == false.
+                    tok_mix = ink::sample_token(
+                        row, V, 1.0f, 0.95f, r_mix, 0.0f, -1, 0.0f, 64, 0.0f, dp_mix.empty() ? nullptr : &dp_mix);
+                }
+                const int32_t tok_ref = ink::sample_token(
+                    row, V, 1.0f, 0.95f, r_ref, 0.0f, -1, 0.0f, 64, 0.0f, dp_ref.empty() ? nullptr : &dp_ref);
+
+                EXPECT_EQ(tok_mix, tok_ref);
+                EXPECT_TRUE(r_mix == r_ref);
+                d_mix.on_token(tok_mix);
+                d_ref.on_token(tok_ref);
+            }
+        }
+        EXPECT_TRUE(rng_slot0_mixed == rng_slot0_ref);
+        EXPECT_TRUE(rng_slot1_mixed == rng_slot1_ref);
     });
     run_test("muse_glimmer_pp_wan_scheduler_fields_and_policy", []() {
 #if defined(WARPGRID_METAL) || !defined(WARPGRID_NO_CUDA)
