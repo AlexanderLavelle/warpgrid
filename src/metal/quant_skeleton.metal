@@ -130,12 +130,13 @@ inline float4 qs_apply_sign4(float4 v, device const uint* signs, uint base_idx) 
     return v;
 }
 
-template <typename TileDecoder>
+template <typename TileDecoder, bool InputMajor = false>
 struct QuantLinearTile16 {
-    static inline float gemv_tile16_acc_range(
+    static inline float gemv_tile16_acc_strided(
         device const float* xm,
         device const uint* base_streams,
-        uint tile_base,
+        ulong start_tile,
+        ulong tile_stride,
         uint tj_start,
         uint tj_end,
         float centre,
@@ -147,12 +148,13 @@ struct QuantLinearTile16 {
         typename TileDecoder::LaneCtx ctx = TileDecoder::make_ctx(lane);
         float4 c4 = float4(centre);
         float acc = 0.0f;
-        device const uint* tw = base_streams + ulong(tile_base + tj_start) * ulong(TileDecoder::kTileWords);
+        ulong word_stride = tile_stride * ulong(TileDecoder::kTileWords);
+        device const uint* tw = base_streams + start_tile * ulong(TileDecoder::kTileWords);
         typename TileDecoder::Regs cur_regs;
         TileDecoder::load_regs(tw, lane, cur_regs);
         for (uint tj = tj_start; tj + 1u < tj_end; ++tj) {
             typename TileDecoder::Regs next_regs;
-            TileDecoder::load_regs(tw + TileDecoder::kTileWords, lane, next_regs);
+            TileDecoder::load_regs(tw + word_stride, lane, next_regs);
             uint r0, r1;
             TileDecoder::decode_pair(cur_regs, ctx, r0, r1);
             uint xoff = (tj << 4u) + k_off;
@@ -162,7 +164,7 @@ struct QuantLinearTile16 {
             float4 q1 = float4(as_type<uchar4>(r1)) - c4;
             acc += dot(q0, x0) + dot(q1, x1);
             cur_regs = next_regs;
-            tw += TileDecoder::kTileWords;
+            tw += word_stride;
         }
         {
             uint r0, r1;
@@ -178,6 +180,35 @@ struct QuantLinearTile16 {
         return acc;
     }
 
+    static inline float gemv_tile16_acc_range(
+        device const float* xm,
+        device const uint* base_streams,
+        uint tile_base,
+        uint tj_start,
+        uint tj_end,
+        float centre,
+        uint lane)
+    {
+        return gemv_tile16_acc_strided(xm, base_streams, ulong(tile_base + tj_start), 1ul, tj_start, tj_end, centre, lane);
+    }
+
+    static inline float gemv_tile16_acc_range_ti(
+        device const float* xm,
+        device const uint* base_streams,
+        uint ti,
+        uint nt_n,
+        uint nt_k,
+        uint tj_start,
+        uint tj_end,
+        float centre,
+        uint lane)
+    {
+        if (InputMajor) {
+            return gemv_tile16_acc_strided(xm, base_streams, ulong(tj_start) * ulong(nt_n) + ulong(ti), ulong(nt_n), tj_start, tj_end, centre, lane);
+        }
+        return gemv_tile16_acc_strided(xm, base_streams, ulong(ti) * ulong(nt_k) + ulong(tj_start), 1ul, tj_start, tj_end, centre, lane);
+    }
+
     static inline float gemv_tile16_acc(
         device const float* xm,
         device const uint* base_streams,
@@ -187,6 +218,18 @@ struct QuantLinearTile16 {
         uint lane)
     {
         return gemv_tile16_acc_range(xm, base_streams, tile_base, 0u, nt_k, centre, lane);
+    }
+
+    static inline float gemv_tile16_acc_ti(
+        device const float* xm,
+        device const uint* base_streams,
+        uint ti,
+        uint nt_n,
+        uint nt_k,
+        float centre,
+        uint lane)
+    {
+        return gemv_tile16_acc_range_ti(xm, base_streams, ti, nt_n, nt_k, 0u, nt_k, centre, lane);
     }
 
     static inline void gemv_tile16_splitk4(
@@ -200,12 +243,13 @@ struct QuantLinearTile16 {
         float centre,
         uint sg_id,
         uint lane,
-        threadgroup float* s_part)
+        threadgroup float* s_part,
+        uint nt_n = 0u)
     {
         uint chunk = (nt_k + 3u) >> 2u;
         uint t0 = sg_id * chunk;
         uint t1 = min(t0 + chunk, nt_k);
-        float acc = gemv_tile16_acc_range(xm, base_streams, ti * nt_k, t0, t1, centre, lane);
+        float acc = gemv_tile16_acc_range_ti(xm, base_streams, ti, nt_n, nt_k, t0, t1, centre, lane);
         if ((lane & 1u) == 0u) {
             s_part[(sg_id << 4u) + (lane >> 1u)] = acc;
         }
@@ -228,12 +272,13 @@ struct QuantLinearTile16 {
         float centre,
         uint sg_id,
         uint lane,
-        threadgroup float* s_part)
+        threadgroup float* s_part,
+        uint nt_n = 0u)
     {
         uint chunk = (nt_k + 7u) >> 3u;
         uint t0 = sg_id * chunk;
         uint t1 = min(t0 + chunk, nt_k);
-        float acc = gemv_tile16_acc_range(xm, base_streams, ti * nt_k, t0, t1, centre, lane);
+        float acc = gemv_tile16_acc_range_ti(xm, base_streams, ti, nt_n, nt_k, t0, t1, centre, lane);
         if ((lane & 1u) == 0u) {
             s_part[(sg_id << 4u) + (lane >> 1u)] = acc;
         }
@@ -264,9 +309,10 @@ struct QuantLinearTile16 {
         uint lane,
         threadgroup float* s_yh)
     {
+        uint nt_n = N >> 4u;
         uint nt_k = K >> 4u;
         uint ti = (blk128 << 3u) + sg_id;
-        float acc = gemv_tile16_acc(xm, streams, ti * nt_k, nt_k, centre, lane);
+        float acc = gemv_tile16_acc_ti(xm, streams, ti, nt_n, nt_k, centre, lane);
         if ((lane & 1u) == 0u) {
             uint lr = lane >> 1u;
             uint row = (ti << 4u) + lr;
@@ -363,7 +409,8 @@ struct QuantLinearTile16 {
                 uint tj = (k0 >> 4u) + ksub;
                 uint kb = ksub << 4u;
                 if (ti < nt_n && tj < nt_k) {
-                    device const uint* tw = streams + ulong(ti * nt_k + tj) * ulong(TileDecoder::kTileWords);
+                    ulong tile_idx = InputMajor ? (ulong(tj) * ulong(nt_n) + ulong(ti)) : (ulong(ti) * ulong(nt_k) + ulong(tj));
+                    device const uint* tw = streams + tile_idx * ulong(TileDecoder::kTileWords);
                     typename TileDecoder::Regs regs;
                     TileDecoder::load_regs(tw, lane, regs);
                     uint r0, r1;
@@ -652,8 +699,54 @@ struct QuantLinearRow {
     }
 };
 
+template <typename DynamicDecoder, bool InputMajor>
+struct QuantMoEAccDispatch {
+    static inline float call(
+        device const float* xm,
+        device const uint* streams,
+        uint ti,
+        uint nt_n,
+        uint nt_k,
+        uint code_id,
+        float centre,
+        uint lane)
+    {
+        (void)nt_n;
+        return DynamicDecoder::gemv_tile16_acc_dyn(xm, streams, ti * nt_k, nt_k, code_id, centre, lane);
+    }
+};
+
 template <typename DynamicDecoder>
+struct QuantMoEAccDispatch<DynamicDecoder, true> {
+    static inline float call(
+        device const float* xm,
+        device const uint* streams,
+        uint ti,
+        uint nt_n,
+        uint nt_k,
+        uint code_id,
+        float centre,
+        uint lane)
+    {
+        return DynamicDecoder::gemv_tile16_acc_ti_dyn(xm, streams, ti, nt_n, nt_k, code_id, centre, lane);
+    }
+};
+
+template <typename DynamicDecoder, bool InputMajor = false>
 struct QuantMoE {
+    static inline float acc_tile(
+        device const float* xm,
+        device const uint* streams,
+        uint ti,
+        uint nt_n,
+        uint nt_k,
+        uint code_id,
+        float centre,
+        uint lane)
+    {
+        return QuantMoEAccDispatch<DynamicDecoder, InputMajor>::call(xm, streams, ti, nt_n, nt_k, code_id, centre, lane);
+    }
+
     static inline void fused_gate_up_swiglu_rot_f32(
         device const float* x_rot,
         device const uint* gu_streams,
@@ -675,6 +768,7 @@ struct QuantMoE {
         threadgroup float* s_tmp,
         threadgroup float* s_act)
     {
+        uint nt_n = (inter << 1u) >> 4u;
         uint nt_k = D >> 4u;
         uint base_out = blk_in * dn_rot_in;
         uint n_sub128 = dn_rot_in >> 7u;
@@ -682,7 +776,7 @@ struct QuantMoE {
         for (uint sb = 0u; sb < n_sub128; ++sb) {
             uint g_blk128 = (base_out >> 7u) + sb;
             uint g_ti = (g_blk128 << 3u) + sg_id;
-            float acc_g = DynamicDecoder::gemv_tile16_acc_dyn(x_rot, gu_streams, g_ti * nt_k, nt_k, code_id, centre, lane);
+            float acc_g = acc_tile(x_rot, gu_streams, g_ti, nt_n, nt_k, code_id, centre, lane);
             if ((lane & 1u) == 0u) {
                 uint lr = lane >> 1u;
                 uint row = (g_ti << 4u) + lr;
@@ -708,7 +802,7 @@ struct QuantMoE {
 
             uint u_blk128 = ((inter + base_out) >> 7u) + sb;
             uint u_ti = (u_blk128 << 3u) + sg_id;
-            float acc_u = DynamicDecoder::gemv_tile16_acc_dyn(x_rot, gu_streams, u_ti * nt_k, nt_k, code_id, centre, lane);
+            float acc_u = acc_tile(x_rot, gu_streams, u_ti, nt_n, nt_k, code_id, centre, lane);
             if ((lane & 1u) == 0u) {
                 uint lr = lane >> 1u;
                 uint row = (u_ti << 4u) + lr;
@@ -774,11 +868,12 @@ struct QuantMoE {
         uint blk128,
         uint sg_id,
         uint lane,
-        threadgroup float* s_yh)
+        threadgroup float* s_yh,
+        uint nt_n = 0u)
     {
         uint nt_k = D >> 4u;
         uint ti = (blk128 << 3u) + sg_id;
-        float acc = DynamicDecoder::gemv_tile16_acc_dyn(x_rot, gu_streams, ti * nt_k, nt_k, code_id, centre, lane);
+        float acc = acc_tile(x_rot, gu_streams, ti, nt_n, nt_k, code_id, centre, lane);
         if ((lane & 1u) == 0u) {
             uint lr = lane >> 1u;
             uint row = (ti << 4u) + lr;
@@ -818,11 +913,12 @@ struct QuantMoE {
         uint blk128,
         uint sg_id,
         uint lane,
-        threadgroup float* s_yh)
+        threadgroup float* s_yh,
+        uint nt_n = 0u)
     {
         uint nt_k = inter >> 4u;
         uint ti = (blk128 << 3u) + sg_id;
-        float acc = DynamicDecoder::gemv_tile16_acc_dyn(act_rot, dn_streams, ti * nt_k, nt_k, code_id, centre, lane);
+        float acc = acc_tile(act_rot, dn_streams, ti, nt_n, nt_k, code_id, centre, lane);
         if ((lane & 1u) == 0u) {
             uint lr = lane >> 1u;
             uint row = (ti << 4u) + lr;
@@ -2373,6 +2469,306 @@ struct QuantLinearBlockRow {
                 y[ulong(gm) * ulong(N) + ulong(gn)] = sC[i] + (has_bias != 0u ? bias[gn] : 0.0f);
             }
         }
+    }
+};
+
+template <uint CodeIdx>
+struct Fitq2TrellisDecoder {
+    static constant constexpr uint kV =
+        (CodeIdx <= 1u) ? 16u :
+        (CodeIdx <= 4u) ? 8u : 4u;
+
+    static constant constexpr uint kL =
+        (CodeIdx == 9u || CodeIdx == 13u) ? 24u : 32u;
+
+    static constant constexpr uint kKs =
+        (CodeIdx == 0u) ? 8u :
+        (CodeIdx == 1u) ? 12u :
+        (CodeIdx == 2u) ? 8u :
+        (CodeIdx == 3u) ? 10u :
+        (CodeIdx == 4u) ? 12u :
+        (CodeIdx == 5u) ? 7u :
+        (CodeIdx == 6u) ? 8u :
+        (CodeIdx == 7u) ? 10u :
+        (CodeIdx == 8u) ? 8u :
+        (CodeIdx == 9u) ? 6u :
+        (CodeIdx == 10u) ? 8u :
+        (CodeIdx == 11u) ? 10u :
+        (CodeIdx == 12u) ? 8u :
+        (CodeIdx == 13u) ? 6u : 8u;
+
+    static constant constexpr uint kFineBits =
+        (CodeIdx <= 7u) ? 0u :
+        (CodeIdx == 8u) ? 1u :
+        (CodeIdx <= 11u) ? 2u :
+        (CodeIdx == 12u) ? 3u : 4u;
+
+    static constant constexpr uint kSc =
+        (CodeIdx == 12u) ? 4u :
+        (CodeIdx >= 13u) ? 3u : 1u;
+
+    static constant constexpr uint kDelta =
+        (CodeIdx <= 7u) ? 0u :
+        (CodeIdx == 8u) ? 8u :
+        (CodeIdx <= 11u) ? 4u :
+        (CodeIdx == 12u) ? 7u : 4u;
+
+    static constant constexpr uint kFamily =
+        (CodeIdx == 0u) ? 0u :
+        (CodeIdx == 1u) ? 1u :
+        (CodeIdx == 2u) ? 2u :
+        (CodeIdx == 3u || CodeIdx == 4u || CodeIdx == 5u || CodeIdx == 8u || CodeIdx == 9u) ? 3u :
+        (CodeIdx == 14u) ? 5u : 4u;
+
+    static constant constexpr uint kCoarseWords = (8u * kKs) / kV;
+    static constant constexpr uint kTileWords = kCoarseWords + 8u * kFineBits;
+
+    struct Regs {
+        uint w0;
+        uint w1;
+    };
+
+    struct LaneCtx {
+        ushort prev0;
+        ushort cur0;
+        ushort sh0;
+        ushort inv0;
+        ushort prev1;
+        ushort cur1;
+        ushort sh1;
+        ushort inv1;
+        uint k0_0;
+        uint k1_0;
+        uint k0_1;
+        uint k1_1;
+        ushort fw_idx;
+        ushort fw_sh;
+        ushort sub;
+        ushort lane;
+    };
+
+    static inline uint phase_k0(uint p) {
+        return (p == 0u) ? 0xA4B0A0D3u : ((p == 1u) ? 0x56A38BFBu : ((p == 2u) ? 0x67BC822Du : 0xED744423u));
+    }
+
+    static inline uint phase_k1(uint p) {
+        return (p == 0u) ? 0xCA260199u : ((p == 1u) ? 0xE0A3BAE7u : ((p == 2u) ? 0x30541CA5u : 0x6764AA37u));
+    }
+
+    static inline LaneCtx make_ctx(uint lane) {
+        LaneCtx c;
+        uint t0 = (kV == 16u) ? (lane >> 1u) : ((kV == 8u) ? lane : (lane << 1u));
+        uint t1 = (kV == 4u) ? (t0 + 1u) : t0;
+
+        uint end0 = kKs * (t0 + 1u);
+        uint w0_idx = (end0 - 1u) >> 5u;
+        uint sh0 = ((w0_idx + 1u) << 5u) - end0;
+        c.prev0 = ushort(w0_idx > 0u ? (w0_idx - 1u) : (kCoarseWords - 1u));
+        c.cur0 = ushort(w0_idx);
+        c.sh0 = ushort(sh0);
+        c.inv0 = ushort((32u - sh0) & 31u);
+
+        uint end1 = kKs * (t1 + 1u);
+        uint w1_idx = (end1 - 1u) >> 5u;
+        uint sh1 = ((w1_idx + 1u) << 5u) - end1;
+        c.prev1 = ushort(w1_idx > 0u ? (w1_idx - 1u) : (kCoarseWords - 1u));
+        c.cur1 = ushort(w1_idx);
+        c.sh1 = ushort(sh1);
+        c.inv1 = ushort((32u - sh1) & 31u);
+
+        uint p0 = t0 & 3u;
+        uint p1 = t1 & 3u;
+        c.k0_0 = phase_k0(p0);
+        c.k1_0 = phase_k1(p0);
+        c.k0_1 = phase_k0(p1);
+        c.k1_1 = phase_k1(p1);
+
+        if (kFineBits == 1u) {
+            c.fw_idx = ushort(kCoarseWords + (t0 >> 3u));
+            c.fw_sh = ushort(t0 & 7u);
+        } else if (kFineBits == 2u) {
+            c.fw_idx = ushort(kCoarseWords + (t0 >> 2u));
+            c.fw_sh = ushort((t0 & 3u) << 1u);
+        } else if (kFineBits == 3u) {
+            c.fw_idx = ushort(kCoarseWords + 3u * (lane >> 2u));
+            c.fw_sh = 0u;
+        } else if (kFineBits == 4u) {
+            c.fw_idx = ushort(kCoarseWords + lane);
+            c.fw_sh = 0u;
+        } else {
+            c.fw_idx = 0u;
+            c.fw_sh = 0u;
+        }
+        c.sub = ushort(lane & 3u);
+        c.lane = ushort(lane);
+        return c;
+    }
+
+    static inline void load_regs(device const uint* tw, uint lane, thread Regs& r) {
+        r.w0 = (kTileWords >= 32u || lane < kTileWords) ? tw[lane] : 0u;
+        r.w1 = (kTileWords > 32u && (lane + 32u) < kTileWords) ? tw[lane + 32u] : 0u;
+    }
+
+    static inline uint get_word(thread const Regs& r, uint idx) {
+        if (kTileWords <= 32u) {
+            return simd_shuffle(r.w0, ushort(idx));
+        }
+        uint lo = simd_shuffle(r.w0, ushort(idx & 31u));
+        uint hi = simd_shuffle(r.w1, ushort(idx & 31u));
+        return (idx < 32u) ? lo : hi;
+    }
+
+    static inline uint extract_win(uint wp, uint wc, ushort sh, ushort inv) {
+        uint v = (sh == 0u) ? wc : ((wp << inv) | (wc >> sh));
+        return (kL == 32u) ? v : (v & 0x00FFFFFFu);
+    }
+
+    static inline void decode_pair(thread const Regs& r, thread const LaneCtx& c, thread uint& out0, thread uint& out1) {
+        uint wp0 = simd_shuffle(r.w0, c.prev0);
+        uint wc0 = simd_shuffle(r.w0, c.cur0);
+        uint x0 = extract_win(wp0, wc0, c.sh0, c.inv0);
+
+        if (kV == 16u) {
+            uint a = x0 * c.k0_0;
+            uint sh = ((uint(c.lane) & 1u) != 0u) ? 4u : 0u;
+            uint v0 = (a >> sh) & 0x03030303u;
+            uint v1 = (a >> (sh + 2u)) & 0x03030303u;
+            if (kFamily == 0u) {
+                out0 = v0;
+                out1 = v1;
+            } else {
+                out0 = (v0 & 0x01010101u) + ((v0 >> 1u) & 0x01010101u);
+                out1 = (v1 & 0x01010101u) + ((v1 >> 1u) & 0x01010101u);
+            }
+            return;
+        }
+
+        if (kV == 8u) {
+            uint a = x0 * c.k0_0;
+            if (kFamily == 2u) {
+                out0 = a & 0x0F0F0F0Fu;
+                out1 = (a >> 4u) & 0x0F0F0F0Fu;
+                return;
+            }
+            uint b = x0 * c.k1_0;
+            out0 = (a & 0x0F0F0F0Fu) + ((a >> 4u) & 0x0F0F0F0Fu);
+            out1 = (b & 0x0F0F0F0Fu) + ((b >> 4u) & 0x0F0F0F0Fu);
+            return;
+        }
+
+        uint wp1 = simd_shuffle(r.w0, c.prev1);
+        uint wc1 = simd_shuffle(r.w0, c.cur1);
+        uint x1 = extract_win(wp1, wc1, c.sh1, c.inv1);
+
+        uint a0 = x0 * c.k0_0;
+        uint a1 = x1 * c.k0_1;
+        uint cv0 = (a0 & 0x0F0F0F0Fu) + ((a0 >> 4u) & 0x0F0F0F0Fu);
+        uint cv1 = (a1 & 0x0F0F0F0Fu) + ((a1 >> 4u) & 0x0F0F0F0Fu);
+        if (kFamily >= 4u) {
+            uint b0 = x0 * c.k1_0;
+            uint b1 = x1 * c.k1_1;
+            cv0 += (b0 & 0x0F0F0F0Fu);
+            cv1 += (b1 & 0x0F0F0F0Fu);
+            if (kFamily == 5u) {
+                cv0 += ((b0 >> 4u) & 0x0F0F0F0Fu);
+                cv1 += ((b1 >> 4u) & 0x0F0F0F0Fu);
+            }
+        }
+
+        if (kFineBits == 0u) {
+            out0 = cv0;
+            out1 = cv1;
+            return;
+        }
+
+        uint fv0 = 0u;
+        uint fv1 = 0u;
+        if (kFineBits == 1u) {
+            uint fw = simd_shuffle(r.w0, c.fw_idx);
+            fv0 = (fw >> c.fw_sh) & 0x01010101u;
+            fv1 = (fw >> (c.fw_sh + 1u)) & 0x01010101u;
+        } else if (kFineBits == 2u) {
+            uint fw = get_word(r, uint(c.fw_idx));
+            fv0 = (fw >> c.fw_sh) & 0x03030303u;
+            fv1 = (fw >> (c.fw_sh + 2u)) & 0x03030303u;
+        } else if (kFineBits == 3u) {
+            uint base = uint(c.fw_idx);
+            uint sub = uint(c.sub);
+            uint u0 = get_word(r, base + (sub < 3u ? sub : 0u));
+            uint u1 = simd_shuffle(u0, ushort((uint(c.lane) - 2u) & 31u));
+            uint u2 = simd_shuffle(u0, ushort((uint(c.lane) - 1u) & 31u));
+            fv0 = (sub == 3u)
+                ? (((u0 >> 6u) & 0x03030303u) | ((u1 >> 4u) & 0x04040404u))
+                : (u0 & 0x07070707u);
+            fv1 = (sub == 3u)
+                ? (((u1 >> 7u) & 0x01010101u) | ((u2 >> 5u) & 0x06060606u))
+                : ((u0 >> 3u) & 0x07070707u);
+        } else {
+            uint fw = get_word(r, uint(c.fw_idx));
+            fv0 = fw & 0x0F0F0F0Fu;
+            fv1 = (fw >> 4u) & 0x0F0F0F0Fu;
+        }
+        out0 = kSc * cv0 + kDelta * fv0;
+        out1 = kSc * cv1 + kDelta * fv1;
+    }
+};
+
+struct Fitq2DynamicTrellisDecoder {
+    static inline float gemv_tile16_acc_range_ti_dyn(
+        device const float* xm,
+        device const uint* base_streams,
+        uint ti,
+        uint nt_n,
+        uint nt_k,
+        uint t0,
+        uint t1,
+        uint code_idx,
+        float centre,
+        uint lane)
+    {
+        switch (code_idx) {
+            case 0u:  return QuantLinearTile16<Fitq2TrellisDecoder<0u>, true>::gemv_tile16_acc_range_ti(xm, base_streams, ti, nt_n, nt_k, t0, t1, centre, lane);
+            case 1u:  return QuantLinearTile16<Fitq2TrellisDecoder<1u>, true>::gemv_tile16_acc_range_ti(xm, base_streams, ti, nt_n, nt_k, t0, t1, centre, lane);
+            case 2u:  return QuantLinearTile16<Fitq2TrellisDecoder<2u>, true>::gemv_tile16_acc_range_ti(xm, base_streams, ti, nt_n, nt_k, t0, t1, centre, lane);
+            case 3u:  return QuantLinearTile16<Fitq2TrellisDecoder<3u>, true>::gemv_tile16_acc_range_ti(xm, base_streams, ti, nt_n, nt_k, t0, t1, centre, lane);
+            case 4u:  return QuantLinearTile16<Fitq2TrellisDecoder<4u>, true>::gemv_tile16_acc_range_ti(xm, base_streams, ti, nt_n, nt_k, t0, t1, centre, lane);
+            case 5u:  return QuantLinearTile16<Fitq2TrellisDecoder<5u>, true>::gemv_tile16_acc_range_ti(xm, base_streams, ti, nt_n, nt_k, t0, t1, centre, lane);
+            case 6u:  return QuantLinearTile16<Fitq2TrellisDecoder<6u>, true>::gemv_tile16_acc_range_ti(xm, base_streams, ti, nt_n, nt_k, t0, t1, centre, lane);
+            case 7u:  return QuantLinearTile16<Fitq2TrellisDecoder<7u>, true>::gemv_tile16_acc_range_ti(xm, base_streams, ti, nt_n, nt_k, t0, t1, centre, lane);
+            case 8u:  return QuantLinearTile16<Fitq2TrellisDecoder<8u>, true>::gemv_tile16_acc_range_ti(xm, base_streams, ti, nt_n, nt_k, t0, t1, centre, lane);
+            case 9u:  return QuantLinearTile16<Fitq2TrellisDecoder<9u>, true>::gemv_tile16_acc_range_ti(xm, base_streams, ti, nt_n, nt_k, t0, t1, centre, lane);
+            case 10u: return QuantLinearTile16<Fitq2TrellisDecoder<10u>, true>::gemv_tile16_acc_range_ti(xm, base_streams, ti, nt_n, nt_k, t0, t1, centre, lane);
+            case 11u: return QuantLinearTile16<Fitq2TrellisDecoder<11u>, true>::gemv_tile16_acc_range_ti(xm, base_streams, ti, nt_n, nt_k, t0, t1, centre, lane);
+            case 12u: return QuantLinearTile16<Fitq2TrellisDecoder<12u>, true>::gemv_tile16_acc_range_ti(xm, base_streams, ti, nt_n, nt_k, t0, t1, centre, lane);
+            case 13u: return QuantLinearTile16<Fitq2TrellisDecoder<13u>, true>::gemv_tile16_acc_range_ti(xm, base_streams, ti, nt_n, nt_k, t0, t1, centre, lane);
+            default:  return QuantLinearTile16<Fitq2TrellisDecoder<14u>, true>::gemv_tile16_acc_range_ti(xm, base_streams, ti, nt_n, nt_k, t0, t1, centre, lane);
+        }
+    }
+
+    static inline float gemv_tile16_acc_ti_dyn(
+        device const float* xm,
+        device const uint* base_streams,
+        uint ti,
+        uint nt_n,
+        uint nt_k,
+        uint code_idx,
+        float centre,
+        uint lane)
+    {
+        return gemv_tile16_acc_range_ti_dyn(xm, base_streams, ti, nt_n, nt_k, 0u, nt_k, code_idx, centre, lane);
+    }
+
+    static inline float gemv_tile16_acc_dyn(
+        device const float* xm,
+        device const uint* base_streams,
+        uint tile_base,
+        uint nt_k,
+        uint code_idx,
+        float centre,
+        uint lane)
+    {
+        (void)tile_base;
+        return gemv_tile16_acc_ti_dyn(xm, base_streams, 0u, 1u, nt_k, code_idx, centre, lane);
     }
 };
 
