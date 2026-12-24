@@ -525,4 +525,30 @@ inline std::string glm_loop_remap_weight_name(const std::string& raw_name, const
     return name;
 }
 
+/** Validates EXL3 padded output rows and returns the local padded row count for GEMV/prefill. */
+inline int glm_loop_resolve_exl3_padded_rows(
+    int logical_rows,
+    int actual_rows,
+    int row_start,
+    int local_rows) {
+    if (actual_rows < logical_rows) {
+        throw std::invalid_argument(
+            "EXL3 actual_rows (" + std::to_string(actual_rows) +
+            ") < logical_rows (" + std::to_string(logical_rows) + ")");
+    }
+    if ((actual_rows % 128) != 0) {
+        throw std::invalid_argument(
+            "EXL3 actual_rows (" + std::to_string(actual_rows) + ") must be divisible by 128");
+    }
+    if (actual_rows == logical_rows) {
+        return local_rows;
+    }
+    if (row_start != 0 || local_rows != logical_rows) {
+        throw std::invalid_argument(
+            "EXL3 padded output dim cannot be row-sharded (actual=" +
+            std::to_string(actual_rows) + ", logical=" + std::to_string(logical_rows) + ")");
+    }
+    return actual_rows;
+}
+
 }

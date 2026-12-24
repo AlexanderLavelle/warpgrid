@@ -27,6 +27,7 @@ struct GlmLoopLinearWeight {
     uint16_t* exl3_suh = nullptr;
     uint16_t* exl3_svh = nullptr;
     uint32_t exl3_bits = 0u;
+    int exl3_padded_rows = 0;
     bool exl3_n_major = false;
 
     uint32_t* fitq_streams = nullptr;
@@ -105,6 +106,23 @@ struct GlmLoopLayerWeights {
     GlmLoopLinearWeight shared_up_proj;
     GlmLoopLinearWeight shared_down_proj;
     std::vector<GlmLoopExpertWeights> local_experts;
+
+    bool has_packed_exl3_experts = false;
+    uint8_t* exl3_exp_gate_trellis = nullptr;
+    uint16_t* exl3_exp_gate_suh = nullptr;
+    uint16_t* exl3_exp_gate_svh = nullptr;
+    uint32_t exl3_exp_gate_bits = 0u;
+    uint32_t exl3_exp_gate_stride = 0u;
+    uint8_t* exl3_exp_up_trellis = nullptr;
+    uint16_t* exl3_exp_up_suh = nullptr;
+    uint16_t* exl3_exp_up_svh = nullptr;
+    uint32_t exl3_exp_up_bits = 0u;
+    uint32_t exl3_exp_up_stride = 0u;
+    uint8_t* exl3_exp_down_trellis = nullptr;
+    uint16_t* exl3_exp_down_suh = nullptr;
+    uint16_t* exl3_exp_down_svh = nullptr;
+    uint32_t exl3_exp_down_bits = 0u;
+    uint32_t exl3_exp_down_stride = 0u;
 };
 
 /** Per-sequence KV and DSA indexer cache state across all effective slots. */
@@ -191,6 +209,8 @@ public:
 
     float* d_exl3_xh = nullptr;
     float* d_exl3_y_f32 = nullptr;
+    float* d_exl3_moe_xh = nullptr;
+    float* d_exl3_moe_act = nullptr;
     float* d_fitq_x_rot = nullptr;
     float* d_fitq_y_tilde = nullptr;
 
@@ -200,7 +220,10 @@ public:
     bool is_fitq1_model = false;
     bool is_fitq2_model = false;
     bool is_exl3_model = false;
+    bool all_moe_layers_graph_safe = true;
     fitq2::Fitq2Manifest fitq2_manifest;
+    std::vector<cudaGraphExec_t> decode_graphs;
+    std::vector<bool> decode_graph_warmed;
 
     GlmLoopModel() = default;
     ~GlmLoopModel() override;
@@ -364,8 +387,10 @@ private:
     void linear_proj(int T, const __nv_bfloat16* x, const GlmLoopLinearWeight& W, __nv_bfloat16* y);
     void linear_bf16_to_f32(int T, const __nv_bfloat16* x, const __nv_bfloat16* W, float* y, int N, int K);
     void allreduce_bf16(__nv_bfloat16* dev_buf, size_t count);
+    void check_rdma_ok() const;
     void lm_head_proj(int T, const __nv_bfloat16* x, float* y_local);
-    void run_forward_chunk(int T, int start_pos, int slot_id, bool need_full_logits);
+    void run_forward_chunk(int T, int start_pos, int slot_id, bool need_full_logits, const int32_t* dev_pos = nullptr);
+    void run_forward_decode_m1(int start_pos, int slot_id, bool need_full_logits);
     void execute_reset_cache_local(int slot_id);
     int32_t execute_forward_greedy_local(const int32_t* h_tokens, int T, int start_pos, int slot_id);
     void execute_forward_logits_local(const int32_t* h_tokens, int T, int start_pos, std::vector<float>* h_logits, int slot_id);
