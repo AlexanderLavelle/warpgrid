@@ -1819,7 +1819,7 @@ WG_MOBILE_API int wg_mobile_tokenize_draft_text(const char* text,
         return 0;
     }
     try {
-        const std::vector<int32_t> ids = lm->tok->encode(std::string(text), false);
+        const std::vector<int32_t> ids = lm->tok->encode(std::string(text), true);
         const int32_t n = std::min<int32_t>(static_cast<int32_t>(ids.size()), max_tokens);
         if (n > 0) {
             std::memcpy(out_tokens, ids.data(), static_cast<size_t>(n) * sizeof(int32_t));
@@ -1865,7 +1865,8 @@ WG_MOBILE_API int wg_mobile_detokenize_tokens(const int32_t* tokens,
         std::string out;
         out.reserve(static_cast<size_t>(len) * 4);
         for (int32_t i = 0; i < len; ++i) {
-            out += utf8.push(lm->tok->decode_token(tokens[i], true));
+            if (i == 0 && lm->tok->bos_id >= 0 && tokens[i] == lm->tok->bos_id) continue;
+            out += utf8.push(lm->tok->decode_token(tokens[i], false));
             if (static_cast<int32_t>(out.size()) >= max_bytes - 1) break;
         }
         out += utf8.flush();
