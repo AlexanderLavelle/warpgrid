@@ -17965,6 +17965,7 @@ int main(int argc, char** argv) {
     run_test("glm_loop_dual_bank_mla_unified_softmax_parity", test_glm_loop_dual_bank_mla_unified_softmax_parity);
     run_test("glm_loop_indexer_scores_and_shared_reuse", test_glm_loop_indexer_scores_and_shared_reuse);
     run_test("glm_loop_moe_noaux_tc_routing", test_glm_loop_moe_noaux_tc_routing);
+    run_test("glm_loop_exl3_padded_rows", test_glm_loop_exl3_padded_rows);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
     run_test("test_safetensors_portable_read_into_and_errors", test_safetensors_portable_read_into_and_errors);
     run_test("test_tokenizer_render_chat_and_tools", test_tokenizer_render_chat_and_tools);

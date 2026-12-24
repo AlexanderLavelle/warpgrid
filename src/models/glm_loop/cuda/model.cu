@@ -1,4 +1,5 @@
 #include "models/glm_loop/cuda/model.hpp"
+#include "models/nemochonk/cuda/kernels.cuh"
 #include "exl3_format.hpp"
 #include "exl3_math.hpp"
 #include "fitq2_loader.hpp"
@@ -212,6 +213,49 @@ __global__ void glm_loop_commit_cycle_kernel(
     h[idx] = __float2bfloat16(x0 + beta[t] * (x1 - x0));
 }
 
+/** Fused residual add `h += delta` followed by RMSNorm `norm = rmsnorm(h, w, eps)`. */
+__global__ void glm_loop_residual_add_rmsnorm_bf16_kernel(
+    __nv_bfloat16* __restrict__ h,
+    const __nv_bfloat16* __restrict__ delta,
+    const __nv_bfloat16* __restrict__ w,
+    __nv_bfloat16* __restrict__ out_norm,
+    int T,
+    int H,
+    float eps) {
+    int t = blockIdx.x;
+    if (t >= T) return;
+    __nv_bfloat16* row_h = h + static_cast<size_t>(t) * H;
+    const __nv_bfloat16* row_d = delta + static_cast<size_t>(t) * H;
+    __nv_bfloat16* row_y = out_norm + static_cast<size_t>(t) * H;
+
+    float sum_sq = 0.0f;
+    for (int d = threadIdx.x; d < H; d += blockDim.x) {
+        float v = __bfloat162float(row_h[d]) + __bfloat162float(row_d[d]);
+        row_h[d] = __float2bfloat16(v);
+        sum_sq += v * v;
+    }
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        sum_sq += __shfl_xor_sync(0xFFFFFFFFu, sum_sq, mask);
+    }
+    __shared__ float warp_sums[32];
+    int lane = threadIdx.x & 31;
+    int warp = threadIdx.x >> 5;
+    if (lane == 0) warp_sums[warp] = sum_sq;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float total = 0.0f;
+        int nwarps = (blockDim.x + 31) >> 5;
+        for (int i = 0; i < nwarps; ++i) total += warp_sums[i];
+        warp_sums[0] = rsqrtf(total / static_cast<float>(H) + eps);
+    }
+    __syncthreads();
+    float inv_rms = warp_sums[0];
+    for (int d = threadIdx.x; d < H; d += blockDim.x) {
+        float v = __bfloat162float(row_h[d]) * inv_rms * __bfloat162float(w[d]);
+        row_y[d] = __float2bfloat16(v);
+    }
+}
+
 /** Elementwise BF16 residual add `dst[i] += src[i]`. */
 __global__ void glm_loop_add_inplace_bf16_kernel(
     __nv_bfloat16* __restrict__ dst,
@@ -230,6 +274,36 @@ __global__ void glm_loop_f32_to_bf16_kernel(
     size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n) return;
     dst[i] = __float2bfloat16(src[i]);
+}
+
+/** Converts strided FP32 rows `[T, src_stride]` to compact BF16 `[T, dst_cols]`. */
+__global__ void glm_loop_f32_to_bf16_strided_kernel(
+    const float* __restrict__ src,
+    __nv_bfloat16* __restrict__ dst,
+    int T,
+    int src_stride,
+    int dst_cols) {
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = static_cast<size_t>(T) * dst_cols;
+    if (i >= total) return;
+    int t = static_cast<int>(i / static_cast<size_t>(dst_cols));
+    int c = static_cast<int>(i % static_cast<size_t>(dst_cols));
+    dst[i] = __float2bfloat16(src[static_cast<size_t>(t) * src_stride + c]);
+}
+
+/** Copies strided BF16 rows `[T, src_stride]` to compact BF16 `[T, dst_cols]`. */
+__global__ void glm_loop_bf16_strided_copy_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    __nv_bfloat16* __restrict__ dst,
+    int T,
+    int src_stride,
+    int dst_cols) {
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = static_cast<size_t>(T) * dst_cols;
+    if (i >= total) return;
+    int t = static_cast<int>(i / static_cast<size_t>(dst_cols));
+    int c = static_cast<int>(i % static_cast<size_t>(dst_cols));
+    dst[i] = src[static_cast<size_t>(t) * src_stride + c];
 }
 
 /** Ordinary SwiGLU `out[i] = silu(gate[i]) * up[i]` with no clamping. */
@@ -253,15 +327,17 @@ __global__ void glm_loop_kv_norm_rope_cache_write_kernel(
     __nv_bfloat16* __restrict__ kv_cache,
     int T,
     int start_pos,
+    const int32_t* __restrict__ d_pos,
     int kv_lora_rank,
     int rope_dim,
     float eps,
     float rope_theta) {
     int t = blockIdx.x;
     if (t >= T) return;
+    const int pos = (d_pos != nullptr ? d_pos[0] : start_pos) + t;
     const int row_stride = kv_lora_rank + rope_dim;
     const __nv_bfloat16* src = kv_a + static_cast<size_t>(t) * row_stride;
-    __nv_bfloat16* dst = kv_cache + static_cast<size_t>(start_pos + t) * row_stride;
+    __nv_bfloat16* dst = kv_cache + static_cast<size_t>(pos) * row_stride;
 
     float sum_sq = 0.0f;
     for (int d = threadIdx.x; d < kv_lora_rank; d += blockDim.x) {
@@ -289,7 +365,6 @@ __global__ void glm_loop_kv_norm_rope_cache_write_kernel(
     }
 
     int half = rope_dim >> 1;
-    int pos = start_pos + t;
     for (int i = threadIdx.x; i < half; i += blockDim.x) {
         float inv_freq = powf(rope_theta, -2.0f * static_cast<float>(i) / static_cast<float>(rope_dim));
         float angle = static_cast<float>(pos) * inv_freq;
@@ -302,41 +377,367 @@ __global__ void glm_loop_kv_norm_rope_cache_write_kernel(
     }
 }
 
-/**
- * Absorbs `W_UK` into `q_nope` and applies interleaved RoPE to `q_pe`, producing
- * `q_mla[t, h, 0..kv_lora_rank+rope_dim-1]`.
- */
-__global__ void glm_loop_q_absorb_rope_kernel(
+#ifdef WARPGRID_USE_IBVERBS
+/** Release-semantic system-scope 32-bit store for RDMA doorbell signaling. */
+__device__ __forceinline__ void glm_st_release_sys_u32(uint32_t* p, uint32_t v) {
+    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+}
+
+/** Converts FP32 `src` (or `src + src2` when `src2 != nullptr`) to BF16 in RDMA `send_arena` and rings doorbell. */
+__global__ void glm_loop_rdma_send_f32_as_bf16_signal_kernel(
+    const float* __restrict__ src,
+    const float* __restrict__ src2,
+    uint16_t* __restrict__ send_arena,
+    uint32_t elems,
+    uint32_t slot_elems,
+    uint32_t slot_mask,
+    uint32_t* __restrict__ d_seq_counter,
+    uint32_t* __restrict__ ctrl_elems,
+    uint32_t* __restrict__ ctrl_doorbell) {
+    uint32_t next_seq = *d_seq_counter + 1u;
+    uint32_t slot = next_seq & slot_mask;
+    uint16_t* dst = send_arena + static_cast<size_t>(slot) * slot_elems;
+    uint32_t tid = threadIdx.x;
+    uint32_t n2 = elems >> 1;
+    __nv_bfloat162* d2 = reinterpret_cast<__nv_bfloat162*>(dst);
+    const float2* s1 = reinterpret_cast<const float2*>(src);
+    if (src2 != nullptr) {
+        const float2* s2 = reinterpret_cast<const float2*>(src2);
+        for (uint32_t i = tid; i < n2; i += blockDim.x) {
+            float2 a = s1[i];
+            float2 b = s2[i];
+            d2[i] = __floats2bfloat162_rn(a.x + b.x, a.y + b.y);
+        }
+    } else {
+        for (uint32_t i = tid; i < n2; i += blockDim.x) {
+            float2 a = s1[i];
+            d2[i] = __floats2bfloat162_rn(a.x, a.y);
+        }
+    }
+    if (tid == 0u && (elems & 1u) != 0u) {
+        float v = src[elems - 1u] + (src2 != nullptr ? src2[elems - 1u] : 0.0f);
+        __nv_bfloat16 bf = __float2bfloat16(v);
+        std::memcpy(&dst[elems - 1u], &bf, 2);
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        __threadfence_system();
+        *d_seq_counter = next_seq;
+        *ctrl_elems = elems;
+        __threadfence_system();
+        glm_st_release_sys_u32(ctrl_doorbell, next_seq);
+    }
+}
+#endif
+
+/** RMSNorm reading FP32 input `[T, H]` and writing BF16 output `[T, H]`. */
+__global__ void glm_loop_rmsnorm_f32_to_bf16_kernel(
+    const float* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    __nv_bfloat16* __restrict__ y,
+    int T,
+    int H,
+    float eps) {
+    int t = blockIdx.x;
+    if (t >= T) return;
+    const float* row_x = x + static_cast<size_t>(t) * H;
+    __nv_bfloat16* row_y = y + static_cast<size_t>(t) * H;
+
+    float sum_sq = 0.0f;
+    for (int d = threadIdx.x; d < H; d += blockDim.x) {
+        float v = row_x[d];
+        sum_sq += v * v;
+    }
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        sum_sq += __shfl_xor_sync(0xFFFFFFFFu, sum_sq, mask);
+    }
+    __shared__ float warp_sums[32];
+    int lane = threadIdx.x & 31;
+    int warp = threadIdx.x >> 5;
+    if (lane == 0) warp_sums[warp] = sum_sq;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float total = 0.0f;
+        int nwarps = (blockDim.x + 31) >> 5;
+        for (int i = 0; i < nwarps; ++i) total += warp_sums[i];
+        warp_sums[0] = rsqrtf(total / static_cast<float>(H) + eps);
+    }
+    __syncthreads();
+    float inv_rms = warp_sums[0];
+    for (int d = threadIdx.x; d < H; d += blockDim.x) {
+        row_y[d] = __float2bfloat16(row_x[d] * inv_rms * __bfloat162float(w[d]));
+    }
+}
+
+/** SwiGLU reading FP32 `gate` and `up` and writing BF16 `out`. */
+__global__ void glm_loop_swiglu_f32_to_bf16_kernel(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    __nv_bfloat16* __restrict__ out,
+    size_t n) {
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float g = gate[i];
+    float u = up[i];
+    out[i] = __float2bfloat16((g / (1.0f + expf(-g))) * u);
+}
+
+/** Applies RMSNorm to FP32 `c_kv` and interleaved RoPE to FP32 `k_pe`, writing BF16 into KV cache. */
+__global__ void glm_loop_kv_norm_rope_cache_write_f32_kernel(
+    const float* __restrict__ kv_a_f32,
+    const __nv_bfloat16* __restrict__ kv_norm_w,
+    __nv_bfloat16* __restrict__ kv_cache,
+    int T,
+    int src_stride,
+    int start_pos,
+    const int32_t* __restrict__ d_pos,
+    int kv_lora_rank,
+    int rope_dim,
+    float eps,
+    float rope_theta) {
+    int t = blockIdx.x;
+    if (t >= T) return;
+    const int pos = (d_pos != nullptr ? d_pos[0] : start_pos) + t;
+    const int dst_stride = kv_lora_rank + rope_dim;
+    const float* src = kv_a_f32 + static_cast<size_t>(t) * src_stride;
+    __nv_bfloat16* dst = kv_cache + static_cast<size_t>(pos) * dst_stride;
+
+    float sum_sq = 0.0f;
+    for (int d = threadIdx.x; d < kv_lora_rank; d += blockDim.x) {
+        float v = src[d];
+        sum_sq += v * v;
+    }
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        sum_sq += __shfl_xor_sync(0xFFFFFFFFu, sum_sq, mask);
+    }
+    __shared__ float warp_sums[32];
+    int lane = threadIdx.x & 31;
+    int warp = threadIdx.x >> 5;
+    if (lane == 0) warp_sums[warp] = sum_sq;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float total = 0.0f;
+        int nwarps = (blockDim.x + 31) >> 5;
+        for (int i = 0; i < nwarps; ++i) total += warp_sums[i];
+        warp_sums[0] = rsqrtf(total / static_cast<float>(kv_lora_rank) + eps);
+    }
+    __syncthreads();
+    float inv_rms = warp_sums[0];
+    for (int d = threadIdx.x; d < kv_lora_rank; d += blockDim.x) {
+        dst[d] = __float2bfloat16(src[d] * inv_rms * __bfloat162float(kv_norm_w[d]));
+    }
+
+    int half = rope_dim >> 1;
+    for (int i = threadIdx.x; i < half; i += blockDim.x) {
+        float inv_freq = powf(rope_theta, -2.0f * static_cast<float>(i) / static_cast<float>(rope_dim));
+        float angle = static_cast<float>(pos) * inv_freq;
+        float c = cosf(angle);
+        float s = sinf(angle);
+        float x0 = src[kv_lora_rank + 2 * i];
+        float x1 = src[kv_lora_rank + 2 * i + 1];
+        dst[kv_lora_rank + 2 * i] = __float2bfloat16(x0 * c - x1 * s);
+        dst[kv_lora_rank + 2 * i + 1] = __float2bfloat16(x0 * s + x1 * c);
+    }
+}
+
+/** Coalesced T=1 fused q_absorb (`W_UK^T * q_nope`) and interleaved RoPE on `q_pe`. */
+__global__ void glm_loop_q_absorb_rope_m1_kernel(
     const __nv_bfloat16* __restrict__ q_b,
     const __nv_bfloat16* __restrict__ kv_b_proj,
     __nv_bfloat16* __restrict__ q_mla,
-    int T,
     int local_heads,
     int qk_nope_dim,
     int rope_dim,
     int v_head_dim,
     int kv_lora_rank,
     int start_pos,
+    const int32_t* __restrict__ d_pos,
+    float rope_theta) {
+    const int h = blockIdx.y;
+    if (h >= local_heads) return;
+    const int pos = (d_pos != nullptr) ? d_pos[0] : start_pos;
+    const int col_base = blockIdx.x * blockDim.x;
+    const int r = col_base + threadIdx.x;
+    const int qk_dim = qk_nope_dim + rope_dim;
+    const int mla_dim = kv_lora_rank + rope_dim;
+    const int kv_b_head_rows = qk_nope_dim + v_head_dim;
+
+    const __nv_bfloat16* q_head = q_b + static_cast<size_t>(h) * qk_dim;
+    const __nv_bfloat16* w_uk = kv_b_proj + static_cast<size_t>(h) * kv_b_head_rows * kv_lora_rank;
+    __nv_bfloat16* dst = q_mla + static_cast<size_t>(h) * mla_dim;
+
+    __shared__ float s_q[256];
+    for (int d = threadIdx.x; d < qk_nope_dim; d += blockDim.x) {
+        s_q[d] = __bfloat162float(q_head[d]);
+    }
+    __syncthreads();
+
+    if (r < kv_lora_rank) {
+        float acc = 0.0f;
+        const __nv_bfloat16* w_col = w_uk + r;
+        int d = 0;
+        for (; d + 3 < qk_nope_dim; d += 4) {
+            acc += s_q[d] * __bfloat162float(w_col[static_cast<size_t>(d) * kv_lora_rank]);
+            acc += s_q[d + 1] * __bfloat162float(w_col[static_cast<size_t>(d + 1) * kv_lora_rank]);
+            acc += s_q[d + 2] * __bfloat162float(w_col[static_cast<size_t>(d + 2) * kv_lora_rank]);
+            acc += s_q[d + 3] * __bfloat162float(w_col[static_cast<size_t>(d + 3) * kv_lora_rank]);
+        }
+        for (; d < qk_nope_dim; ++d) {
+            acc += s_q[d] * __bfloat162float(w_col[static_cast<size_t>(d) * kv_lora_rank]);
+        }
+        dst[r] = __float2bfloat16(acc);
+    }
+
+    if (blockIdx.x == 0) {
+        int half = rope_dim >> 1;
+        if (threadIdx.x < half) {
+            int i = threadIdx.x;
+            float inv_freq = powf(rope_theta, -2.0f * static_cast<float>(i) / static_cast<float>(rope_dim));
+            float angle = static_cast<float>(pos) * inv_freq;
+            float c = cosf(angle);
+            float s = sinf(angle);
+            float x0 = __bfloat162float(q_head[qk_nope_dim + 2 * i]);
+            float x1 = __bfloat162float(q_head[qk_nope_dim + 2 * i + 1]);
+            dst[kv_lora_rank + 2 * i] = __float2bfloat16(x0 * c - x1 * s);
+            dst[kv_lora_rank + 2 * i + 1] = __float2bfloat16(x0 * s + x1 * c);
+        }
+    }
+}
+
+/** Coalesced warp-per-row 128-bit vectorized T=1 `v_project` (`W_UV * attn_lat`). */
+__global__ void glm_loop_v_project_m1_kernel(
+    const __nv_bfloat16* __restrict__ attn_lat,
+    const __nv_bfloat16* __restrict__ kv_b_proj,
+    __nv_bfloat16* __restrict__ attn_v,
+    int local_heads,
+    int qk_nope_dim,
+    int v_head_dim,
+    int kv_lora_rank) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int global_row = blockIdx.x * 8 + warp;
+    const int h = global_row / v_head_dim;
+    const int v = global_row % v_head_dim;
+    if (h >= local_heads) return;
+
+    const int kv_b_head_rows = qk_nope_dim + v_head_dim;
+    const uint4* lat4 = reinterpret_cast<const uint4*>(attn_lat + static_cast<size_t>(h) * kv_lora_rank);
+    const uint4* w4 = reinterpret_cast<const uint4*>(
+        kv_b_proj + (static_cast<size_t>(h) * kv_b_head_rows + qk_nope_dim + v) * kv_lora_rank);
+
+    const int n8 = kv_lora_rank >> 3;
+    float acc = 0.0f;
+    for (int i = lane; i < n8; i += 32) {
+        uint4 lv = lat4[i];
+        uint4 wv = w4[i];
+        const __nv_bfloat162* l2 = reinterpret_cast<const __nv_bfloat162*>(&lv);
+        const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float2 fl = __bfloat1622float2(l2[k]);
+            float2 fw = __bfloat1622float2(w2[k]);
+            acc += fl.x * fw.x + fl.y * fw.y;
+        }
+    }
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        acc += __shfl_xor_sync(0xFFFFFFFFu, acc, mask);
+    }
+    if (lane == 0) {
+        attn_v[static_cast<size_t>(h) * v_head_dim + v] = __float2bfloat16(acc);
+    }
+}
+
+/** Coalesced warp-per-row 128-bit vectorized T=1 BF16->FP32 GEMV (`y = W * x`). */
+__global__ void glm_loop_gemv_bf16_to_f32_m1_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ W,
+    float* __restrict__ y,
+    int N,
+    int K) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 8 + warp;
+    if (row >= N) return;
+
+    const uint4* x4 = reinterpret_cast<const uint4*>(x);
+    const uint4* w4 = reinterpret_cast<const uint4*>(W + static_cast<size_t>(row) * K);
+    const int n8 = K >> 3;
+    float acc = 0.0f;
+    for (int i = lane; i < n8; i += 32) {
+        uint4 xv = x4[i];
+        uint4 wv = w4[i];
+        const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+        const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float2 fx = __bfloat1622float2(x2[k]);
+            float2 fw = __bfloat1622float2(w2[k]);
+            acc += fx.x * fw.x + fx.y * fw.y;
+        }
+    }
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        acc += __shfl_xor_sync(0xFFFFFFFFu, acc, mask);
+    }
+    if (lane == 0) {
+        y[row] = acc;
+    }
+}
+
+/** Coalesced warp-per-row 128-bit vectorized T=1 BF16->BF16 GEMV (`y = W * x`). */
+__global__ void glm_loop_gemv_bf16_to_bf16_m1_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ W,
+    __nv_bfloat16* __restrict__ y,
+    int N,
+    int K) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 8 + warp;
+    if (row >= N) return;
+
+    const uint4* x4 = reinterpret_cast<const uint4*>(x);
+    const uint4* w4 = reinterpret_cast<const uint4*>(W + static_cast<size_t>(row) * K);
+    const int n8 = K >> 3;
+    float acc = 0.0f;
+    for (int i = lane; i < n8; i += 32) {
+        uint4 xv = x4[i];
+        uint4 wv = w4[i];
+        const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+        const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float2 fx = __bfloat1622float2(x2[k]);
+            float2 fw = __bfloat1622float2(w2[k]);
+            acc += fx.x * fw.x + fx.y * fw.y;
+        }
+    }
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        acc += __shfl_xor_sync(0xFFFFFFFFu, acc, mask);
+    }
+    if (lane == 0) {
+        y[row] = __float2bfloat16(acc);
+    }
+}
+
+/** Applies interleaved RoPE to `q_b[..., qk_nope_dim..qk_dim-1]` and writes to `q_mla[..., kv_lora_rank..mla_dim-1]`. */
+__global__ void glm_loop_q_rope_only_kernel(
+    const __nv_bfloat16* __restrict__ q_b,
+    __nv_bfloat16* __restrict__ q_mla,
+    int T,
+    int local_heads,
+    int qk_nope_dim,
+    int rope_dim,
+    int kv_lora_rank,
+    int start_pos,
     float rope_theta) {
     int th = blockIdx.x;
     int t = th / local_heads;
-    int h = th % local_heads;
     if (t >= T) return;
 
     const int qk_dim = qk_nope_dim + rope_dim;
     const int mla_dim = kv_lora_rank + rope_dim;
-    const int kv_b_head_rows = qk_nope_dim + v_head_dim;
     const __nv_bfloat16* q_head = q_b + static_cast<size_t>(th) * qk_dim;
-    const __nv_bfloat16* w_uk = kv_b_proj + static_cast<size_t>(h) * kv_b_head_rows * kv_lora_rank;
     __nv_bfloat16* dst = q_mla + static_cast<size_t>(th) * mla_dim;
-
-    for (int r = threadIdx.x; r < kv_lora_rank; r += blockDim.x) {
-        float acc = 0.0f;
-        for (int d = 0; d < qk_nope_dim; ++d) {
-            acc += __bfloat162float(q_head[d]) * __bfloat162float(w_uk[static_cast<size_t>(d) * kv_lora_rank + r]);
-        }
-        dst[r] = __float2bfloat16(acc);
-    }
 
     int half = rope_dim >> 1;
     int pos = start_pos + t;
@@ -352,36 +753,6 @@ __global__ void glm_loop_q_absorb_rope_kernel(
     }
 }
 
-/** Projects absorbed MLA latent output `[T, local_heads, kv_lora_rank]` through `W_UV` into `[T, local_heads, v_head_dim]`. */
-__global__ void glm_loop_v_project_kernel(
-    const __nv_bfloat16* __restrict__ attn_lat,
-    const __nv_bfloat16* __restrict__ kv_b_proj,
-    __nv_bfloat16* __restrict__ attn_v,
-    int T,
-    int local_heads,
-    int qk_nope_dim,
-    int v_head_dim,
-    int kv_lora_rank) {
-    int th = blockIdx.x;
-    int t = th / local_heads;
-    int h = th % local_heads;
-    if (t >= T) return;
-
-    const int kv_b_head_rows = qk_nope_dim + v_head_dim;
-    const __nv_bfloat16* lat = attn_lat + static_cast<size_t>(th) * kv_lora_rank;
-    const __nv_bfloat16* w_uv = kv_b_proj + (static_cast<size_t>(h) * kv_b_head_rows + qk_nope_dim) * kv_lora_rank;
-    __nv_bfloat16* dst = attn_v + static_cast<size_t>(th) * v_head_dim;
-
-    for (int v = threadIdx.x; v < v_head_dim; v += blockDim.x) {
-        const __nv_bfloat16* w_row = w_uv + static_cast<size_t>(v) * kv_lora_rank;
-        float acc = 0.0f;
-        for (int r = 0; r < kv_lora_rank; ++r) {
-            acc += __bfloat162float(lat[r]) * __bfloat162float(w_row[r]);
-        }
-        dst[v] = __float2bfloat16(acc);
-    }
-}
-
 /** Applies LayerNorm + interleaved RoPE to indexer K `[T, head_dim]` and writes to `idx_k_cache`. */
 __global__ void glm_loop_indexer_k_norm_rope_cache_kernel(
     const __nv_bfloat16* __restrict__ k_in,
@@ -390,14 +761,16 @@ __global__ void glm_loop_indexer_k_norm_rope_cache_kernel(
     __nv_bfloat16* __restrict__ k_cache,
     int T,
     int start_pos,
+    const int32_t* __restrict__ d_pos,
     int head_dim,
     int rope_dim,
     float eps,
     float rope_theta) {
     int t = blockIdx.x;
     if (t >= T) return;
+    const int pos = (d_pos != nullptr ? d_pos[0] : start_pos) + t;
     const __nv_bfloat16* src = k_in + static_cast<size_t>(t) * head_dim;
-    __nv_bfloat16* dst = k_cache + static_cast<size_t>(start_pos + t) * head_dim;
+    __nv_bfloat16* dst = k_cache + static_cast<size_t>(pos) * head_dim;
 
     __shared__ float s_row[256];
     float sum = 0.0f;
@@ -446,7 +819,6 @@ __global__ void glm_loop_indexer_k_norm_rope_cache_kernel(
     __syncthreads();
 
     int half = rope_dim >> 1;
-    int pos = start_pos + t;
     for (int i = threadIdx.x; i < half; i += blockDim.x) {
         float inv_freq = powf(rope_theta, -2.0f * static_cast<float>(i) / static_cast<float>(rope_dim));
         float angle = static_cast<float>(pos) * inv_freq;
@@ -586,9 +958,8 @@ __global__ void glm_loop_indexer_topk_kernel(
 }
 
 /**
- * Single-bank or dual-bank unified-softmax MLA attention kernel.
- * When `window_kv != nullptr`, attends both `prefix_kv[prefix_topk]` and
- * `window_kv[max(0, pos - swa_window + 1) .. pos]` inside one unified online softmax.
+ * Warp-parallel zero-barrier single-bank or dual-bank unified-softmax MLA attention kernel.
+ * Eight warps attend disjoint keys in parallel in registers and merge once at the end.
  */
 __global__ void glm_loop_mla_attn_kernel(
     const __nv_bfloat16* __restrict__ q_mla,
@@ -603,94 +974,133 @@ __global__ void glm_loop_mla_attn_kernel(
     int K_prefix,
     int swa_window,
     int start_pos,
+    const int32_t* __restrict__ d_pos,
     float softmax_scale) {
     int th = blockIdx.x;
     int t = th / local_heads;
     if (t >= T) return;
 
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
     const int qk_dim = kv_lora_rank + rope_dim;
-    const int pos = start_pos + t;
-    const __nv_bfloat16* qh = q_mla + static_cast<size_t>(th) * qk_dim;
-    const int32_t* topk_row = prefix_topk + static_cast<size_t>(t) * K_prefix;
-    __nv_bfloat16* dst = out_lat + static_cast<size_t>(th) * kv_lora_rank;
+    const int pos = (d_pos != nullptr ? d_pos[0] : start_pos) + t;
+    const __nv_bfloat162* qh2 = reinterpret_cast<const __nv_bfloat162*>(q_mla + static_cast<size_t>(th) * qk_dim);
+    __nv_bfloat162* dst2 = reinterpret_cast<__nv_bfloat162*>(out_lat + static_cast<size_t>(th) * kv_lora_rank);
 
-    __shared__ float s_q[640];
-    __shared__ float s_out[512];
-    __shared__ float s_dot_buf[32];
-    __shared__ float s_m;
-    __shared__ float s_l;
-    __shared__ float s_scale_old;
-    __shared__ float s_w_new;
+    const int half_lat = kv_lora_rank >> 1;
+    const int half_rope = rope_dim >> 1;
 
-    for (int d = threadIdx.x; d < qk_dim; d += blockDim.x) {
-        s_q[d] = __bfloat162float(qh[d]);
+    float2 q_lat[8];
+    float2 out_acc[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        int idx2 = lane + j * 32;
+        q_lat[j] = (idx2 < half_lat) ? __bfloat1622float2(qh2[idx2]) : make_float2(0.0f, 0.0f);
+        out_acc[j] = make_float2(0.0f, 0.0f);
     }
-    for (int d = threadIdx.x; d < kv_lora_rank; d += blockDim.x) {
-        s_out[d] = 0.0f;
-    }
-    if (threadIdx.x == 0) {
-        s_m = -INFINITY;
-        s_l = 0.0f;
-    }
-    __syncthreads();
+    float2 q_rope = (lane < half_rope) ? __bfloat1622float2(qh2[half_lat + lane]) : make_float2(0.0f, 0.0f);
 
-    int lane = threadIdx.x & 31;
-    int warp = threadIdx.x >> 5;
-    int nwarps = (blockDim.x + 31) >> 5;
+    float m_val = -INFINITY;
+    float l_val = 0.0f;
 
     auto attend_one = [&](const __nv_bfloat16* kv_row) {
+        const __nv_bfloat162* kv2 = reinterpret_cast<const __nv_bfloat162*>(kv_row);
+        float2 k_lat[8];
         float partial = 0.0f;
-        for (int d = threadIdx.x; d < qk_dim; d += blockDim.x) {
-            partial += s_q[d] * __bfloat162float(kv_row[d]);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int idx2 = lane + j * 32;
+            k_lat[j] = (idx2 < half_lat) ? __bfloat1622float2(kv2[idx2]) : make_float2(0.0f, 0.0f);
+            partial += q_lat[j].x * k_lat[j].x + q_lat[j].y * k_lat[j].y;
+        }
+        if (lane < half_rope) {
+            float2 k_rope = __bfloat1622float2(kv2[half_lat + lane]);
+            partial += q_rope.x * k_rope.x + q_rope.y * k_rope.y;
         }
         for (int mask = 16; mask > 0; mask >>= 1) {
             partial += __shfl_xor_sync(0xFFFFFFFFu, partial, mask);
         }
-        if (lane == 0) s_dot_buf[warp] = partial;
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            float dot = 0.0f;
-            for (int w = 0; w < nwarps; ++w) dot += s_dot_buf[w];
-            float score = dot * softmax_scale;
-            if (score > s_m) {
-                float rescale = isfinite(s_m) ? expf(s_m - score) : 0.0f;
-                s_scale_old = rescale;
-                s_w_new = 1.0f;
-                s_l = s_l * rescale + 1.0f;
-                s_m = score;
-            } else {
-                float w = expf(score - s_m);
-                s_scale_old = 1.0f;
-                s_w_new = w;
-                s_l += w;
+        float score = partial * softmax_scale;
+        if (score > m_val) {
+            float rescale = isfinite(m_val) ? expf(m_val - score) : 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                out_acc[j].x = out_acc[j].x * rescale + k_lat[j].x;
+                out_acc[j].y = out_acc[j].y * rescale + k_lat[j].y;
             }
+            l_val = l_val * rescale + 1.0f;
+            m_val = score;
+        } else {
+            float w = expf(score - m_val);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                out_acc[j].x += w * k_lat[j].x;
+                out_acc[j].y += w * k_lat[j].y;
+            }
+            l_val += w;
         }
-        __syncthreads();
-        float old_sc = s_scale_old;
-        float new_w = s_w_new;
-        for (int d = threadIdx.x; d < kv_lora_rank; d += blockDim.x) {
-            s_out[d] = s_out[d] * old_sc + new_w * __bfloat162float(kv_row[d]);
-        }
-        __syncthreads();
     };
 
-    for (int m = 0; m < K_prefix; ++m) {
-        int idx = topk_row[m];
-        if (idx < 0 || idx > pos) continue;
-        attend_one(prefix_kv + static_cast<size_t>(idx) * qk_dim);
+    if (pos + 1 <= K_prefix) {
+        for (int idx = warp; idx <= pos; idx += 8) {
+            attend_one(prefix_kv + static_cast<size_t>(idx) * qk_dim);
+        }
+    } else {
+        const int32_t* topk_row = prefix_topk + static_cast<size_t>(t) * K_prefix;
+        for (int m = warp; m < K_prefix; m += 8) {
+            int idx = topk_row[m];
+            if (idx < 0 || idx > pos) continue;
+            attend_one(prefix_kv + static_cast<size_t>(idx) * qk_dim);
+        }
     }
 
     if (window_kv != nullptr && swa_window > 0) {
         int win_start = pos - swa_window + 1;
         if (win_start < 0) win_start = 0;
-        for (int idx = win_start; idx <= pos; ++idx) {
+        for (int idx = win_start + warp; idx <= pos; idx += 8) {
             attend_one(window_kv + static_cast<size_t>(idx) * qk_dim);
         }
     }
 
-    float inv_l = (s_l > 0.0f) ? (1.0f / s_l) : 0.0f;
-    for (int d = threadIdx.x; d < kv_lora_rank; d += blockDim.x) {
-        dst[d] = __float2bfloat16(s_out[d] * inv_l);
+    __shared__ float s_m[8];
+    __shared__ float s_l[8];
+    __shared__ float s_out[8][512];
+
+    if (lane == 0) {
+        s_m[warp] = m_val;
+        s_l[warp] = l_val;
+    }
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        int idx2 = lane + j * 32;
+        if (idx2 < half_lat) {
+            s_out[warp][idx2 * 2] = out_acc[j].x;
+            s_out[warp][idx2 * 2 + 1] = out_acc[j].y;
+        }
+    }
+    __syncthreads();
+
+    if (tid < half_lat) {
+        float global_m = -INFINITY;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (s_l[w] > 0.0f && s_m[w] > global_m) global_m = s_m[w];
+        }
+        float global_l = 0.0f;
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (s_l[w] > 0.0f) {
+                float sc = expf(s_m[w] - global_m);
+                global_l += s_l[w] * sc;
+                acc0 += s_out[w][tid * 2] * sc;
+                acc1 += s_out[w][tid * 2 + 1] * sc;
+            }
+        }
+        float inv_l = (global_l > 0.0f) ? (1.0f / global_l) : 0.0f;
+        dst2[tid] = __floats2bfloat162_rn(acc0 * inv_l, acc1 * inv_l);
     }
 }
 
@@ -758,6 +1168,17 @@ __global__ void glm_loop_moe_accum_row_kernel(
     accum_row[d] += weight * __bfloat162float(exp_out[d]);
 }
 
+/** Adds two FP32 buffers `a` and `b` and writes BF16 result into `dst`. */
+__global__ void glm_loop_add_two_f32_to_bf16_kernel(
+    const float* __restrict__ a,
+    const float* __restrict__ b,
+    __nv_bfloat16* __restrict__ dst,
+    size_t n) {
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    dst[i] = __float2bfloat16(a[i] + b[i]);
+}
+
 /** Adds FP32 routed-expert accumulator to BF16 shared-expert output in place. */
 __global__ void glm_loop_add_f32_to_bf16_kernel(
     __nv_bfloat16* __restrict__ dst_bf16,
@@ -817,6 +1238,11 @@ __global__ void glm_loop_argmax_f32_kernel(
 }
 
 GlmLoopModel::~GlmLoopModel() {
+    for (cudaGraphExec_t ge : decode_graphs) {
+        if (ge != nullptr) cudaGraphExecDestroy(ge);
+    }
+    decode_graphs.clear();
+    decode_graph_warmed.clear();
     if (cublas != nullptr) {
         cublasDestroy(cublas);
         cublas = nullptr;
@@ -892,11 +1318,15 @@ void GlmLoopModel::allocate_runtime_buffers() {
     d_argmax = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t)));
 
     const int max_k = std::max({H, cfg.intermediate_size, local_heads * cfg.v_head_dim, cfg.q_lora_rank});
-    const int max_n = std::max({H, cfg.intermediate_size, local_heads * qk_dim, vocab_count_loc});
+    const int max_n = std::max({H, cfg.intermediate_size, local_heads * qk_dim, cfg.index_n_heads * cfg.index_head_dim, 640});
+    const size_t y_scratch_elems = std::max<size_t>(static_cast<size_t>(T) * max_n, static_cast<size_t>(vocab_count_loc));
     d_exl3_xh = reinterpret_cast<float*>(gpu_alloc(static_cast<size_t>(T) * max_k * sizeof(float)));
-    d_exl3_y_f32 = reinterpret_cast<float*>(gpu_alloc(static_cast<size_t>(T) * max_n * sizeof(float)));
+    d_exl3_y_f32 = reinterpret_cast<float*>(gpu_alloc(y_scratch_elems * sizeof(float)));
+    const size_t moe_slots = static_cast<size_t>(T) * (cfg.num_experts_per_tok + 1);
+    d_exl3_moe_xh = reinterpret_cast<float*>(gpu_alloc(moe_slots * H * sizeof(float)));
+    d_exl3_moe_act = reinterpret_cast<float*>(gpu_alloc(moe_slots * cfg.moe_intermediate_size * sizeof(float)));
     d_fitq_x_rot = reinterpret_cast<float*>(gpu_alloc(static_cast<size_t>(T) * max_k * sizeof(float)));
-    d_fitq_y_tilde = reinterpret_cast<float*>(gpu_alloc(static_cast<size_t>(T) * max_n * sizeof(float)));
+    d_fitq_y_tilde = reinterpret_cast<float*>(gpu_alloc(y_scratch_elems * sizeof(float)));
 
     if (tp_size > 1) {
         tp_buf_elems = static_cast<size_t>(T) * H;
@@ -904,6 +1334,8 @@ void GlmLoopModel::allocate_runtime_buffers() {
     }
 
     slots.resize(static_cast<size_t>(max_slots));
+    decode_graphs.assign(static_cast<size_t>(max_slots), nullptr);
+    decode_graph_warmed.assign(static_cast<size_t>(max_slots), false);
     const size_t kv_bytes = static_cast<size_t>(max_seq_len) * mla_dim * sizeof(__nv_bfloat16);
     const size_t idx_bytes = static_cast<size_t>(max_seq_len) * cfg.index_head_dim * sizeof(__nv_bfloat16);
     for (int s = 0; s < max_slots; ++s) {
@@ -946,6 +1378,12 @@ __nv_bfloat16* GlmLoopModel::upload_st_bf16(
         std::vector<uint16_t> full(total_elems);
         st.read_into(resolved, full.data(), full.size() * sizeof(uint16_t));
         std::memcpy(host_bf16.data(), full.data() + r0 * cols, out_elems * sizeof(uint16_t));
+    } else if (meta.dtype == "F16") {
+        std::vector<uint16_t> full(total_elems);
+        st.read_into(resolved, full.data(), full.size() * sizeof(uint16_t));
+        for (size_t i = 0; i < out_elems; ++i) {
+            host_bf16[i] = fitq2::f32_to_bf16_rn(fitq2::f16_to_f32(full[r0 * cols + i]));
+        }
     } else if (meta.dtype == "F32") {
         std::vector<float> full(total_elems);
         st.read_into(resolved, full.data(), full.size() * sizeof(float));
@@ -987,6 +1425,12 @@ float* GlmLoopModel::upload_st_f32(
         for (size_t i = 0; i < rc; ++i) {
             host_f32[i] = fitq2::bf16_to_f32(full[r0 + i]);
         }
+    } else if (meta.dtype == "F16") {
+        std::vector<uint16_t> full(total_elems);
+        st.read_into(resolved, full.data(), full.size() * sizeof(uint16_t));
+        for (size_t i = 0; i < rc; ++i) {
+            host_f32[i] = fitq2::f16_to_f32(full[r0 + i]);
+        }
     } else {
         throw std::runtime_error("GlmLoop unsupported F32 dtype " + meta.dtype + " for " + resolved);
     }
@@ -1021,7 +1465,11 @@ GlmLoopLinearWeight GlmLoopModel::upload_st_linear(
         const int tiles_n = static_cast<int>(tm.shape[1]);
         const int tile_u16 = static_cast<int>(tm.shape[2]);
         const uint32_t bits = exl3_bits_x2_from_trellis_dim2(tile_u16, trellis_name);
+        const int actual_cols = tiles_k * 16;
+        const int actual_rows = tiles_n * 16;
+        const int padded_local_rows = glm_loop_resolve_exl3_padded_rows(total_rows, actual_rows, row_start, local_rows);
         w.exl3_bits = bits;
+        w.exl3_padded_rows = padded_local_rows;
 
         const size_t full_trellis_bytes = static_cast<size_t>(tiles_k) * tiles_n * tile_u16 * sizeof(uint16_t);
         std::vector<uint8_t> full_trellis(full_trellis_bytes);
@@ -1030,7 +1478,7 @@ GlmLoopLinearWeight GlmLoopModel::upload_st_linear(
         const int tk0 = col_start / 16;
         const int tk_cnt = local_cols / 16;
         const int tn0 = row_start / 16;
-        const int tn_cnt = local_rows / 16;
+        const int tn_cnt = padded_local_rows / 16;
         const size_t tile_bytes = static_cast<size_t>(tile_u16) * sizeof(uint16_t);
         std::vector<uint8_t> sliced(static_cast<size_t>(tk_cnt) * tn_cnt * tile_bytes);
         for (int tk = 0; tk < tk_cnt; ++tk) {
@@ -1038,19 +1486,23 @@ GlmLoopLinearWeight GlmLoopModel::upload_st_linear(
             const size_t dst_off = static_cast<size_t>(tk) * tn_cnt * tile_bytes;
             std::memcpy(sliced.data() + dst_off, full_trellis.data() + src_off, static_cast<size_t>(tn_cnt) * tile_bytes);
         }
+        if ((tn_cnt % 8) == 0) {
+            exl3_repack_trellis_n_major(sliced, static_cast<uint32_t>(tk_cnt), static_cast<uint32_t>(tn_cnt), bits);
+            w.exl3_n_major = true;
+        }
 
         w.exl3_trellis = reinterpret_cast<uint8_t*>(gpu_alloc(sliced.size()));
         gl_cuda_check(cudaMemcpy(w.exl3_trellis, sliced.data(), sliced.size(), cudaMemcpyHostToDevice), "exl3_trellis");
 
-        std::vector<uint16_t> suh_full(static_cast<size_t>(total_cols));
+        std::vector<uint16_t> suh_full(static_cast<size_t>(actual_cols));
         st.read_into(suh_name, suh_full.data(), suh_full.size() * sizeof(uint16_t));
         w.exl3_suh = reinterpret_cast<uint16_t*>(gpu_alloc(static_cast<size_t>(local_cols) * sizeof(uint16_t)));
         gl_cuda_check(cudaMemcpy(w.exl3_suh, suh_full.data() + col_start, static_cast<size_t>(local_cols) * sizeof(uint16_t), cudaMemcpyHostToDevice), "exl3_suh");
 
-        std::vector<uint16_t> svh_full(static_cast<size_t>(total_rows));
+        std::vector<uint16_t> svh_full(static_cast<size_t>(actual_rows));
         st.read_into(svh_name, svh_full.data(), svh_full.size() * sizeof(uint16_t));
-        w.exl3_svh = reinterpret_cast<uint16_t*>(gpu_alloc(static_cast<size_t>(local_rows) * sizeof(uint16_t)));
-        gl_cuda_check(cudaMemcpy(w.exl3_svh, svh_full.data() + row_start, static_cast<size_t>(local_rows) * sizeof(uint16_t), cudaMemcpyHostToDevice), "exl3_svh");
+        w.exl3_svh = reinterpret_cast<uint16_t*>(gpu_alloc(static_cast<size_t>(padded_local_rows) * sizeof(uint16_t)));
+        gl_cuda_check(cudaMemcpy(w.exl3_svh, svh_full.data() + row_start, static_cast<size_t>(padded_local_rows) * sizeof(uint16_t), cudaMemcpyHostToDevice), "exl3_svh");
 
         is_exl3_model = true;
         return w;
@@ -1402,16 +1854,118 @@ void GlmLoopModel::load_from_safetensors(const std::string& model_path) {
             lw.shared_up_proj = upload_st_linear(st, sp + ".up_proj", cfg.moe_intermediate_size, cfg.hidden_size, s_start, s_local, 0, cfg.hidden_size);
             lw.shared_down_proj = upload_st_linear(st, sp + ".down_proj", cfg.hidden_size, cfg.moe_intermediate_size, 0, cfg.hidden_size, s_start, s_local);
 
-            lw.local_experts.resize(static_cast<size_t>(e_count));
-            for (int le = 0; le < e_count; ++le) {
-                const int ge = e_start + le;
-                const std::string ep = mp + ".experts." + std::to_string(ge);
-                lw.local_experts[static_cast<size_t>(le)].gate_proj = upload_st_linear(
-                    st, ep + ".gate_proj", cfg.moe_intermediate_size, cfg.hidden_size, 0, cfg.moe_intermediate_size, 0, cfg.hidden_size);
-                lw.local_experts[static_cast<size_t>(le)].up_proj = upload_st_linear(
-                    st, ep + ".up_proj", cfg.moe_intermediate_size, cfg.hidden_size, 0, cfg.moe_intermediate_size, 0, cfg.hidden_size);
-                lw.local_experts[static_cast<size_t>(le)].down_proj = upload_st_linear(
-                    st, ep + ".down_proj", cfg.hidden_size, cfg.moe_intermediate_size, 0, cfg.hidden_size, 0, cfg.moe_intermediate_size);
+            const std::string e0_gate_t = resolve_st_name(st, mp + ".experts." + std::to_string(e_start) + ".gate_proj.trellis");
+            const std::string e0_up_t = resolve_st_name(st, mp + ".experts." + std::to_string(e_start) + ".up_proj.trellis");
+            const std::string e0_down_t = resolve_st_name(st, mp + ".experts." + std::to_string(e_start) + ".down_proj.trellis");
+            bool can_pack_exl3 = (!e0_gate_t.empty() && !e0_up_t.empty() && !e0_down_t.empty());
+            uint32_t g_bits = 0u;
+            uint32_t u_bits = 0u;
+            uint32_t d_bits = 0u;
+            if (can_pack_exl3) {
+                g_bits = exl3_bits_x2_from_trellis_dim2(st.tensors().at(e0_gate_t).shape[2], e0_gate_t);
+                u_bits = exl3_bits_x2_from_trellis_dim2(st.tensors().at(e0_up_t).shape[2], e0_up_t);
+                d_bits = exl3_bits_x2_from_trellis_dim2(st.tensors().at(e0_down_t).shape[2], e0_down_t);
+                if (g_bits != u_bits) {
+                    can_pack_exl3 = false;
+                }
+            }
+            if (can_pack_exl3) {
+                for (int le = 1; le < e_count; ++le) {
+                    const int ge = e_start + le;
+                    const std::string ep = mp + ".experts." + std::to_string(ge);
+                    const std::string gt_k = resolve_st_name(st, ep + ".gate_proj.trellis");
+                    const std::string ut_k = resolve_st_name(st, ep + ".up_proj.trellis");
+                    const std::string dt_k = resolve_st_name(st, ep + ".down_proj.trellis");
+                    if (gt_k.empty() || ut_k.empty() || dt_k.empty() ||
+                        exl3_bits_x2_from_trellis_dim2(st.tensors().at(gt_k).shape[2], gt_k) != g_bits ||
+                        exl3_bits_x2_from_trellis_dim2(st.tensors().at(ut_k).shape[2], ut_k) != u_bits ||
+                        exl3_bits_x2_from_trellis_dim2(st.tensors().at(dt_k).shape[2], dt_k) != d_bits) {
+                        can_pack_exl3 = false;
+                        break;
+                    }
+                }
+            }
+            if (can_pack_exl3) {
+                const size_t g_stride = exl3_matrix_trellis_bytes(
+                    static_cast<uint32_t>(cfg.moe_intermediate_size), static_cast<uint32_t>(cfg.hidden_size), g_bits);
+                const size_t u_stride = exl3_matrix_trellis_bytes(
+                    static_cast<uint32_t>(cfg.moe_intermediate_size), static_cast<uint32_t>(cfg.hidden_size), u_bits);
+                const size_t d_stride = exl3_matrix_trellis_bytes(
+                    static_cast<uint32_t>(cfg.hidden_size), static_cast<uint32_t>(cfg.moe_intermediate_size), d_bits);
+
+                std::vector<uint8_t> h_gt(static_cast<size_t>(e_count) * g_stride);
+                std::vector<uint16_t> h_gsuh(static_cast<size_t>(e_count) * cfg.hidden_size);
+                std::vector<uint16_t> h_gsvh(static_cast<size_t>(e_count) * cfg.moe_intermediate_size);
+                std::vector<uint8_t> h_ut(static_cast<size_t>(e_count) * u_stride);
+                std::vector<uint16_t> h_usuh(static_cast<size_t>(e_count) * cfg.hidden_size);
+                std::vector<uint16_t> h_usvh(static_cast<size_t>(e_count) * cfg.moe_intermediate_size);
+                std::vector<uint8_t> h_dt(static_cast<size_t>(e_count) * d_stride);
+                std::vector<uint16_t> h_dsuh(static_cast<size_t>(e_count) * cfg.moe_intermediate_size);
+                std::vector<uint16_t> h_dsvh(static_cast<size_t>(e_count) * cfg.hidden_size);
+
+                for (int le = 0; le < e_count; ++le) {
+                    const int ge = e_start + le;
+                    const std::string ep = mp + ".experts." + std::to_string(ge);
+                    const std::string gt_k = resolve_st_name(st, ep + ".gate_proj.trellis");
+                    const std::string gsu_k = resolve_st_name(st, ep + ".gate_proj.suh");
+                    const std::string gsv_k = resolve_st_name(st, ep + ".gate_proj.svh");
+                    const std::string ut_k = resolve_st_name(st, ep + ".up_proj.trellis");
+                    const std::string usu_k = resolve_st_name(st, ep + ".up_proj.suh");
+                    const std::string usv_k = resolve_st_name(st, ep + ".up_proj.svh");
+                    const std::string dt_k = resolve_st_name(st, ep + ".down_proj.trellis");
+                    const std::string dsu_k = resolve_st_name(st, ep + ".down_proj.suh");
+                    const std::string dsv_k = resolve_st_name(st, ep + ".down_proj.svh");
+                    st.read_into(gt_k, h_gt.data() + static_cast<size_t>(le) * g_stride, g_stride);
+                    st.read_into(gsu_k, h_gsuh.data() + static_cast<size_t>(le) * cfg.hidden_size, static_cast<size_t>(cfg.hidden_size) * sizeof(uint16_t));
+                    st.read_into(gsv_k, h_gsvh.data() + static_cast<size_t>(le) * cfg.moe_intermediate_size, static_cast<size_t>(cfg.moe_intermediate_size) * sizeof(uint16_t));
+                    st.read_into(ut_k, h_ut.data() + static_cast<size_t>(le) * u_stride, u_stride);
+                    st.read_into(usu_k, h_usuh.data() + static_cast<size_t>(le) * cfg.hidden_size, static_cast<size_t>(cfg.hidden_size) * sizeof(uint16_t));
+                    st.read_into(usv_k, h_usvh.data() + static_cast<size_t>(le) * cfg.moe_intermediate_size, static_cast<size_t>(cfg.moe_intermediate_size) * sizeof(uint16_t));
+                    st.read_into(dt_k, h_dt.data() + static_cast<size_t>(le) * d_stride, d_stride);
+                    st.read_into(dsu_k, h_dsuh.data() + static_cast<size_t>(le) * cfg.moe_intermediate_size, static_cast<size_t>(cfg.moe_intermediate_size) * sizeof(uint16_t));
+                    st.read_into(dsv_k, h_dsvh.data() + static_cast<size_t>(le) * cfg.hidden_size, static_cast<size_t>(cfg.hidden_size) * sizeof(uint16_t));
+                }
+
+                lw.has_packed_exl3_experts = true;
+                lw.exl3_exp_gate_bits = g_bits;
+                lw.exl3_exp_gate_stride = static_cast<uint32_t>(g_stride);
+                lw.exl3_exp_up_bits = u_bits;
+                lw.exl3_exp_up_stride = static_cast<uint32_t>(u_stride);
+                lw.exl3_exp_down_bits = d_bits;
+                lw.exl3_exp_down_stride = static_cast<uint32_t>(d_stride);
+
+                lw.exl3_exp_gate_trellis = reinterpret_cast<uint8_t*>(gpu_alloc(h_gt.size()));
+                lw.exl3_exp_gate_suh = reinterpret_cast<uint16_t*>(gpu_alloc(h_gsuh.size() * sizeof(uint16_t)));
+                lw.exl3_exp_gate_svh = reinterpret_cast<uint16_t*>(gpu_alloc(h_gsvh.size() * sizeof(uint16_t)));
+                lw.exl3_exp_up_trellis = reinterpret_cast<uint8_t*>(gpu_alloc(h_ut.size()));
+                lw.exl3_exp_up_suh = reinterpret_cast<uint16_t*>(gpu_alloc(h_usuh.size() * sizeof(uint16_t)));
+                lw.exl3_exp_up_svh = reinterpret_cast<uint16_t*>(gpu_alloc(h_usvh.size() * sizeof(uint16_t)));
+                lw.exl3_exp_down_trellis = reinterpret_cast<uint8_t*>(gpu_alloc(h_dt.size()));
+                lw.exl3_exp_down_suh = reinterpret_cast<uint16_t*>(gpu_alloc(h_dsuh.size() * sizeof(uint16_t)));
+                lw.exl3_exp_down_svh = reinterpret_cast<uint16_t*>(gpu_alloc(h_dsvh.size() * sizeof(uint16_t)));
+
+                gl_cuda_check(cudaMemcpy(lw.exl3_exp_gate_trellis, h_gt.data(), h_gt.size(), cudaMemcpyHostToDevice), "exp_gt");
+                gl_cuda_check(cudaMemcpy(lw.exl3_exp_gate_suh, h_gsuh.data(), h_gsuh.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "exp_gsuh");
+                gl_cuda_check(cudaMemcpy(lw.exl3_exp_gate_svh, h_gsvh.data(), h_gsvh.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "exp_gsvh");
+                gl_cuda_check(cudaMemcpy(lw.exl3_exp_up_trellis, h_ut.data(), h_ut.size(), cudaMemcpyHostToDevice), "exp_ut");
+                gl_cuda_check(cudaMemcpy(lw.exl3_exp_up_suh, h_usuh.data(), h_usuh.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "exp_usuh");
+                gl_cuda_check(cudaMemcpy(lw.exl3_exp_up_svh, h_usvh.data(), h_usvh.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "exp_usvh");
+                gl_cuda_check(cudaMemcpy(lw.exl3_exp_down_trellis, h_dt.data(), h_dt.size(), cudaMemcpyHostToDevice), "exp_dt");
+                gl_cuda_check(cudaMemcpy(lw.exl3_exp_down_suh, h_dsuh.data(), h_dsuh.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "exp_dsuh");
+                gl_cuda_check(cudaMemcpy(lw.exl3_exp_down_svh, h_dsvh.data(), h_dsvh.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "exp_dsvh");
+                is_exl3_model = true;
+            } else {
+                lw.local_experts.resize(static_cast<size_t>(e_count));
+                for (int le = 0; le < e_count; ++le) {
+                    const int ge = e_start + le;
+                    const std::string ep = mp + ".experts." + std::to_string(ge);
+                    lw.local_experts[static_cast<size_t>(le)].gate_proj = upload_st_linear(
+                        st, ep + ".gate_proj", cfg.moe_intermediate_size, cfg.hidden_size, 0, cfg.moe_intermediate_size, 0, cfg.hidden_size);
+                    lw.local_experts[static_cast<size_t>(le)].up_proj = upload_st_linear(
+                        st, ep + ".up_proj", cfg.moe_intermediate_size, cfg.hidden_size, 0, cfg.moe_intermediate_size, 0, cfg.hidden_size);
+                    lw.local_experts[static_cast<size_t>(le)].down_proj = upload_st_linear(
+                        st, ep + ".down_proj", cfg.hidden_size, cfg.moe_intermediate_size, 0, cfg.hidden_size, 0, cfg.moe_intermediate_size);
+                }
             }
         }
     }
@@ -1690,6 +2244,27 @@ void GlmLoopModel::load(const std::string& model_path, int max_seq, int max_chun
         load_from_safetensors(model_path);
     }
 
+    all_moe_layers_graph_safe = true;
+    for (const auto& lw : layers) {
+        if (!lw.is_dense && !lw.has_packed_exl3_experts) {
+            all_moe_layers_graph_safe = false;
+            break;
+        }
+    }
+    if (is_exl3_model) {
+        const size_t max_slots_chunk = static_cast<size_t>(max_chunk) * cfg.num_experts_per_tok;
+        const size_t max_act = std::min<size_t>(max_slots_chunk, static_cast<size_t>(e_count));
+        const size_t max_tiles = (max_slots_chunk >> 6u) + max_act + 1u;
+        const size_t moe_meta_need =
+            1u + static_cast<size_t>(e_count) + (static_cast<size_t>(e_count) + 1u) +
+            max_slots_chunk + 1u + 2u * max_tiles;
+        cuda_exl3::preallocate_exl3_scratch(0u, moe_meta_need, stream);
+    }
+
+    if (tp_size > 1) {
+        (void)tp_comm.ctrl.allreduce_and_u8(1u, tp_rank);
+    }
+
     fprintf(stderr,
             "[glm_loop] Loaded GLM-5.4 (%s, TP=%d rank=%d, phys=%d eff=%d, heads=%d/%d, experts=%d/%d)\n",
             quant_format.c_str(), tp_size, tp_rank,
@@ -1733,24 +2308,42 @@ void GlmLoopModel::linear_proj(int T, const __nv_bfloat16* x, const GlmLoopLinea
         return;
     }
     if (W.is_exl3()) {
+        const int exl3_n = (W.exl3_padded_rows > 0) ? W.exl3_padded_rows : W.rows;
         if (T >= 32) {
             uint16_t* xh_f16 = reinterpret_cast<uint16_t*>(d_exl3_xh);
             cuda_exl3::launch_hadamard128_pre_bf16_to_f16(
                 reinterpret_cast<const uint16_t*>(x), W.exl3_suh, xh_f16,
                 static_cast<uint32_t>(T), static_cast<uint32_t>(W.cols), stream);
+            __nv_bfloat16* out_buf = (exl3_n == W.rows) ? y : reinterpret_cast<__nv_bfloat16*>(d_exl3_y_f32);
             cuda_exl3::launch_exl3_prefill_dense_f16_to_bf16(
-                xh_f16, W.exl3_trellis, W.exl3_svh, reinterpret_cast<uint16_t*>(y),
-                static_cast<uint32_t>(T), static_cast<uint32_t>(W.rows), static_cast<uint32_t>(W.cols),
+                xh_f16, W.exl3_trellis, W.exl3_svh, reinterpret_cast<uint16_t*>(out_buf),
+                static_cast<uint32_t>(T), static_cast<uint32_t>(exl3_n), static_cast<uint32_t>(W.cols),
                 W.exl3_bits, stream, false, W.exl3_n_major);
+            if (exl3_n != W.rows) {
+                const size_t n = static_cast<size_t>(T) * W.rows;
+                glm_loop_bf16_strided_copy_kernel<<<(n + 255u) / 256u, 256u, 0, stream>>>(
+                    out_buf, y, T, exl3_n, W.rows);
+            }
             return;
         }
         cuda_exl3::launch_exl3_gemv_from_bf16(
             reinterpret_cast<const uint16_t*>(x), W.exl3_trellis, W.exl3_suh, W.exl3_svh,
             d_exl3_xh, d_exl3_y_f32,
-            static_cast<uint32_t>(T), static_cast<uint32_t>(W.rows), static_cast<uint32_t>(W.cols),
+            static_cast<uint32_t>(T), static_cast<uint32_t>(exl3_n), static_cast<uint32_t>(W.cols),
             W.exl3_bits, stream, W.exl3_n_major);
         const size_t n = static_cast<size_t>(T) * W.rows;
-        glm_loop_f32_to_bf16_kernel<<<(n + 255u) / 256u, 256u, 0, stream>>>(d_exl3_y_f32, y, n);
+        if (exl3_n == W.rows) {
+            glm_loop_f32_to_bf16_kernel<<<(n + 255u) / 256u, 256u, 0, stream>>>(d_exl3_y_f32, y, n);
+        } else {
+            glm_loop_f32_to_bf16_strided_kernel<<<(n + 255u) / 256u, 256u, 0, stream>>>(
+                d_exl3_y_f32, y, T, exl3_n, W.rows);
+        }
+        return;
+    }
+
+    if (T == 1 && (W.cols & 7) == 0) {
+        glm_loop_gemv_bf16_to_bf16_m1_kernel<<<(W.rows + 7) / 8, 256, 0, stream>>>(
+            x, W.bf16, y, W.rows, W.cols);
         return;
     }
 
@@ -1770,6 +2363,11 @@ void GlmLoopModel::linear_proj(int T, const __nv_bfloat16* x, const GlmLoopLinea
 }
 
 void GlmLoopModel::linear_bf16_to_f32(int T, const __nv_bfloat16* x, const __nv_bfloat16* W, float* y, int N, int K) {
+    if (T == 1 && (K & 7) == 0) {
+        glm_loop_gemv_bf16_to_f32_m1_kernel<<<(N + 7) / 8, 256, 0, stream>>>(x, W, y, N, K);
+        return;
+    }
+
     float alpha = 1.0f;
     float beta = 0.0f;
     gl_cublas_check(
@@ -1785,8 +2383,40 @@ void GlmLoopModel::linear_bf16_to_f32(int T, const __nv_bfloat16* x, const __nv_
         "linear_bf16_to_f32");
 }
 
+void GlmLoopModel::check_rdma_ok() const {
+#ifdef WARPGRID_USE_IBVERBS
+    if (tp_size > 1 && tp_comm.rdma.active()) {
+        if (tp_comm.rdma.faulted()) {
+            throw std::runtime_error("GlmLoop Direct ibverbs RDMA AllReduce transport fault");
+        }
+        uint32_t ab = 0u;
+        gl_cuda_check(cudaMemcpy(&ab, tp_comm.rdma.ctrl_abort_dev(), sizeof(uint32_t), cudaMemcpyDeviceToHost), "rdma_abort_chk");
+        if (ab != 0u) {
+            throw std::runtime_error("GlmLoop Direct ibverbs RDMA AllReduce aborted/timed out");
+        }
+    }
+#endif
+}
+
 void GlmLoopModel::allreduce_bf16(__nv_bfloat16* dev_buf, size_t count) {
     if (tp_size <= 1 || count == 0u) return;
+#ifdef WARPGRID_USE_IBVERBS
+    if (tp_comm.rdma.active() && count <= static_cast<size_t>(tp_comm.rdma.max_elems())) {
+        if (tp_comm.rdma.faulted()) {
+            throw std::runtime_error("GlmLoop Direct ibverbs RDMA AllReduce transport fault");
+        }
+        uint16_t* p = reinterpret_cast<uint16_t*>(dev_buf);
+        launch_nemochonk_rdma_send_bf16_signal(
+            p, tp_comm.rdma.send_dev(), static_cast<uint32_t>(count),
+            DsTpRdmaAllReduce::kSlotElems, DsTpRdmaAllReduce::kSlotMask,
+            tp_comm.rdma.seq_dev(), tp_comm.rdma.ctrl_elems_dev(), tp_comm.rdma.ctrl_doorbell_dev(), stream);
+        launch_nemochonk_rdma_wait_add_bf16(
+            tp_comm.rdma.send_dev(), tp_comm.rdma.recv_dev(), p, static_cast<uint32_t>(count),
+            DsTpRdmaAllReduce::kSlotElems, DsTpRdmaAllReduce::kSlotMask,
+            tp_comm.rdma.seq_dev(), tp_comm.rdma.ctrl_done_dev(), tp_comm.rdma.ctrl_abort_dev(), stream);
+        return;
+    }
+#endif
     tp_comm.allreduce_sum_bf16(reinterpret_cast<uint16_t*>(dev_buf), count, stream);
 }
 
@@ -1837,7 +2467,7 @@ void GlmLoopModel::lm_head_proj(int T, const __nv_bfloat16* x, float* y_local) {
     linear_bf16_to_f32(1, last_x, lm_head_w.bf16, y_local, vocab_count_loc, cfg.hidden_size);
 }
 
-void GlmLoopModel::run_forward_chunk(int T, int start_pos, int slot_id, bool need_full_logits) {
+void GlmLoopModel::run_forward_chunk(int T, int start_pos, int slot_id, bool need_full_logits, const int32_t* dev_pos) {
     auto& st = slots[static_cast<size_t>(slot_id)];
     const int H = cfg.hidden_size;
     const float attn_scale = cfg.attention_softmax_scale();
@@ -1881,38 +2511,90 @@ void GlmLoopModel::run_forward_chunk(int T, int start_pos, int slot_id, bool nee
 
         glm_loop_rmsnorm_bf16_kernel<<<T, 256, 0, stream>>>(d_h, lw.input_layernorm, d_norm, T, H, cfg.rms_norm_eps);
 
-        linear_proj(T, d_norm, lw.q_a_proj, d_q_a);
-        glm_loop_rmsnorm_bf16_kernel<<<T, 256, 0, stream>>>(d_q_a, lw.q_a_layernorm, d_q_a_norm, T, cfg.q_lora_rank, cfg.rms_norm_eps);
+        if (T == 1 && lw.q_a_proj.is_exl3()) {
+            const int qa_n = (lw.q_a_proj.exl3_padded_rows > 0) ? lw.q_a_proj.exl3_padded_rows : lw.q_a_proj.rows;
+            cuda_exl3::launch_exl3_gemv_from_bf16(
+                reinterpret_cast<const uint16_t*>(d_norm), lw.q_a_proj.exl3_trellis,
+                lw.q_a_proj.exl3_suh, lw.q_a_proj.exl3_svh, d_exl3_xh, d_exl3_y_f32,
+                1u, static_cast<uint32_t>(qa_n), static_cast<uint32_t>(H),
+                lw.q_a_proj.exl3_bits, stream, lw.q_a_proj.exl3_n_major);
+            glm_loop_rmsnorm_f32_to_bf16_kernel<<<1, 256, 0, stream>>>(
+                d_exl3_y_f32, lw.q_a_layernorm, d_q_a_norm, 1, cfg.q_lora_rank, cfg.rms_norm_eps);
+        } else {
+            linear_proj(T, d_norm, lw.q_a_proj, d_q_a);
+            glm_loop_rmsnorm_bf16_kernel<<<T, 256, 0, stream>>>(d_q_a, lw.q_a_layernorm, d_q_a_norm, T, cfg.q_lora_rank, cfg.rms_norm_eps);
+        }
         linear_proj(T, d_q_a_norm, lw.q_b_proj, d_q_b);
-        linear_proj(T, d_norm, lw.kv_a_proj_with_mqa, d_kv_a);
+        if (T == 1 && lw.kv_a_proj_with_mqa.is_exl3()) {
+            const int kva_n = (lw.kv_a_proj_with_mqa.exl3_padded_rows > 0)
+                                  ? lw.kv_a_proj_with_mqa.exl3_padded_rows
+                                  : lw.kv_a_proj_with_mqa.rows;
+            cuda_exl3::launch_exl3_gemv_from_bf16(
+                reinterpret_cast<const uint16_t*>(d_norm), lw.kv_a_proj_with_mqa.exl3_trellis,
+                lw.kv_a_proj_with_mqa.exl3_suh, lw.kv_a_proj_with_mqa.exl3_svh, d_exl3_xh, d_exl3_y_f32,
+                1u, static_cast<uint32_t>(kva_n), static_cast<uint32_t>(H),
+                lw.kv_a_proj_with_mqa.exl3_bits, stream, lw.kv_a_proj_with_mqa.exl3_n_major);
+            glm_loop_kv_norm_rope_cache_write_f32_kernel<<<1, 256, 0, stream>>>(
+                d_exl3_y_f32, lw.kv_a_layernorm, st.kv_cache[static_cast<size_t>(slot)],
+                1, kva_n, start_pos, dev_pos, cfg.kv_lora_rank, cfg.qk_rope_head_dim, cfg.rms_norm_eps, cfg.rope_theta);
+        } else {
+            linear_proj(T, d_norm, lw.kv_a_proj_with_mqa, d_kv_a);
+            glm_loop_kv_norm_rope_cache_write_kernel<<<T, 256, 0, stream>>>(
+                d_kv_a, lw.kv_a_layernorm, st.kv_cache[static_cast<size_t>(slot)],
+                T, start_pos, dev_pos, cfg.kv_lora_rank, cfg.qk_rope_head_dim, cfg.rms_norm_eps, cfg.rope_theta);
+        }
 
-        glm_loop_kv_norm_rope_cache_write_kernel<<<T, 256, 0, stream>>>(
-            d_kv_a, lw.kv_a_layernorm, st.kv_cache[static_cast<size_t>(slot)],
-            T, start_pos, cfg.kv_lora_rank, cfg.qk_rope_head_dim, cfg.rms_norm_eps, cfg.rope_theta);
+        const int qk_dim = cfg.qk_nope_head_dim + cfg.qk_rope_head_dim;
+        const int mla_dim = cfg.kv_lora_rank + cfg.qk_rope_head_dim;
+        const int kv_b_head_rows = cfg.qk_nope_head_dim + cfg.v_head_dim;
+        const long long kv_b_stride = static_cast<long long>(kv_b_head_rows) * cfg.kv_lora_rank;
+        const float gemm_alpha = 1.0f;
+        const float gemm_beta = 0.0f;
 
-        glm_loop_q_absorb_rope_kernel<<<T * local_heads, 256, 0, stream>>>(
-            d_q_b, lw.kv_b_proj, d_q_mla,
-            T, local_heads, cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, cfg.v_head_dim,
-            cfg.kv_lora_rank, start_pos, cfg.rope_theta);
+        if (T == 1) {
+            dim3 qgrid((cfg.kv_lora_rank + 127) / 128, local_heads);
+            glm_loop_q_absorb_rope_m1_kernel<<<qgrid, 128, 0, stream>>>(
+                d_q_b, lw.kv_b_proj, d_q_mla, local_heads,
+                cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, cfg.v_head_dim,
+                cfg.kv_lora_rank, start_pos, dev_pos, cfg.rope_theta);
+        } else {
+            gl_cublas_check(
+                cublasGemmStridedBatchedEx(
+                    cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                    cfg.kv_lora_rank, T, cfg.qk_nope_head_dim,
+                    &gemm_alpha,
+                    lw.kv_b_proj, CUDA_R_16BF, cfg.kv_lora_rank, kv_b_stride,
+                    d_q_b, CUDA_R_16BF, local_heads * qk_dim, qk_dim,
+                    &gemm_beta,
+                    d_q_mla, CUDA_R_16BF, local_heads * mla_dim, mla_dim,
+                    local_heads, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                "q_absorb_batched");
+            glm_loop_q_rope_only_kernel<<<T * local_heads, 32, 0, stream>>>(
+                d_q_b, d_q_mla, T, local_heads,
+                cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, cfg.kv_lora_rank,
+                start_pos, cfg.rope_theta);
+        }
 
         if (layout.is_full_indexer_slot(slot)) {
-            linear_proj(T, d_q_a_norm, lw.idx_wq_b, d_idx_q);
             linear_proj(T, d_norm, lw.idx_wk, d_idx_k);
-            linear_proj(T, d_norm, lw.idx_weights_proj, d_idx_w);
-
             glm_loop_indexer_k_norm_rope_cache_kernel<<<T, 128, 0, stream>>>(
                 d_idx_k, lw.idx_k_norm_w, lw.idx_k_norm_b, st.idx_k_cache[static_cast<size_t>(slot)],
-                T, start_pos, cfg.index_head_dim, cfg.qk_rope_head_dim, cfg.rms_norm_eps, cfg.rope_theta);
-            glm_loop_indexer_q_rope_kernel<<<T * cfg.index_n_heads, 64, 0, stream>>>(
-                d_idx_q, T, cfg.index_n_heads, cfg.index_head_dim, cfg.qk_rope_head_dim, start_pos, cfg.rope_theta);
+                T, start_pos, dev_pos, cfg.index_head_dim, cfg.qk_rope_head_dim, cfg.rms_norm_eps, cfg.rope_theta);
 
-            const int valid_total = start_pos + T;
-            dim3 sgrid((valid_total + 127) / 128, T);
-            glm_loop_indexer_scores_kernel<<<sgrid, 128, 0, stream>>>(
-                d_idx_q, st.idx_k_cache[static_cast<size_t>(slot)], d_idx_w, d_idx_scores,
-                T, start_pos, cfg.index_n_heads, cfg.index_head_dim, max_seq_len);
-            glm_loop_indexer_topk_kernel<<<T, 128, 0, stream>>>(
-                d_idx_scores, d_slot_topk[static_cast<size_t>(slot)], T, start_pos, cfg.index_topk, max_seq_len);
+            if (start_pos + T > cfg.index_topk) {
+                linear_proj(T, d_q_a_norm, lw.idx_wq_b, d_idx_q);
+                linear_proj(T, d_norm, lw.idx_weights_proj, d_idx_w);
+                glm_loop_indexer_q_rope_kernel<<<T * cfg.index_n_heads, 64, 0, stream>>>(
+                    d_idx_q, T, cfg.index_n_heads, cfg.index_head_dim, cfg.qk_rope_head_dim, start_pos, cfg.rope_theta);
+
+                const int valid_total = start_pos + T;
+                dim3 sgrid((valid_total + 127) / 128, T);
+                glm_loop_indexer_scores_kernel<<<sgrid, 128, 0, stream>>>(
+                    d_idx_q, st.idx_k_cache[static_cast<size_t>(slot)], d_idx_w, d_idx_scores,
+                    T, start_pos, cfg.index_n_heads, cfg.index_head_dim, max_seq_len);
+                glm_loop_indexer_topk_kernel<<<T, 128, 0, stream>>>(
+                    d_idx_scores, d_slot_topk[static_cast<size_t>(slot)], T, start_pos, cfg.index_topk, max_seq_len);
+            }
         }
 
         const int topk_src = layout.topk_source_slot[static_cast<size_t>(slot)];
@@ -1924,18 +2606,59 @@ void GlmLoopModel::run_forward_chunk(int T, int start_pos, int slot_id, bool nee
         glm_loop_mla_attn_kernel<<<T * local_heads, 256, 0, stream>>>(
             d_q_mla, prefix_kv, d_slot_topk[static_cast<size_t>(topk_src)], window_kv, d_attn_lat,
             T, local_heads, cfg.kv_lora_rank, cfg.qk_rope_head_dim,
-            cfg.index_topk, is_later ? cfg.loop_swa_window : 0, start_pos, attn_scale);
+            cfg.index_topk, is_later ? cfg.loop_swa_window : 0, start_pos, dev_pos, attn_scale);
 
-        glm_loop_v_project_kernel<<<T * local_heads, 256, 0, stream>>>(
-            d_attn_lat, lw.kv_b_proj, d_attn_v,
-            T, local_heads, cfg.qk_nope_head_dim, cfg.v_head_dim, cfg.kv_lora_rank);
-
-        linear_proj(T, d_attn_v, lw.o_proj, d_attn_out);
-        allreduce_bf16(d_attn_out, static_cast<size_t>(T) * H);
+        if (T == 1 && (cfg.kv_lora_rank & 7) == 0) {
+            const int v_rows = local_heads * cfg.v_head_dim;
+            glm_loop_v_project_m1_kernel<<<(v_rows + 7) / 8, 256, 0, stream>>>(
+                d_attn_lat, lw.kv_b_proj, d_attn_v, local_heads,
+                cfg.qk_nope_head_dim, cfg.v_head_dim, cfg.kv_lora_rank);
+        } else {
+            gl_cublas_check(
+                cublasGemmStridedBatchedEx(
+                    cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                    cfg.v_head_dim, T, cfg.kv_lora_rank,
+                    &gemm_alpha,
+                    lw.kv_b_proj + static_cast<size_t>(cfg.qk_nope_head_dim) * cfg.kv_lora_rank,
+                    CUDA_R_16BF, cfg.kv_lora_rank, kv_b_stride,
+                    d_attn_lat, CUDA_R_16BF, local_heads * cfg.kv_lora_rank, cfg.kv_lora_rank,
+                    &gemm_beta,
+                    d_attn_v, CUDA_R_16BF, local_heads * cfg.v_head_dim, cfg.v_head_dim,
+                    local_heads, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                "v_project_batched");
+        }
 
         const size_t n_th = static_cast<size_t>(T) * H;
-        glm_loop_add_inplace_bf16_kernel<<<(n_th + 255u) / 256u, 256u, 0, stream>>>(d_h, d_attn_out, n_th);
-        glm_loop_rmsnorm_bf16_kernel<<<T, 256, 0, stream>>>(d_h, lw.post_attention_layernorm, d_norm, T, H, cfg.rms_norm_eps);
+        bool o_proj_rdma_fused = false;
+#ifdef WARPGRID_USE_IBVERBS
+        if (T == 1 && tp_size > 1 && tp_comm.rdma.active() &&
+            lw.o_proj.is_exl3() && n_th <= static_cast<size_t>(tp_comm.rdma.max_elems())) {
+            if (tp_comm.rdma.faulted()) {
+                throw std::runtime_error("GlmLoop Direct ibverbs RDMA AllReduce transport fault");
+            }
+            cuda_exl3::launch_exl3_gemv_from_bf16(
+                reinterpret_cast<const uint16_t*>(d_attn_v), lw.o_proj.exl3_trellis,
+                lw.o_proj.exl3_suh, lw.o_proj.exl3_svh, d_exl3_xh, d_exl3_y_f32,
+                1u, static_cast<uint32_t>(H), static_cast<uint32_t>(lw.o_proj.cols),
+                lw.o_proj.exl3_bits, stream, lw.o_proj.exl3_n_major);
+            glm_loop_rdma_send_f32_as_bf16_signal_kernel<<<1, 256, 0, stream>>>(
+                d_exl3_y_f32, nullptr, tp_comm.rdma.send_dev(), static_cast<uint32_t>(H),
+                DsTpRdmaAllReduce::kSlotElems, DsTpRdmaAllReduce::kSlotMask,
+                tp_comm.rdma.seq_dev(), tp_comm.rdma.ctrl_elems_dev(), tp_comm.rdma.ctrl_doorbell_dev());
+            launch_nemochonk_rdma_wait_add_bf16(
+                tp_comm.rdma.send_dev(), tp_comm.rdma.recv_dev(), reinterpret_cast<uint16_t*>(d_attn_out),
+                static_cast<uint32_t>(H), DsTpRdmaAllReduce::kSlotElems, DsTpRdmaAllReduce::kSlotMask,
+                tp_comm.rdma.seq_dev(), tp_comm.rdma.ctrl_done_dev(), tp_comm.rdma.ctrl_abort_dev(), stream);
+            o_proj_rdma_fused = true;
+        }
+#endif
+        if (!o_proj_rdma_fused) {
+            linear_proj(T, d_attn_v, lw.o_proj, d_attn_out);
+            allreduce_bf16(d_attn_out, n_th);
+        }
+
+        glm_loop_residual_add_rmsnorm_bf16_kernel<<<T, 256, 0, stream>>>(
+            d_h, d_attn_out, lw.post_attention_layernorm, d_norm, T, H, cfg.rms_norm_eps);
 
         if (lw.is_dense) {
             const int inter_local = cfg.intermediate_size / tp_size;
@@ -1948,11 +2671,73 @@ void GlmLoopModel::run_forward_chunk(int T, int start_pos, int slot_id, bool nee
             glm_loop_add_inplace_bf16_kernel<<<(n_th + 255u) / 256u, 256u, 0, stream>>>(d_h, d_mlp_out, n_th);
         } else {
             const int s_local = cfg.moe_intermediate_size / tp_size;
-            linear_proj(T, d_norm, lw.shared_gate_proj, d_mlp_gate);
-            linear_proj(T, d_norm, lw.shared_up_proj, d_mlp_up);
-            const size_t n_ts = static_cast<size_t>(T) * s_local;
-            glm_loop_swiglu_bf16_kernel<<<(n_ts + 255u) / 256u, 256u, 0, stream>>>(d_mlp_gate, d_mlp_up, d_mlp_act, n_ts);
-            linear_proj(T, d_mlp_act, lw.shared_down_proj, d_mlp_out);
+            const bool fused_exl3_shexp =
+                (T < 32) && lw.has_packed_exl3_experts &&
+                lw.shared_gate_proj.is_exl3() && lw.shared_up_proj.is_exl3() && lw.shared_down_proj.is_exl3() &&
+                (lw.shared_gate_proj.exl3_n_major == lw.shared_up_proj.exl3_n_major);
+            if (fused_exl3_shexp && T >= 2) {
+                uint16_t* xh_g = reinterpret_cast<uint16_t*>(d_exl3_xh);
+                uint16_t* xh_u = xh_g + static_cast<size_t>(T) * H;
+                cuda_exl3::launch_hadamard128_pre_bf16_to_f16(
+                    reinterpret_cast<const uint16_t*>(d_norm), lw.shared_gate_proj.exl3_suh, xh_g,
+                    static_cast<uint32_t>(T), static_cast<uint32_t>(H), stream);
+                cuda_exl3::launch_hadamard128_pre_bf16_to_f16(
+                    reinterpret_cast<const uint16_t*>(d_norm), lw.shared_up_proj.exl3_suh, xh_u,
+                    static_cast<uint32_t>(T), static_cast<uint32_t>(H), stream);
+                bool shexp_is_xh = false;
+                float* shexp_gate_tmp = d_exl3_y_f32;
+                float* shexp_up_tmp = d_exl3_y_f32 + static_cast<size_t>(T) * s_local;
+                cuda_exl3::launch_exl3_dense_gate_up_swiglu_from_xh_f16(
+                    xh_g, xh_u,
+                    lw.shared_gate_proj.exl3_trellis, lw.shared_gate_proj.exl3_svh, lw.shared_gate_proj.exl3_bits,
+                    lw.shared_up_proj.exl3_trellis, lw.shared_up_proj.exl3_svh, lw.shared_up_proj.exl3_bits,
+                    shexp_gate_tmp, shexp_up_tmp, reinterpret_cast<float*>(d_mlp_act),
+                    static_cast<uint32_t>(T), static_cast<uint32_t>(s_local), static_cast<uint32_t>(H),
+                    0.0f, stream, lw.shared_gate_proj.exl3_n_major,
+                    lw.shared_down_proj.exl3_suh, &shexp_is_xh);
+                if (shexp_is_xh) {
+                    cuda_exl3::launch_exl3_gemv_from_xh_f16(
+                        reinterpret_cast<const uint16_t*>(d_mlp_act),
+                        lw.shared_down_proj.exl3_trellis, lw.shared_down_proj.exl3_svh, d_exl3_y_f32,
+                        static_cast<uint32_t>(T), static_cast<uint32_t>(H), static_cast<uint32_t>(s_local),
+                        lw.shared_down_proj.exl3_bits, stream, lw.shared_down_proj.exl3_n_major);
+                } else {
+                    cuda_exl3::launch_exl3_gemv(
+                        reinterpret_cast<const float*>(d_mlp_act),
+                        lw.shared_down_proj.exl3_trellis, lw.shared_down_proj.exl3_suh, lw.shared_down_proj.exl3_svh,
+                        d_exl3_xh, d_exl3_y_f32,
+                        static_cast<uint32_t>(T), static_cast<uint32_t>(H), static_cast<uint32_t>(s_local),
+                        lw.shared_down_proj.exl3_bits, stream, lw.shared_down_proj.exl3_n_major);
+                }
+            } else if (fused_exl3_shexp && T == 1) {
+                cuda_exl3::launch_exl3_gemv_from_bf16(
+                    reinterpret_cast<const uint16_t*>(d_norm),
+                    lw.shared_gate_proj.exl3_trellis, lw.shared_gate_proj.exl3_suh, lw.shared_gate_proj.exl3_svh,
+                    d_exl3_xh, d_exl3_y_f32,
+                    1u, static_cast<uint32_t>(s_local), static_cast<uint32_t>(H),
+                    lw.shared_gate_proj.exl3_bits, stream, lw.shared_gate_proj.exl3_n_major);
+                cuda_exl3::launch_exl3_gemv_from_bf16(
+                    reinterpret_cast<const uint16_t*>(d_norm),
+                    lw.shared_up_proj.exl3_trellis, lw.shared_up_proj.exl3_suh, lw.shared_up_proj.exl3_svh,
+                    d_exl3_xh, d_exl3_y_f32 + s_local,
+                    1u, static_cast<uint32_t>(s_local), static_cast<uint32_t>(H),
+                    lw.shared_up_proj.exl3_bits, stream, lw.shared_up_proj.exl3_n_major);
+                const size_t n_ts = static_cast<size_t>(s_local);
+                glm_loop_swiglu_f32_to_bf16_kernel<<<(n_ts + 255u) / 256u, 256u, 0, stream>>>(
+                    d_exl3_y_f32, d_exl3_y_f32 + s_local, d_mlp_act, n_ts);
+                cuda_exl3::launch_exl3_gemv_from_bf16(
+                    reinterpret_cast<const uint16_t*>(d_mlp_act),
+                    lw.shared_down_proj.exl3_trellis, lw.shared_down_proj.exl3_suh, lw.shared_down_proj.exl3_svh,
+                    d_exl3_xh, d_exl3_y_f32,
+                    1u, static_cast<uint32_t>(H), static_cast<uint32_t>(s_local),
+                    lw.shared_down_proj.exl3_bits, stream, lw.shared_down_proj.exl3_n_major);
+            } else {
+                linear_proj(T, d_norm, lw.shared_gate_proj, d_mlp_gate);
+                linear_proj(T, d_norm, lw.shared_up_proj, d_mlp_up);
+                const size_t n_ts = static_cast<size_t>(T) * s_local;
+                glm_loop_swiglu_bf16_kernel<<<(n_ts + 255u) / 256u, 256u, 0, stream>>>(d_mlp_gate, d_mlp_up, d_mlp_act, n_ts);
+                linear_proj(T, d_mlp_act, lw.shared_down_proj, d_mlp_out);
+            }
 
             linear_bf16_to_f32(T, d_norm, lw.moe_gate_w, d_router_logits, cfg.n_routed_experts, H);
             glm_loop_moe_router_noaux_tc_kernel<<<T, 32, 0, stream>>>(
@@ -1961,29 +2746,79 @@ void GlmLoopModel::run_forward_chunk(int T, int start_pos, int slot_id, bool nee
                 cfg.norm_topk_prob ? 1 : 0, cfg.routed_scaling_factor);
 
             gl_cuda_check(cudaMemsetAsync(d_moe_accum, 0, n_th * sizeof(float), stream), "moe_accum_zero");
-            gl_cuda_check(cudaMemcpyAsync(h_moe_ids.data(), d_moe_ids, h_moe_ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "moe_ids_d2h");
-            gl_cuda_check(cudaMemcpyAsync(h_moe_wts.data(), d_moe_wts, h_moe_wts.size() * sizeof(float), cudaMemcpyDeviceToHost, stream), "moe_wts_d2h");
-            gl_cuda_check(cudaStreamSynchronize(stream), "moe_route_sync");
+            if (lw.has_packed_exl3_experts) {
+                bool act_is_f16_xh = false;
+                cuda_exl3::launch_exl3_moe_gate_up_swiglu(
+                    reinterpret_cast<const float*>(d_norm),
+                    lw.exl3_exp_gate_trellis, lw.exl3_exp_gate_suh, lw.exl3_exp_gate_svh,
+                    lw.exl3_exp_gate_bits, lw.exl3_exp_gate_stride,
+                    lw.exl3_exp_up_trellis, lw.exl3_exp_up_suh, lw.exl3_exp_up_svh,
+                    lw.exl3_exp_up_bits, lw.exl3_exp_up_stride,
+                    d_moe_ids, d_exl3_moe_xh, d_exl3_moe_act,
+                    static_cast<uint32_t>(T), static_cast<uint32_t>(cfg.num_experts_per_tok),
+                    static_cast<uint32_t>(cfg.moe_intermediate_size), static_cast<uint32_t>(H),
+                    static_cast<uint32_t>(e_start), static_cast<uint32_t>(e_count),
+                    0.0f, stream, nullptr, nullptr, lw.exl3_exp_down_suh, &act_is_f16_xh,
+                    false, true);
+                cuda_exl3::launch_exl3_moe_down_accum(
+                    d_exl3_moe_act,
+                    lw.exl3_exp_down_trellis, lw.exl3_exp_down_suh, lw.exl3_exp_down_svh,
+                    lw.exl3_exp_down_bits, lw.exl3_exp_down_stride,
+                    d_moe_ids, d_moe_wts, d_exl3_moe_xh, d_moe_accum,
+                    static_cast<uint32_t>(T), static_cast<uint32_t>(cfg.num_experts_per_tok),
+                    static_cast<uint32_t>(H), static_cast<uint32_t>(cfg.moe_intermediate_size),
+                    static_cast<uint32_t>(e_start), static_cast<uint32_t>(e_count),
+                    stream, lw.exl3_exp_gate_bits == lw.exl3_exp_up_bits, act_is_f16_xh);
+            } else {
+                gl_cuda_check(cudaMemcpyAsync(h_moe_ids.data(), d_moe_ids, h_moe_ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "moe_ids_d2h");
+                gl_cuda_check(cudaMemcpyAsync(h_moe_wts.data(), d_moe_wts, h_moe_wts.size() * sizeof(float), cudaMemcpyDeviceToHost, stream), "moe_wts_d2h");
+                gl_cuda_check(cudaStreamSynchronize(stream), "moe_route_sync");
 
-            for (int t = 0; t < T; ++t) {
-                const __nv_bfloat16* x_tok = d_norm + static_cast<size_t>(t) * H;
-                float* acc_tok = d_moe_accum + static_cast<size_t>(t) * H;
-                for (int k = 0; k < cfg.num_experts_per_tok; ++k) {
-                    const int ge = h_moe_ids[static_cast<size_t>(t) * cfg.num_experts_per_tok + k];
-                    if (ge < e_start || ge >= e_start + e_count) continue;
-                    const float wt = h_moe_wts[static_cast<size_t>(t) * cfg.num_experts_per_tok + k];
-                    const auto& ex = lw.local_experts[static_cast<size_t>(ge - e_start)];
-                    linear_proj(1, x_tok, ex.gate_proj, d_exp_gate);
-                    linear_proj(1, x_tok, ex.up_proj, d_exp_up);
-                    glm_loop_swiglu_bf16_kernel<<<(cfg.moe_intermediate_size + 255) / 256, 256, 0, stream>>>(
-                        d_exp_gate, d_exp_up, d_mlp_act, static_cast<size_t>(cfg.moe_intermediate_size));
-                    linear_proj(1, d_mlp_act, ex.down_proj, d_exp_out);
-                    glm_loop_moe_accum_row_kernel<<<(H + 255) / 256, 256, 0, stream>>>(d_exp_out, acc_tok, wt, H);
+                for (int t = 0; t < T; ++t) {
+                    const __nv_bfloat16* x_tok = d_norm + static_cast<size_t>(t) * H;
+                    float* acc_tok = d_moe_accum + static_cast<size_t>(t) * H;
+                    for (int k = 0; k < cfg.num_experts_per_tok; ++k) {
+                        const int ge = h_moe_ids[static_cast<size_t>(t) * cfg.num_experts_per_tok + k];
+                        if (ge < e_start || ge >= e_start + e_count) continue;
+                        const float wt = h_moe_wts[static_cast<size_t>(t) * cfg.num_experts_per_tok + k];
+                        const auto& ex = lw.local_experts[static_cast<size_t>(ge - e_start)];
+                        linear_proj(1, x_tok, ex.gate_proj, d_exp_gate);
+                        linear_proj(1, x_tok, ex.up_proj, d_exp_up);
+                        glm_loop_swiglu_bf16_kernel<<<(cfg.moe_intermediate_size + 255) / 256, 256, 0, stream>>>(
+                            d_exp_gate, d_exp_up, d_mlp_act, static_cast<size_t>(cfg.moe_intermediate_size));
+                        linear_proj(1, d_mlp_act, ex.down_proj, d_exp_out);
+                        glm_loop_moe_accum_row_kernel<<<(H + 255) / 256, 256, 0, stream>>>(d_exp_out, acc_tok, wt, H);
+                    }
                 }
             }
 
-            glm_loop_add_f32_to_bf16_kernel<<<(n_th + 255u) / 256u, 256u, 0, stream>>>(d_mlp_out, d_moe_accum, n_th);
-            allreduce_bf16(d_mlp_out, n_th);
+            bool moe_rdma_fused = false;
+#ifdef WARPGRID_USE_IBVERBS
+            if (T == 1 && fused_exl3_shexp && tp_size > 1 && tp_comm.rdma.active() &&
+                n_th <= static_cast<size_t>(tp_comm.rdma.max_elems())) {
+                if (tp_comm.rdma.faulted()) {
+                    throw std::runtime_error("GlmLoop Direct ibverbs RDMA AllReduce transport fault");
+                }
+                glm_loop_rdma_send_f32_as_bf16_signal_kernel<<<1, 256, 0, stream>>>(
+                    d_exl3_y_f32, d_moe_accum, tp_comm.rdma.send_dev(), static_cast<uint32_t>(H),
+                    DsTpRdmaAllReduce::kSlotElems, DsTpRdmaAllReduce::kSlotMask,
+                    tp_comm.rdma.seq_dev(), tp_comm.rdma.ctrl_elems_dev(), tp_comm.rdma.ctrl_doorbell_dev());
+                launch_nemochonk_rdma_wait_add_bf16(
+                    tp_comm.rdma.send_dev(), tp_comm.rdma.recv_dev(), reinterpret_cast<uint16_t*>(d_mlp_out),
+                    static_cast<uint32_t>(H), DsTpRdmaAllReduce::kSlotElems, DsTpRdmaAllReduce::kSlotMask,
+                    tp_comm.rdma.seq_dev(), tp_comm.rdma.ctrl_done_dev(), tp_comm.rdma.ctrl_abort_dev(), stream);
+                moe_rdma_fused = true;
+            }
+#endif
+            if (!moe_rdma_fused) {
+                if (fused_exl3_shexp) {
+                    glm_loop_add_two_f32_to_bf16_kernel<<<(n_th + 255u) / 256u, 256u, 0, stream>>>(
+                        d_exl3_y_f32, d_moe_accum, d_mlp_out, n_th);
+                } else {
+                    glm_loop_add_f32_to_bf16_kernel<<<(n_th + 255u) / 256u, 256u, 0, stream>>>(d_mlp_out, d_moe_accum, n_th);
+                }
+                allreduce_bf16(d_mlp_out, n_th);
+            }
             glm_loop_add_inplace_bf16_kernel<<<(n_th + 255u) / 256u, 256u, 0, stream>>>(d_h, d_mlp_out, n_th);
         }
     }
@@ -2017,13 +2852,58 @@ void GlmLoopModel::reset_cache(int slot_id) {
     execute_reset_cache_local(slot_id);
 }
 
+void GlmLoopModel::run_forward_decode_m1(int start_pos, int slot_id, bool need_full_logits) {
+    bool rdma_graph_ok = (tp_size == 1);
+#ifdef WARPGRID_USE_IBVERBS
+    if (tp_size > 1 && tp_comm.rdma.active() &&
+        static_cast<size_t>(cfg.hidden_size) <= static_cast<size_t>(tp_comm.rdma.max_elems())) {
+        rdma_graph_ok = true;
+    }
+#endif
+    const bool graph_eligible =
+        is_exl3_model &&
+        all_moe_layers_graph_safe &&
+        (tp_size > 1 || !need_full_logits) &&
+        (start_pos + 1 <= cfg.index_topk) &&
+        rdma_graph_ok &&
+        (slot_id >= 0 && slot_id < static_cast<int>(decode_graphs.size()));
+    if (!graph_eligible) {
+        run_forward_chunk(1, start_pos, slot_id, need_full_logits, nullptr);
+        return;
+    }
+
+    const int32_t pos_val = start_pos;
+    gl_cuda_check(cudaMemcpyAsync(d_pos, &pos_val, sizeof(int32_t), cudaMemcpyHostToDevice, stream), "pos_h2d");
+    const size_t si = static_cast<size_t>(slot_id);
+    if (!decode_graph_warmed[si]) {
+        run_forward_chunk(1, start_pos, slot_id, need_full_logits, d_pos);
+        decode_graph_warmed[si] = true;
+        return;
+    }
+    if (decode_graphs[si] == nullptr) {
+        gl_cuda_check(cudaStreamSynchronize(stream), "graph_pre_sync");
+        cudaGraph_t graph = nullptr;
+        gl_cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed), "graph_begin");
+        run_forward_chunk(1, start_pos, slot_id, need_full_logits, d_pos);
+        gl_cuda_check(cudaStreamEndCapture(stream, &graph), "graph_end");
+        gl_cuda_check(cudaGraphInstantiate(&decode_graphs[si], graph, nullptr, nullptr, 0), "graph_inst");
+        cudaGraphDestroy(graph);
+    }
+    gl_cuda_check(cudaGraphLaunch(decode_graphs[si], stream), "graph_launch");
+    slots[si].seq_len = std::max(slots[si].seq_len, start_pos + 1);
+}
+
 int32_t GlmLoopModel::execute_forward_greedy_local(const int32_t* h_tokens, int T, int start_pos, int slot_id) {
     int32_t result = 0;
     for (int off = 0; off < T; off += max_chunk) {
         const int cur = std::min(max_chunk, T - off);
         gl_cuda_check(cudaMemcpyAsync(d_tokens, h_tokens + off, static_cast<size_t>(cur) * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "toks_h2d");
         const bool is_last = (off + cur == T);
-        run_forward_chunk(cur, start_pos + off, slot_id, tp_size > 1);
+        if (cur == 1) {
+            run_forward_decode_m1(start_pos + off, slot_id, tp_size > 1);
+        } else {
+            run_forward_chunk(cur, start_pos + off, slot_id, tp_size > 1);
+        }
         if (is_last) {
             if (tp_size == 1) {
                 gl_cuda_check(cudaMemcpyAsync(&result, d_argmax, sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "argmax_d2h");
@@ -2033,6 +2913,7 @@ int32_t GlmLoopModel::execute_forward_greedy_local(const int32_t* h_tokens, int 
                 glm_loop_argmax_f32_kernel<<<1, 256, 0, stream>>>(d_logits, d_argmax, cfg.vocab_size, 0);
                 gl_cuda_check(cudaMemcpyAsync(&result, d_argmax, sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "tp_argmax_d2h");
                 gl_cuda_check(cudaStreamSynchronize(stream), "tp_greedy_sync");
+                check_rdma_ok();
             }
         }
     }
@@ -2044,7 +2925,11 @@ void GlmLoopModel::execute_forward_logits_local(const int32_t* h_tokens, int T, 
         const int cur = std::min(max_chunk, T - off);
         gl_cuda_check(cudaMemcpyAsync(d_tokens, h_tokens + off, static_cast<size_t>(cur) * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "toks_h2d");
         const bool is_last = (off + cur == T);
-        run_forward_chunk(cur, start_pos + off, slot_id, true);
+        if (cur == 1) {
+            run_forward_decode_m1(start_pos + off, slot_id, true);
+        } else {
+            run_forward_chunk(cur, start_pos + off, slot_id, true);
+        }
         if (is_last) {
             if (tp_size == 1) {
                 std::vector<float> local_logits(static_cast<size_t>(vocab_count_loc));
@@ -2058,6 +2943,7 @@ void GlmLoopModel::execute_forward_logits_local(const int32_t* h_tokens, int T, 
                     gl_cuda_check(cudaMemcpyAsync(h_logits->data(), d_logits, h_logits->size() * sizeof(float), cudaMemcpyDeviceToHost, stream), "tp_logits_d2h");
                 }
                 gl_cuda_check(cudaStreamSynchronize(stream), "tp_logits_sync");
+                check_rdma_ok();
             }
         }
     }

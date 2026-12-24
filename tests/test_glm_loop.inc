@@ -427,3 +427,33 @@ static void test_glm_loop_moe_noaux_tc_routing() {
     auto mf = ink::detect_from_config_json(json::parse(R"({"model_type":"glm_loop","architectures":["GlmLoopForConditionalGeneration"]})"));
     EXPECT_TRUE(mf.family == ink::ModelFamily::GlmLoop);
 }
+
+static void test_glm_loop_exl3_padded_rows() {
+    EXPECT_EQ(ink::glm_loop_resolve_exl3_padded_rows(576, 640, 0, 576), 640);
+    EXPECT_EQ(ink::glm_loop_resolve_exl3_padded_rows(16384, 16384, 8192, 8192), 8192);
+    EXPECT_EQ(ink::glm_loop_resolve_exl3_padded_rows(154880, 154880, 77440, 77440), 77440);
+
+    bool threw_short = false;
+    try {
+        (void)ink::glm_loop_resolve_exl3_padded_rows(576, 512, 0, 576);
+    } catch (const std::exception&) {
+        threw_short = true;
+    }
+    EXPECT_TRUE(threw_short);
+
+    bool threw_unaligned = false;
+    try {
+        (void)ink::glm_loop_resolve_exl3_padded_rows(576, 608, 0, 576);
+    } catch (const std::exception&) {
+        threw_unaligned = true;
+    }
+    EXPECT_TRUE(threw_unaligned);
+
+    bool threw_sharded_padded = false;
+    try {
+        (void)ink::glm_loop_resolve_exl3_padded_rows(576, 640, 288, 288);
+    } catch (const std::exception&) {
+        threw_sharded_padded = true;
+    }
+    EXPECT_TRUE(threw_sharded_padded);
+}
