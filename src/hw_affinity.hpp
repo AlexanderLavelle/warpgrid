@@ -17,6 +17,9 @@
 //     zero buffer reallocations).
 #include <algorithm>
 #include <atomic>
+#if defined(__aarch64__) && defined(__linux__)
+#include <sys/auxv.h>
+#endif
 #include <cctype>
 #include <cerrno>
 #include <cmath>
@@ -71,6 +74,43 @@ inline void cpu_pause() noexcept {
     asm volatile(".insn i 0x0F, 0, x0, x0, 0x010" ::: "memory");
 #else
     std::this_thread::yield();
+#endif
+}
+
+#if defined(__aarch64__) && defined(__linux__)
+/// Whether the kernel's timer event stream bounds how long WFE can sleep.
+inline bool wfe_is_bounded() noexcept {
+    constexpr unsigned long kHwcapEvtstrm = 1UL << 2;
+    static const bool ok = (::getauxval(AT_HWCAP) & kHwcapEvtstrm) != 0;
+    return ok;
+}
+#endif
+
+/// One low-power step of a spin-wait on `value`. AArch64 Linux parks the core in WFE until another core writes
+/// the cache line or the timer event stream fires; without that stream, or elsewhere, this is a pause hint.
+template <class T>
+inline void cpu_wait_while_equal(const std::atomic<T>& value, T seen) noexcept {
+#if defined(__aarch64__) && defined(__linux__)
+    if (!wfe_is_bounded()) {
+        cpu_pause();
+        return;
+    }
+    static_assert(sizeof(std::atomic<T>) == 4 || sizeof(std::atomic<T>) == 8);
+    if constexpr (sizeof(T) == 8) {
+        uint64_t cur;
+        asm volatile("ldaxr %x0, [%1]" : "=r"(cur) : "r"(&value) : "memory");
+        if (cur == (uint64_t)seen) asm volatile("wfe" ::: "memory");
+        else asm volatile("clrex" ::: "memory");
+    } else {
+        uint32_t cur;
+        asm volatile("ldaxr %w0, [%1]" : "=r"(cur) : "r"(&value) : "memory");
+        if (cur == (uint32_t)seen) asm volatile("wfe" ::: "memory");
+        else asm volatile("clrex" ::: "memory");
+    }
+#else
+    (void)value;
+    (void)seen;
+    cpu_pause();
 #endif
 }
 
@@ -661,6 +701,24 @@ inline bool pin_current_thread_set_intersected(const std::vector<int>& preferred
     return false;
 #endif
 }
+
+/// Holds one thread on its core. Android rewrites the affinity of every thread when an app moves between its
+/// foreground and background cpusets, so the mask is checked again at most once per interval and restored.
+class AffinityKeeper {
+public:
+    static constexpr int64_t kCheckUs = 50000;
+
+    /// Returns true when the mask had to be set. `fallback` is used while the cpuset excludes `own`.
+    bool ensure(const std::vector<int>& own, const std::vector<int>& fallback, int64_t now_us) {
+        if (own.empty() || (last_us_ >= 0 && now_us - last_us_ < kCheckUs)) return false;
+        last_us_ = now_us;
+        if (current_allowed_cpus() == own) return false;
+        return pin_current_thread_set(own) || pin_current_thread_set(fallback);
+    }
+
+private:
+    int64_t last_us_ = -1;
+};
 
 // Query free explicit 2 MiB HugePages on Linux (per-NUMA node when numa_node >= 0, else global).
 // Disabled on Android where SELinux denies /sys/kernel/mm/hugepages and MAP_HUGETLB is unavailable to apps.

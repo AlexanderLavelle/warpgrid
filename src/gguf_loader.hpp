@@ -79,6 +79,11 @@
 #else
 #define WG_GGUF_NEON_I8MM 0
 #endif
+#if WG_GGUF_NEON_DOT && WG_GGUF_NEON_I8MM && (defined(__GNUC__) || defined(__clang__))
+#define WG_GGUF_ARM64_TILE 1
+#else
+#define WG_GGUF_ARM64_TILE 0
+#endif
 #if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
 #define WG_GGUF_NEON_FP16 1
 #else
@@ -105,6 +110,7 @@
 #else
 #define WG_GGUF_NEON_DOT 0
 #define WG_GGUF_NEON_I8MM 0
+#define WG_GGUF_ARM64_TILE 0
 #define WG_GGUF_NEON_FP16 0
 #define WG_GGUF_NEON_BF16 0
 #define WG_GGUF_SVE2 0
@@ -430,7 +436,18 @@ inline void dequant_row(uint32_t t, const void* src, float* y, int64_t n) {
     const uint8_t* p = static_cast<const uint8_t*>(src);
     switch (t) {
         case GGML_F32: std::memcpy(y, p, (size_t)n * 4); return;
-        case GGML_F16: for (int64_t i = 0; i < n; ++i) y[i] = rd_f16(p + 2 * i); return;
+        case GGML_F16: {
+            int64_t i = 0;
+#if defined(__aarch64__)
+            for (; i + 8 <= n; i += 8) {
+                const uint16x8_t h = vreinterpretq_u16_u8(vld1q_u8(p + 2 * i));
+                vst1q_f32(y + i, vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(h))));
+                vst1q_f32(y + i + 4, vcvt_f32_f16(vreinterpret_f16_u16(vget_high_u16(h))));
+            }
+#endif
+            for (; i < n; ++i) y[i] = rd_f16(p + 2 * i);
+            return;
+        }
         case GGML_BF16: for (int64_t i = 0; i < n; ++i) y[i] = bf16_to_f32(rd_u16(p + 2 * i)); return;
         case GGML_Q8_0: for (int64_t i = 0; i < n / 32; ++i) dequant_block_q8_0(p + i * kQ8_0Bytes, y + i * 32); return;
         case GGML_Q4_0: for (int64_t i = 0; i < n / 32; ++i) dequant_block_q4_0(p + i * kQ4_0Bytes, y + i * 32); return;
@@ -525,6 +542,12 @@ inline float dot_f32(const float* a, const float* b, int64_t n) {
         acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8), acc1);
     }
     s = hsum256(_mm256_add_ps(acc0, acc1));
+#elif defined(__aarch64__)
+    float32x4_t v[4] = {vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)};
+    for (; i + 16 <= n; i += 16) {
+        for (int k = 0; k < 4; ++k) v[k] = vfmaq_f32(v[k], vld1q_f32(a + i + 4 * k), vld1q_f32(b + i + 4 * k));
+    }
+    s = vaddvq_f32(vaddq_f32(vaddq_f32(v[0], v[1]), vaddq_f32(v[2], v[3])));
 #endif
     for (; i < n; ++i) s += a[i] * b[i];
     return s;
@@ -705,6 +728,16 @@ inline float vec_dot_bf16(const uint8_t* p, const float* x, int64_t n) {
         acc = _mm256_fmadd_ps(w, _mm256_loadu_ps(x + i), acc);
     }
     s = hsum256(acc);
+#elif defined(__aarch64__)
+    float32x4_t v[4] = {vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)};
+    for (; i + 16 <= n; i += 16) {
+        for (int k = 0; k < 2; ++k) {
+            const uint16x8_t h = vreinterpretq_u16_u8(vld1q_u8(p + 2 * i + 16 * k));
+            v[2 * k] = vfmaq_f32(v[2 * k], vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(h), 16)), vld1q_f32(x + i + 8 * k));
+            v[2 * k + 1] = vfmaq_f32(v[2 * k + 1], vreinterpretq_f32_u32(vshll_high_n_u16(h, 16)), vld1q_f32(x + i + 8 * k + 4));
+        }
+    }
+    s = vaddvq_f32(vaddq_f32(vaddq_f32(v[0], v[1]), vaddq_f32(v[2], v[3])));
 #endif
     for (; i < n; ++i) s += bf16_to_f32(rd_u16(p + 2 * i)) * x[i];
     return s;
@@ -1124,6 +1157,24 @@ public:
             }
         }
     }
+    /// Pack panel p as SMMLA token pairs: q[b][k][pair][2][8], unused tokens zero-filled.
+    void pack_panel_tiled(int p, const Q8ActRow* rows, int nt) {
+        for (int64_t b = 0; b < nb_; ++b) {
+            const size_t tile = (size_t)p * (size_t)nb_ + (size_t)b;
+            int8_t* q = q_ + tile * 256;
+            float* d = d_ + tile * 8;
+            float* s = s_ + tile * 8;
+            for (int t = 0; t < kQ8Panel; ++t) {
+                const int8_t* src = t < nt ? rows[t].q + b * 32 : nullptr;
+                for (int k = 0; k < 4; ++k) {
+                    if (src) std::memcpy(q + 64 * k + 8 * t, src + 8 * k, 8);
+                    else std::memset(q + 64 * k + 8 * t, 0, 8);
+                }
+                d[t] = src ? rows[t].d[b] : 0.0f;
+                s[t] = src ? rows[t].s[b] : 0.0f;
+            }
+        }
+    }
     Q8Panel panel(int p) const {
         const size_t tile = (size_t)p * (size_t)nb_;
         return {q_ + tile * 256, d_ + tile * 8, s_ + tile * 8, ys_ + tile * 16};
@@ -1149,11 +1200,34 @@ public:
     void resize(int T, int64_t K) {
         T_ = T;
         K_ = K;
+        ++generation_;
         q_.resize((size_t)T * (size_t)K);
         d_.resize((size_t)T * (size_t)(K / 32));
         s_.resize(d_.size());
         packed_ok_ = false;
+        tiled_ = false;
         if (T >= kQ8PackMinT) packed_.resize(T, K);
+    }
+    /// Layout for the ARM64 SDOT/SMMLA tiles: every T is accepted, T > 1 is packed as token pairs.
+    void resize_tiled(int T, int64_t K) {
+        resize(T, K);
+        if (T > 1 && T < kQ8PackMinT) packed_.resize(T, K);
+    }
+    int tile_panels() const { return (T_ + kQ8Panel - 1) / kQ8Panel; }
+    void quantize_tile_panel(const float* x, int p) {
+        Q8ActRow rows[kQ8Panel];
+        const int t0 = p * kQ8Panel, nt = std::min(kQ8Panel, T_ - t0);
+        quantize_rows(x, t0, t0 + nt);
+        for (int t = 0; t < nt; ++t) rows[t] = row(t0 + t);
+        if (T_ > 1) packed_.pack_panel_tiled(p, rows, nt);
+    }
+    void mark_tiled() { tiled_ = true; }
+    bool tiled() const { return tiled_; }
+    Q8Panel tile_panel(int p) const { return packed_.panel(p); }
+    void quantize_tiled(const float* x, int T, int64_t K) {
+        resize_tiled(T, K);
+        for (int p = 0; p < tile_panels(); ++p) quantize_tile_panel(x, p);
+        mark_tiled();
     }
     int panels() const { return T_ >= kQ8PackMinT ? (T_ + kQ8Panel - 1) / kQ8Panel : 0; }
     // Pack panel p (rows 8p .. 8p+7 already quantized); call mark_packed() once every panel is done.
@@ -1186,12 +1260,15 @@ public:
     }
     int T() const { return T_; }
     int64_t K() const { return K_; }
+    uint64_t generation() const { return generation_; }
 
 private:
+    uint64_t generation_ = 0;
     std::vector<int8_t> q_;
     std::vector<float> d_, s_;
     Q8ActPacked packed_;
     bool packed_ok_ = false;
+    bool tiled_ = false;
     int T_ = 0;
     int64_t K_ = 0;
 };
@@ -4252,3 +4329,5 @@ private:
 
 } // namespace gguf
 } // namespace ink
+
+#include "gguf_sme2_stream.hpp"

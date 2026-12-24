@@ -11329,6 +11329,42 @@ static void test_gguf_q8_gemm_4x8_packed() {
     }
 }
 
+static void test_generic_tiled_prefill_matches_scalar_engine() {
+#if WG_GGUF_ARM64_TILE
+    using namespace ink::gguf;
+    if (!cpu_has_neon_i8mm()) return;
+    e7::TinySpec s;
+    s.arch = "llama";
+    s.bias = true;
+    s.seed = 91;
+    const std::string path = e7::tmp_path("tiled_prefill.gguf");
+    const e7::RefModel R = e7::build_tiny_gguf(s, path);
+    ink::GenericTransformerModel m;
+    m.quiet = true;
+    m.use_metal = false;
+    m.n_threads = 4;
+    m.load(path, 1024, 256, 1);
+    for (int T : {1, 7, 16, 33, 150}) {
+        const auto toks = e7::test_tokens(T, R.nV, 92 + T);
+        std::vector<float> ref, got;
+        q8_isa_override() = (int)Q8Isa::Scalar;
+        m.forward_all_logits(toks.data(), T, 0, ref, 0);
+        q8_isa_override() = -1;
+        q8_tile_override() = 1;
+        for (int rep = 0; rep < 8; ++rep) {
+            m.forward_all_logits(toks.data(), T, 0, got, 0);
+            const bool same = got.size() == ref.size() && std::memcmp(got.data(), ref.data(), got.size() * sizeof(float)) == 0;
+            if (!same) q8_tile_override() = -1;
+            EXPECT_TRUE(same);
+        }
+        q8_tile_override() = -1;
+    }
+    std::remove(path.c_str());
+    printf("  [tiled-prefill] engine logits bit-identical to scalar at T = 1, 7, 16, 33, 150 (sme2 lane %s)\n",
+           sme2_stream_available() ? "on" : "off");
+#endif
+}
+
 // ---- Codex review of e594903: set_slot_block_table validation (empty, duplicate, oversize) ----
 static void test_generic_block_table_validation() {
     const std::string path = e7::tmp_path("tiny_blocktable.gguf");
@@ -12296,6 +12332,302 @@ static void test_generic_moe_gguf_forward_vs_fp64() {
 }
 
 // ---- Frente A (Marco A5): ARM64 i8mm (vmmlaq_s32) + sdot 4x8 packed GEMM bit-exact + ISA dispatch ----
+static void test_cpu_pool_spin_budget_policy() {
+    using ink::cpu_pool_spin_budget;
+    const auto mobile = cpu_pool_spin_budget(true, 5, 5);
+    EXPECT_TRUE(mobile.worker_us >= 1000 && mobile.main_us >= 1000);
+    EXPECT_TRUE(mobile.worker_us <= 20000 && mobile.main_us <= 20000);
+    const auto desktop = cpu_pool_spin_budget(false, 5, 5);
+    EXPECT_EQ(desktop.worker_us, (int64_t)50);
+    EXPECT_EQ(desktop.main_us, (int64_t)30);
+    for (bool android : {false, true}) {
+        const auto over = cpu_pool_spin_budget(android, 6, 5);
+        EXPECT_EQ(over.worker_us, (int64_t)0);
+        EXPECT_EQ(over.main_us, (int64_t)0);
+    }
+}
+
+static void test_simd_activation_rows_match_libm() {
+    std::vector<float> z;
+    for (int i = -4000; i <= 4000; ++i) z.push_back((float)i * 0.005f);
+    for (float v : {0.0f, -0.0f, 1e-7f, -1e-7f, 1e-3f, 50.0f, -50.0f, 1e30f, -1e30f}) z.push_back(v);
+    const int n = (int)z.size();
+    std::vector<float> up((size_t)n), gate = z, cap = z;
+    std::mt19937 rng(77);
+    std::normal_distribution<float> nd(0.0f, 2.0f);
+    for (auto& u : up) u = nd(rng);
+    ink::geglu_row(gate.data(), up.data(), n);
+    ink::softcap_row(cap.data(), n, 30.0f);
+    for (int i = 0; i < n; ++i) {
+        const double x = z[(size_t)i];
+        const double u = 0.7978845608028654 * (x + 0.044715 * x * x * x);
+        const double g = 0.5 * x * (1.0 + std::tanh(u)) * up[(size_t)i];
+        const double tol_g = 4e-7 * (std::fabs(x) * std::fabs((double)up[(size_t)i])) + 1e-12;
+        if (std::isfinite(g)) EXPECT_TRUE(std::fabs(gate[(size_t)i] - g) <= tol_g);
+        const double c = 30.0 * std::tanh(x / 30.0);
+        EXPECT_TRUE(std::fabs(cap[(size_t)i] - c) <= 6e-7 * std::fabs(c) + 1e-12);
+    }
+    std::vector<float> bad(9, std::numeric_limits<float>::quiet_NaN());
+    ink::softcap_row(bad.data(), 9, 30.0f);
+    for (float v : bad) EXPECT_TRUE(std::isnan(v));
+}
+
+static void test_float_vec_dot_long_rows_match_f64() {
+    using namespace ink::gguf;
+    std::mt19937 rng(3131);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    for (int n : {1, 7, 16, 256, 2560, 2563}) {
+        std::vector<float> w((size_t)n), x((size_t)n);
+        for (auto& v : w) v = nd(rng);
+        for (auto& v : x) v = nd(rng);
+        std::vector<uint16_t> bf((size_t)n), hf((size_t)n);
+        double ref = 0.0, ref_bf = 0.0, ref_hf = 0.0, mag = 0.0;
+        for (int i = 0; i < n; ++i) {
+            bf[(size_t)i] = f32_to_bf16(w[(size_t)i]);
+            hf[(size_t)i] = f32_to_fp16(w[(size_t)i]);
+            ref += (double)w[(size_t)i] * x[(size_t)i];
+            ref_bf += (double)bf16_to_f32(bf[(size_t)i]) * x[(size_t)i];
+            ref_hf += (double)fp16_to_f32(hf[(size_t)i]) * x[(size_t)i];
+            mag += std::fabs((double)w[(size_t)i] * x[(size_t)i]);
+        }
+        EXPECT_TRUE(std::fabs(vec_dot(GGML_F32, w.data(), x.data(), n) - ref) <= 1e-6 * mag + 1e-7);
+        EXPECT_TRUE(std::fabs(vec_dot(GGML_BF16, bf.data(), x.data(), n) - ref_bf) <= 1e-5 * mag + 1e-7);
+        EXPECT_TRUE(std::fabs(vec_dot(GGML_F16, hf.data(), x.data(), n) - ref_hf) <= 1e-6 * mag + 1e-7);
+        std::vector<float> back((size_t)n);
+        dequant_row(GGML_F16, hf.data(), back.data(), n);
+        for (int i = 0; i < n; ++i) EXPECT_EQ(back[(size_t)i], fp16_to_f32(hf[(size_t)i]));
+        dequant_row(GGML_BF16, bf.data(), back.data(), n);
+        for (int i = 0; i < n; ++i) EXPECT_EQ(back[(size_t)i], bf16_to_f32(bf[(size_t)i]));
+    }
+}
+
+static void test_q8_tile_policy() {
+    using namespace ink::gguf;
+    Q8IsaCaps sme2{};
+    sme2.neon_dot = sme2.neon_i8mm = sme2.neon_sve2 = sme2.neon_sme2 = true;
+    Q8IsaCaps i8mm{};
+    i8mm.neon_dot = i8mm.neon_i8mm = true;
+    Q8IsaCaps dot{};
+    dot.neon_dot = true;
+    EXPECT_TRUE(q8_tile_preferred(-1, sme2, true));
+    EXPECT_TRUE(!q8_tile_preferred(-1, sme2, false));
+    EXPECT_TRUE(!q8_tile_preferred((int)Q8Isa::NeonSme2, sme2, true));
+    EXPECT_TRUE(q8_tile_preferred((int)Q8Isa::NeonI8mm, sme2, false));
+    EXPECT_TRUE(q8_tile_preferred(-1, i8mm, false));
+    EXPECT_TRUE(!q8_tile_preferred((int)Q8Isa::NeonDot, i8mm, true));
+    EXPECT_TRUE(!q8_tile_preferred((int)Q8Isa::Scalar, sme2, true));
+    EXPECT_TRUE(!q8_tile_preferred(-1, dot, true));
+}
+
+static void test_q8_tile_kernels_bit_exact() {
+#if WG_GGUF_ARM64_TILE
+    using namespace ink::gguf;
+    if (!cpu_has_neon_i8mm()) return;
+    constexpr int64_t K = 768;
+    std::mt19937 rng(8080);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    int checked = 0;
+    for (uint32_t type : {(uint32_t)GGML_Q4_0, (uint32_t)GGML_Q4_1, (uint32_t)GGML_Q5_0, (uint32_t)GGML_Q5_1,
+                          (uint32_t)GGML_Q8_0, (uint32_t)GGML_Q4_K, (uint32_t)GGML_Q5_K, (uint32_t)GGML_Q6_K}) {
+        const size_t rb = row_bytes(type, K);
+        std::vector<uint8_t> W(4 * rb);
+        std::vector<float> wr((size_t)K);
+        const uint8_t* rows[4];
+        for (int r = 0; r < 4; ++r) {
+            for (auto& v : wr) v = nd(rng) * (0.3f + 0.4f * (float)r);
+            quantize_row(type, wr.data(), W.data() + (size_t)r * rb, K);
+            rows[r] = W.data() + (size_t)r * rb;
+        }
+        for (int T = 1; T <= 19; ++T) {
+            std::vector<float> X((size_t)T * (size_t)K);
+            for (auto& v : X) v = nd(rng);
+            if (T >= 5) X[(size_t)4 * (size_t)K + 40] = std::numeric_limits<float>::infinity();
+            Q8ActBuffer A;
+            A.quantize_tiled(X.data(), T, K);
+            EXPECT_TRUE(A.tiled());
+            for (int p = 0; p < (T + kQ8Panel - 1) / kQ8Panel; ++p) {
+                const int nt = std::min(kQ8Panel, T - p * kQ8Panel);
+                float out[4 * kQ8Panel] = {};
+                if (T == 1) {
+                    const Q8Tile4x1Fn fn = q8_tile_4x1_fn(type);
+                    EXPECT_TRUE(fn != nullptr);
+                    fn(rows, A.row(0), K, out);
+                } else {
+                    const Q8GemmFn fn = q8_tile_4xn_fn(type, nt);
+                    EXPECT_TRUE(fn != nullptr);
+                    fn(rows, A.tile_panel(p), K, out);
+                }
+                for (int r = 0; r < 4; ++r) {
+                    for (int t = 0; t < nt; ++t) {
+                        const float ref = q8_dot_scalar(type, rows[r], A.row(p * kQ8Panel + t), K);
+                        const float got = T == 1 ? out[r] : out[kQ8Panel * r + t];
+                        if (std::isnan(ref)) EXPECT_TRUE(std::isnan(got));
+                        else EXPECT_TRUE(std::memcmp(&got, &ref, sizeof(float)) == 0);
+                        ++checked;
+                    }
+                }
+            }
+        }
+    }
+    printf("  [arm64-tile] %d (row, token) results bit-identical to q8_dot_scalar\n", checked);
+#endif
+}
+
+static void test_one_core_per_thread_policy() {
+    const std::vector<int64_t> khz = {2650, 2650, 3380, 3380, 3380, 3380, 4110};
+    const auto five = ink::one_core_per_thread({2, 3, 4, 5, 6}, khz, 5);
+    const std::vector<std::vector<int>> want = {{6}, {2}, {3}, {4}, {5}};
+    EXPECT_TRUE(five == want);
+    EXPECT_TRUE(ink::one_core_per_thread({2, 3, 4, 5, 6}, khz, 2) == (std::vector<std::vector<int>>{{6}, {2}}));
+    EXPECT_TRUE(ink::one_core_per_thread({2, 3}, khz, 3).empty());
+    EXPECT_TRUE(ink::one_core_per_thread({4, 9}, khz, 2) == (std::vector<std::vector<int>>{{4}, {9}}));
+}
+
+static int simulate_draft_gate(double plain_ms, double round_ms, int emitted, int steps, int& drafted) {
+    ink::DraftCostGate gate;
+    int64_t us = 1000;
+    int pos = 100;
+    drafted = 0;
+    for (int i = 0; i < steps; ++i) {
+        if (gate.allow(us, pos)) {
+            gate.began_round();
+            ++drafted;
+            us += (int64_t)(round_ms * 1000.0);
+            pos += emitted;
+        } else {
+            gate.began_plain();
+            us += (int64_t)(plain_ms * 1000.0);
+            pos += 1;
+        }
+    }
+    return (int)((double)(pos - 100) * 1e6 / (double)(us - 1000) * 100.0);
+}
+
+static void test_draft_cost_gate_follows_measured_throughput() {
+    int drafted = 0;
+    const int good = simulate_draft_gate(90.0, 260.0, 5, 200, drafted);
+    EXPECT_TRUE(drafted >= 195);
+    EXPECT_TRUE(good > 1800);
+    const int bad = simulate_draft_gate(90.0, 540.0, 2, 400, drafted);
+    EXPECT_TRUE(drafted >= ink::DraftCostGate::kWarmupRounds && drafted <= 40);
+    EXPECT_TRUE(bad > 740);
+    ink::DraftCostGate empty;
+    int64_t us = 0;
+    int attempts = 0;
+    for (int pos = 0; pos < 200; ++pos) {
+        const bool drafting = empty.allow(us, pos);
+        if (drafting) empty.began_round();
+        else empty.began_plain();
+        attempts += drafting;
+        us += drafting ? 400000 : 90000;
+    }
+    EXPECT_TRUE(attempts <= 24);
+    ink::DraftCostGate cal;
+    for (int i = 0; i < ink::DraftCostGate::kWarmupRounds + 1; ++i) {
+        if (cal.allow(1000 + i * 300000, i * 3)) cal.began_round();
+    }
+    EXPECT_TRUE(cal.calibrating());
+    ink::DraftCostGate gate;
+    EXPECT_TRUE(gate.allow(1000, 500));
+    gate.began_plain();
+    EXPECT_TRUE(gate.allow(9000000, 20));
+    EXPECT_TRUE(gate.plain_us() == 0.0);
+}
+
+static void test_affinity_keeper_restores_reset_mask() {
+#if defined(__linux__)
+    std::thread([] {
+        const auto all = ink::hw::current_allowed_cpus();
+        if (all.size() < 2) return;
+        const std::vector<int> own = {all[1]};
+        ink::hw::AffinityKeeper keeper;
+        EXPECT_TRUE(keeper.ensure(own, all, 0));
+        EXPECT_TRUE(ink::hw::current_allowed_cpus() == own);
+        EXPECT_TRUE(ink::hw::pin_current_thread_set(all));
+        EXPECT_TRUE(!keeper.ensure(own, all, ink::hw::AffinityKeeper::kCheckUs - 1));
+        EXPECT_TRUE(keeper.ensure(own, all, ink::hw::AffinityKeeper::kCheckUs));
+        EXPECT_TRUE(ink::hw::current_allowed_cpus() == own);
+        EXPECT_TRUE(!keeper.ensure(own, all, 3 * ink::hw::AffinityKeeper::kCheckUs));
+        EXPECT_TRUE(keeper.ensure({65000}, all, 5 * ink::hw::AffinityKeeper::kCheckUs));
+        EXPECT_TRUE(ink::hw::current_allowed_cpus() == all);
+    }).join();
+#endif
+}
+
+static void test_row_split_covers_every_row_once() {
+    using ink::gguf::RowSplit;
+    for (int64_t n : {(int64_t)1, (int64_t)15, (int64_t)33, (int64_t)2560, (int64_t)10243}) {
+        RowSplit split(n);
+        std::vector<std::atomic<int>> hits((size_t)n);
+        for (auto& h : hits) h.store(0);
+        std::vector<std::thread> th;
+        for (int i = 0; i < 4; ++i) {
+            th.emplace_back([&, i] {
+                int64_t a, b;
+                while (i == 0 ? split.take_front(16, a, b) : split.take_back(4, 0, a, b)) {
+                    for (int64_t r = a; r < b; ++r) hits[(size_t)r].fetch_add(1);
+                }
+            });
+        }
+        for (auto& t : th) t.join();
+        for (auto& h : hits) EXPECT_TRUE(h.load() == 1);
+    }
+    RowSplit tail(100);
+    int64_t a = 0, b = 0, back = 0;
+    while (tail.take_back(4, 32, a, b)) back += b - a;
+    EXPECT_TRUE(back == 68);
+    EXPECT_TRUE(tail.take_front(16, a, b) && a == 0 && b == 16);
+}
+
+static void test_sme2_stream_kernel_bit_exact() {
+#if WG_GGUF_SME2_STREAM
+    using namespace ink::gguf;
+    if (!sme2_stream_available()) {
+        printf("  [sme2-stream] skipped: no SME2 unit with 512-bit streaming vectors\n");
+        return;
+    }
+    std::mt19937 rng(5150);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    int checked = 0;
+    for (int64_t K : {(int64_t)256, (int64_t)2560}) {
+        for (uint32_t type : {(uint32_t)GGML_Q4_K, (uint32_t)GGML_Q6_K}) {
+            EXPECT_TRUE(sme2_stream_supported(type));
+            const size_t rb = row_bytes(type, K);
+            std::vector<uint8_t> W((size_t)kSmeRows * rb);
+            std::vector<float> wr((size_t)K);
+            for (int r = 0; r < kSmeRows; ++r) {
+                for (auto& v : wr) v = nd(rng) * (0.2f + 0.1f * (float)r);
+                quantize_row(type, wr.data(), W.data() + (size_t)r * rb, K);
+            }
+            for (int T : {1, 31, 32, 40, 64}) {
+                std::vector<float> X((size_t)T * (size_t)K);
+                for (auto& v : X) v = nd(rng);
+                Q8ActBuffer A;
+                A.quantize_tiled(X.data(), T, K);
+                Sme2ActPanels P;
+                P.resize(T, K, type);
+                for (int p = 0; p < P.panels(); ++p) P.pack(A, p);
+                Sme2WeightPack wp;
+                wp.prepare(type, W.data(), rb, K);
+                alignas(64) float out[kSmeTokens * kSmeRows];
+                for (int p = 0; p < P.panels(); ++p) {
+                    sme2_stream_gemm(wp, P, p, out);
+                    const int nt = std::min(kSmeTokens, T - p * kSmeTokens);
+                    for (int t = 0; t < nt; ++t) {
+                        for (int r = 0; r < kSmeRows; ++r) {
+                            const float ref = q8_dot_scalar(type, W.data() + (size_t)r * rb, A.row(p * kSmeTokens + t), K);
+                            EXPECT_TRUE(std::memcmp(&out[t * kSmeRows + r], &ref, sizeof(float)) == 0);
+                            ++checked;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    printf("  [sme2-stream] %d (row, token) results bit-identical to q8_dot_scalar\n", checked);
+#endif
+}
+
 static void test_arm64_i8mm_and_4x8_neon_gemm_bit_exact() {
     using namespace ink::gguf;
     // 1) Synthetic ARM64 ISA dispatch rules (NEON i8mm > NEON sdot > Scalar).
@@ -18240,6 +18572,17 @@ int main(int argc, char** argv) {
     run_test("test_generic_speculative_decoding_ngram_and_draft_gguf", test_generic_speculative_decoding_ngram_and_draft_gguf);
     run_test("test_generic_moe_gguf_forward_vs_fp64", test_generic_moe_gguf_forward_vs_fp64);
     run_test("test_arm64_i8mm_and_4x8_neon_gemm_bit_exact", test_arm64_i8mm_and_4x8_neon_gemm_bit_exact);
+    run_test("test_cpu_pool_spin_budget_policy", test_cpu_pool_spin_budget_policy);
+    run_test("test_simd_activation_rows_match_libm", test_simd_activation_rows_match_libm);
+    run_test("test_float_vec_dot_long_rows_match_f64", test_float_vec_dot_long_rows_match_f64);
+    run_test("test_q8_tile_policy", test_q8_tile_policy);
+    run_test("test_q8_tile_kernels_bit_exact", test_q8_tile_kernels_bit_exact);
+    run_test("test_sme2_stream_kernel_bit_exact", test_sme2_stream_kernel_bit_exact);
+    run_test("test_row_split_covers_every_row_once", test_row_split_covers_every_row_once);
+    run_test("test_one_core_per_thread_policy", test_one_core_per_thread_policy);
+    run_test("test_affinity_keeper_restores_reset_mask", test_affinity_keeper_restores_reset_mask);
+    run_test("test_draft_cost_gate_follows_measured_throughput", test_draft_cost_gate_follows_measured_throughput);
+    run_test("test_generic_tiled_prefill_matches_scalar_engine", test_generic_tiled_prefill_matches_scalar_engine);
 #ifdef WARPGRID_VULKAN
     run_test("test_generic_vulkan_resident_parity_and_single_submit", test_generic_vulkan_resident_parity_and_single_submit);
     run_test("test_generic_vulkan_nonresident_batch_syncs_unmirrored_slot0_kv", test_generic_vulkan_nonresident_batch_syncs_unmirrored_slot0_kv);

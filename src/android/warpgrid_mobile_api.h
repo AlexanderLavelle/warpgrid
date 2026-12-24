@@ -1469,6 +1469,7 @@ WG_MOBILE_API int wg_mobile_generate(const char* prompt,
         int ext_steps = 0;
         int ext_accepted = 0;
         const bool has_ext_drafter = (ext_drafter.draft_fn != nullptr);
+        ink::DraftCostGate ext_gate;
         const int32_t vocab_limit =
             (model.cfg.n_vocab_tokens > 0) ? model.cfg.n_vocab_tokens : model.cfg.vocab_size;
         std::vector<int32_t> context_tokens;
@@ -1506,7 +1507,10 @@ WG_MOBILE_API int wg_mobile_generate(const char* prompt,
                     const int remaining_ctx = model.max_seq_len - pos - 1;
                     int n_draft = 0;
                     bool used_external = false;
-                    if (has_ext_drafter && remaining_gen > 0 && remaining_ctx > 0) {
+                    const bool ext_wanted = has_ext_drafter && remaining_gen > 0 && remaining_ctx > 0;
+                    const bool ext_allowed = ext_wanted && ext_gate.allow(ink::GenericTransformerModel::now_us(), pos);
+                    if (ext_allowed) {
+                        ext_gate.began_round();
                         const int ext_k = std::min({ext_drafter.draft_k, 7, remaining_gen, remaining_ctx});
                         if (ext_k > 0) {
                             int32_t raw_len = 0;
@@ -1533,10 +1537,12 @@ WG_MOBILE_API int wg_mobile_generate(const char* prompt,
                             }
                         }
                     }
-                    if (n_draft == 0 && model.draft_k > 0 && model.spec_ngram && remaining_gen > 0 && remaining_ctx > 0) {
+                    const bool calibrating = ext_wanted && !ext_allowed && ext_gate.calibrating();
+                    if (n_draft == 0 && !calibrating && model.draft_k > 0 && model.spec_ngram && remaining_gen > 0 && remaining_ctx > 0) {
                         const int cur_k = std::min({model.draft_k, 7, remaining_gen, remaining_ctx});
-                        n_draft = (cur_k > 0) ? model.try_draft_tokens(next_tok, pos, cur_k, drafts, 0) : 0;
+                        n_draft = (cur_k > 0) ? model.try_builtin_draft_tokens(next_tok, pos, cur_k, drafts, 0) : 0;
                     }
+                    if (n_draft == 0 && ext_wanted && !ext_allowed) ext_gate.began_plain();
                     if (n_draft > 0) {
                         verify_in[0] = next_tok;
                         for (int j = 0; j < n_draft; ++j) verify_in[j + 1] = drafts[j];

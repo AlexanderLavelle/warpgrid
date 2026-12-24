@@ -35,6 +35,8 @@
 #include "elastic_decode.hpp"
 #include "fitq_loader.hpp"
 #include "gguf_loader.hpp"
+#include "simd_activation.hpp"
+#include "draft_cost_gate.hpp"
 #include "metal/gguf_metal.hpp"
 #include <deque>
 #include "hw_affinity.hpp"
@@ -85,6 +87,42 @@ namespace ink {
 // without rigid 1:1 runqueue stalls on shared hosts; calling thread tid=0 is intentionally left unpinned
 // so HTTP/server threads are never constrained).
 // ---------------------------------------------------------------------------
+struct CpuPoolSpinBudget {
+    int64_t worker_us = 0;
+    int64_t main_us = 0;
+};
+
+/// Barrier spin budget. Mobile governors drop the core clock as soon as workers sleep between matmuls, so
+/// Android workers keep spinning across the short serial gaps of a forward pass and sleep once it ends.
+constexpr CpuPoolSpinBudget cpu_pool_spin_budget(bool android, int n_threads, int physical_p_cores) {
+    if (n_threads > physical_p_cores) return {0, 0};
+    return android ? CpuPoolSpinBudget{5000, 5000} : CpuPoolSpinBudget{50, 30};
+}
+
+/// One core per pool thread, fastest first, so the calling thread owns the prime core. Empty when the threads
+/// do not fit on distinct cores.
+inline std::vector<std::vector<int>> one_core_per_thread(std::vector<int> cpus, const std::vector<int64_t>& capacity,
+                                                         int n_threads) {
+    std::vector<std::vector<int>> out;
+    if (n_threads < 1 || (size_t)n_threads > cpus.size()) return out;
+    const auto cap = [&](int c) { return c >= 0 && (size_t)c < capacity.size() ? capacity[(size_t)c] : 0; };
+    std::stable_sort(cpus.begin(), cpus.end(), [&](int a, int b) { return cap(a) > cap(b); });
+    for (int i = 0; i < n_threads; ++i) out.push_back({cpus[(size_t)i]});
+    return out;
+}
+
+/// cpuinfo_max_freq of every CPU, 0 where unreadable.
+inline std::vector<int64_t> cpu_max_freqs_khz() {
+    std::vector<int64_t> khz(std::max(1u, std::thread::hardware_concurrency()), 0);
+#if defined(__linux__)
+    for (size_t c = 0; c < khz.size(); ++c) {
+        std::ifstream f("/sys/devices/system/cpu/cpu" + std::to_string(c) + "/cpufreq/cpuinfo_max_freq");
+        if (!(f >> khz[c])) khz[c] = 0;
+    }
+#endif
+    return khz;
+}
+
 class CpuThreadPool {
 public:
     using Fn = std::function<void(int, int)>;
@@ -166,11 +204,26 @@ public:
                 }
             }
         }
+#if defined(__ANDROID__)
+        if (pin_workers_) {
+            const auto allowed = hw::current_allowed_cpus();
+            const auto cpus = allowed.empty() ? topo.compute_cpus : hw::intersect_cpu_sets(topo.compute_cpus, allowed);
+            auto sets = one_core_per_thread(cpus, cpu_max_freqs_khz(), n_threads_);
+            if (!sets.empty()) worker_cpu_sets_ = std::move(sets);
+            pool_cpus_.clear();
+            for (const auto& set : worker_cpu_sets_) pool_cpus_.insert(pool_cpus_.end(), set.begin(), set.end());
+        }
+#endif
         // Only spin-wait when thread count fits within distinct physical P-cores (never spin SMT siblings
         // against each other or against tid=0 on the same physical core!).
         const int phys_p = std::max(1, topo.physical_p_cores);
-        worker_spin_us_ = (n_threads_ <= phys_p) ? kWorkerSpinWaitUs : 0;
-        main_spin_us_ = (n_threads_ <= phys_p) ? kMainSpinWaitUs : 0;
+#if defined(__ANDROID__)
+        const CpuPoolSpinBudget spin = cpu_pool_spin_budget(true, n_threads_, phys_p);
+#else
+        const CpuPoolSpinBudget spin = cpu_pool_spin_budget(false, n_threads_, phys_p);
+#endif
+        worker_spin_us_ = spin.worker_us;
+        main_spin_us_ = spin.main_us;
         gen_.store(0, std::memory_order_relaxed);
         done_workers_.store(0, std::memory_order_relaxed);
         sleeping_workers_.store(0, std::memory_order_relaxed);
@@ -191,14 +244,15 @@ public:
         if (n_tasks <= 0) return;
 #if defined(__ANDROID__)
         if (pin_workers_ && !worker_cpu_sets_.empty() && !worker_cpu_sets_[0].empty()) {
-            thread_local const CpuThreadPool* last_pinned_pool = nullptr;
-            thread_local uint64_t last_pinned_epoch = 0;
-            if (last_pinned_pool != this || last_pinned_epoch != pin_epoch_) {
-                if (hw::pin_current_thread_set_intersected(worker_cpu_sets_[0])) {
-                    last_pinned_pool = this;
-                    last_pinned_epoch = pin_epoch_;
-                }
+            thread_local const CpuThreadPool* kept_pool = nullptr;
+            thread_local uint64_t kept_epoch = 0;
+            thread_local hw::AffinityKeeper keeper;
+            if (kept_pool != this || kept_epoch != pin_epoch_) {
+                keeper = {};
+                kept_pool = this;
+                kept_epoch = pin_epoch_;
             }
+            keeper.ensure(worker_cpu_sets_[0], pool_cpus_, steady_us());
         }
 #endif
         if (n_threads_ == 1 || n_tasks == 1) {
@@ -216,20 +270,19 @@ public:
             cv_.notify_all();
         }
         drain(fn, n_tasks, 0);
-        // Wait for all workers: fast user-space pause spin (~150 us, zero sched_yield syscalls),
-        // then cleanly block on done_cv_ if any worker was preempted by the OS scheduler.
         const int want = n_threads_ - 1;
         if (done_workers_.load(std::memory_order_acquire) < want) {
             if (main_spin_us_ > 0) {
                 const auto wt0 = std::chrono::steady_clock::now();
                 int iter = 0;
-                while (done_workers_.load(std::memory_order_acquire) < want) {
-                    hw::cpu_pause();
-                    if ((++iter & 63) == 0) {
+                for (int done; (done = done_workers_.load(std::memory_order_acquire)) < want;) {
+                    hw::cpu_wait_while_equal(done_workers_, done);
+                    if ((++iter & kSpinClockMask) == 0) {
                         const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
                                             std::chrono::steady_clock::now() - wt0)
                                             .count();
                         if (us >= main_spin_us_) break;
+                        yield_after_long_spin(us);
                     }
                 }
             }
@@ -244,14 +297,35 @@ public:
     }
 
 private:
-    static constexpr int64_t kWorkerSpinWaitUs = 50;  // physical-core-only short spin (zero SMT contention, 0% idle CPU)
-    static constexpr int64_t kMainSpinWaitUs = 30;    // short barrier spin before done_cv_
+#if defined(__aarch64__) && defined(__linux__)
+    static constexpr int kSpinClockMask = 0;
+#else
+    static constexpr int kSpinClockMask = 63;
+#endif
+    static constexpr int64_t kSpinYieldUs = 200;
+
+    /// Long waits give the core away: a mobile scheduler can stack two pool threads on one core, where a pure
+    /// spinner would hold a whole timeslice while the thread it waits for cannot run.
+    static void yield_after_long_spin(int64_t us) {
+#if defined(__ANDROID__)
+        if (us >= kSpinYieldUs) std::this_thread::yield();
+#else
+        (void)us;
+#endif
+    }
     int n_threads_ = 1;
     bool pin_workers_ = false;
     uint64_t pin_epoch_ = 0;
     int64_t worker_spin_us_ = 0;
     int64_t main_spin_us_ = 0;
     std::vector<std::vector<int>> worker_cpu_sets_;
+    std::vector<int> pool_cpus_;
+
+    static int64_t steady_us() {
+        return std::chrono::duration_cast<std::chrono::microseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
     std::vector<uint8_t> worker_is_ecore_;
     std::vector<std::thread> workers_;
     std::mutex mu_, done_mu_;
@@ -289,6 +363,9 @@ private:
         if (pin_workers_ && (size_t)tid < worker_cpu_sets_.size() && !worker_cpu_sets_[(size_t)tid].empty()) {
             hw::pin_current_thread_set_intersected(worker_cpu_sets_[(size_t)tid]);
         }
+#if defined(__ANDROID__)
+        hw::AffinityKeeper keeper;
+#endif
         const int want = n_threads_ - 1;
         uint64_t seen = 0;
         for (;;) {
@@ -300,16 +377,16 @@ private:
                 for (;;) {
                     cur = gen_.load(std::memory_order_acquire);
                     if (cur != seen || quit_.load(std::memory_order_acquire)) break;
-                    hw::cpu_pause();
-                    if ((++iter & 63) == 0) {
+                    hw::cpu_wait_while_equal(gen_, seen);
+                    if ((++iter & kSpinClockMask) == 0) {
                         const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
                                             std::chrono::steady_clock::now() - spin_t0)
                                             .count();
                         if (us >= worker_spin_us_) break;
+                        yield_after_long_spin(us);
                     }
                 }
             }
-            // 2) If still idle after kWorkerSpinWaitUs, drop cleanly into futex sleep (0% CPU between requests).
             if (cur == seen && !quit_.load(std::memory_order_acquire)) {
                 std::unique_lock<std::mutex> lk(mu_);
                 sleeping_workers_.fetch_add(1, std::memory_order_seq_cst);
@@ -321,6 +398,9 @@ private:
             }
             if (quit_.load(std::memory_order_acquire)) return;
             seen = cur;
+#if defined(__ANDROID__)
+            if (pin_workers_) keeper.ensure(worker_cpu_sets_[(size_t)tid], pool_cpus_, steady_us());
+#endif
             const Fn* fn = fn_;
             const int n = n_tasks_;
             if (fn) drain(*fn, n, tid);
@@ -335,6 +415,7 @@ private:
 
     void stop() {
         quit_.store(true, std::memory_order_seq_cst);
+        gen_.fetch_add(1, std::memory_order_seq_cst);
         {
             std::lock_guard<std::mutex> lk(mu_);
             cv_.notify_all();
@@ -749,15 +830,13 @@ struct RopeTable {
 };
 
 inline void rms_norm_row(const float* x, const float* w, float* y, int n, float eps, float weight_offset = 0.0f) {
-    double ss = 0.0;
-    for (int i = 0; i < n; ++i) ss += (double)x[i] * x[i];
+    const double ss = sum_squares_f64(x, n);
     float r = (float)(1.0 / std::sqrt(ss / n + eps));
     for (int i = 0; i < n; ++i) y[i] = x[i] * r * (w[i] + weight_offset);
 }
 
 inline void rms_norm_row_unweighted(const float* x, float* y, int n, float eps) {
-    double ss = 0.0;
-    for (int i = 0; i < n; ++i) ss += (double)x[i] * x[i];
+    const double ss = sum_squares_f64(x, n);
     float r = (float)(1.0 / std::sqrt(ss / n + eps));
     for (int i = 0; i < n; ++i) y[i] = x[i] * r;
 }
@@ -770,8 +849,7 @@ inline float ffn_gate_act(float x, bool geglu) {
 }
 
 inline void rms_norm_no_weight_row(const float* x, float* y, int n, float eps) {
-    double ss = 0.0;
-    for (int i = 0; i < n; ++i) ss += (double)x[i] * x[i];
+    const double ss = sum_squares_f64(x, n);
     float r = (float)(1.0 / std::sqrt(ss / n + eps));
     for (int i = 0; i < n; ++i) y[i] = x[i] * r;
 }
@@ -935,6 +1013,7 @@ public:
     void set_external_drafter(std::function<int(const int32_t*, int32_t, int32_t, int32_t*)> fn) {
         std::lock_guard<std::mutex> lk(mu_);
         external_drafter_fn = std::move(fn);
+        external_gate_.clear();
     }
     // Optional C99 Accelerator / NPU plugin (--plugin <lib.so|lib.dll> [--plugin-config <str>]).
     std::string plugin_path;
@@ -2628,6 +2707,10 @@ public:
             if (!external_drafter_fn) {
                 return draft_tokens_unlocked(anchor_tok, pos, eff_k, out_drafts, slot_id, true);
             }
+            if (!external_gate_[slot_id].allow(now_us(), pos)) {
+                return draft_without_external_unlocked(anchor_tok, pos, eff_k, out_drafts, slot_id);
+            }
+            external_gate_[slot_id].began_round();
             ext_fn = external_drafter_fn;
             vocab_limit = (cfg.n_vocab_tokens > 0) ? cfg.n_vocab_tokens : cfg.vocab_size;
             if (slot_id >= 0 && slot_id < (int)slot_history_.size()) {
@@ -2653,6 +2736,29 @@ public:
         }
         std::lock_guard<std::mutex> lk(mu_);
         return draft_tokens_unlocked(anchor_tok, pos, eff_k, out_drafts, slot_id, true);
+    }
+
+    /// N-gram fallback for a step the cost gate took from the external drafter; a miss is a plain decode step.
+    int draft_without_external_unlocked(int32_t anchor_tok, int pos, int k, int32_t* out_drafts, int slot_id) {
+        const int n = external_gate_[slot_id].calibrating()
+                          ? 0
+                          : draft_tokens_unlocked(anchor_tok, pos, k, out_drafts, slot_id, true);
+        if (n <= 0) external_gate_[slot_id].began_plain();
+        return n;
+    }
+
+    static int64_t now_us() {
+        return std::chrono::duration_cast<std::chrono::microseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
+
+    std::map<int, DraftCostGate> external_gate_;
+
+    /// Drafts from the built-in drafter only, never calling the external one.
+    int try_builtin_draft_tokens(int32_t anchor_tok, int pos, int k, int32_t* out_drafts, int slot_id = 0) {
+        std::lock_guard<std::mutex> lk(mu_);
+        return draft_tokens_unlocked(anchor_tok, pos, k, out_drafts, slot_id, true);
     }
 
     void draft_tokens(int32_t anchor_tok, int pos, int k, int32_t* out_drafts, int slot_id = 0,
@@ -5142,6 +5248,13 @@ private:
     // (Q/K/V share x_norm, gate/up share x_norm). T >= kQ8PackMinT: each task quantizes one 8-token panel
     // and packs it for the 4x8 GEMM.
     void quantize_act(const float* x, int T, int64_t K, gguf::Q8ActBuffer& buf) {
+        if (gguf::q8_tile_active()) {
+            buf.resize_tiled(T, K);
+            if (T == 1) buf.quantize_tile_panel(x, 0);
+            else pool_.run(buf.tile_panels(), [&](int p, int) { buf.quantize_tile_panel(x, p); });
+            buf.mark_tiled();
+            return;
+        }
         buf.resize(T, K);
         if (T == 1) {
             buf.quantize_rows(x, 0, 1);
@@ -5244,6 +5357,140 @@ private:
         }
     }
 
+    /// y = W x for prefill with one thread driving the cluster's shared SME2 unit while the others run SMMLA tiles.
+    /// Both kernels are bit-identical to q8_dot_scalar, so the split never changes the result.
+    void matmul_hetero(const GgufMatrix& W, const gguf::Q8ActBuffer& xq, int T, float* y, const float* bias,
+                       CpuThreadPool& pool) {
+        const int64_t N = W.N, K = W.K;
+        if (sme_src_ != &xq || sme_gen_ != xq.generation() || sme_type_ != W.type || sme_T_ != T) {
+            sme_act_.resize(T, K, W.type);
+            pool.run(sme_act_.panels(), [&](int p, int) { sme_act_.pack(xq, p); });
+            sme_src_ = &xq;
+            sme_gen_ = xq.generation();
+            sme_type_ = W.type;
+            sme_T_ = T;
+        }
+        constexpr int kTokenBlock = 128;
+        constexpr int64_t kSmeTail = 32;
+        for (int tb = 0; tb < T; tb += kTokenBlock) {
+            const int te = std::min(T, tb + kTokenBlock);
+            gguf::RowSplit split(N);
+            std::atomic<bool> sme_taken{false};
+            const auto tiles = [&](int64_t n0, int64_t n1) {
+                alignas(16) float out[4 * gguf::kQ8Panel];
+                const uint8_t* rows[4];
+                for (int64_t n = n0; n < n1; n += 4) {
+                    const int nr = (int)std::min<int64_t>(4, n1 - n);
+                    for (int i = 0; i < 4; ++i) rows[i] = W.row(n + std::min(i, nr - 1));
+                    for (int t0 = tb; t0 < te; t0 += gguf::kQ8Panel) {
+                        const int nt = std::min(gguf::kQ8Panel, te - t0);
+                        gguf::q8_tile_4xn_fn(W.type, nt)(rows, xq.tile_panel(t0 / gguf::kQ8Panel), K, out);
+                        for (int t = 0; t < nt; ++t) {
+                            float* yt = y + (size_t)(t0 + t) * N + n;
+                            for (int i = 0; i < nr; ++i) yt[i] = out[i * gguf::kQ8Panel + t] + (bias ? bias[n + i] : 0.0f);
+                        }
+                    }
+                }
+            };
+            pool.run(pool.size(), [&](int, int tid) {
+                if (on_fastest_cpu()) sme_tid_.store(tid, std::memory_order_relaxed);
+                int64_t n0, n1;
+                if (sme_tid_.load(std::memory_order_relaxed) == tid && !sme_taken.exchange(true)) {
+                    alignas(64) float out[gguf::kSmeTokens * gguf::kSmeRows];
+                    while (split.take_front(gguf::kSmeRows, n0, n1)) {
+                        if (n1 - n0 < gguf::kSmeRows) {
+                            tiles(n0, n1);
+                            continue;
+                        }
+                        sme_w_.prepare(W.type, W.row(n0), (size_t)(W.row(1) - W.row(0)), K);
+                        for (int t0 = tb; t0 < te; t0 += gguf::kSmeTokens) {
+                            const int nt = std::min(gguf::kSmeTokens, te - t0);
+                            gguf::sme2_stream_gemm(sme_w_, sme_act_, t0 / gguf::kSmeTokens, out);
+                            for (int t = 0; t < nt; ++t) {
+                                float* yt = y + (size_t)(t0 + t) * N + n0;
+                                const float* ot = out + t * gguf::kSmeRows;
+                                for (int i = 0; i < gguf::kSmeRows; ++i) yt[i] = ot[i] + (bias ? bias[n0 + i] : 0.0f);
+                            }
+                        }
+                    }
+                    return;
+                }
+                while (split.take_back(4, sme_taken.load(std::memory_order_relaxed) ? kSmeTail : 0, n0, n1)) tiles(n0, n1);
+            });
+        }
+    }
+
+    /// Whether the calling thread currently runs on the highest-clocked core.
+    static bool on_fastest_cpu() {
+#if defined(__linux__)
+        static const int fastest = [] {
+            const auto khz = cpu_max_freqs_khz();
+            const auto it = std::max_element(khz.begin(), khz.end());
+            return *it > 0 ? (int)(it - khz.begin()) : -1;
+        }();
+        return fastest >= 0 && sched_getcpu() == fastest;
+#else
+        return false;
+#endif
+    }
+
+    gguf::Sme2ActPanels sme_act_;
+    gguf::Sme2WeightPack sme_w_;
+    const gguf::Q8ActBuffer* sme_src_ = nullptr;
+    uint64_t sme_gen_ = 0;
+    uint32_t sme_type_ = 0;
+    int sme_T_ = 0;
+    std::atomic<int> sme_tid_{0};
+
+    /// y = W x over the ARM64 SDOT (T = 1) or SMMLA (T > 1) tiles; bit-identical to q8_dot_scalar per output.
+    void matmul_tiled(const GgufMatrix& W, const gguf::Q8ActBuffer& xq, int T, float* y, const float* bias,
+                      CpuThreadPool& pool) {
+        if (T >= gguf::kSmeMinT && pool.size() > 1 && gguf::q8_isa_override() < 0 && gguf::sme2_stream_available() &&
+            gguf::sme2_stream_supported(W.type)) {
+            matmul_hetero(W, xq, T, y, bias, pool);
+            return;
+        }
+        const int64_t N = W.N, K = W.K;
+        const int64_t nthr = pool.size();
+        const int64_t want = (N + nthr * 8 - 1) / (nthr * 8);
+        const int64_t chunk = std::clamp<int64_t>((want + 3) / 4 * 4, 16, T == 1 ? 256 : 64);
+        const int panels = xq.tile_panels();
+        const gguf::Q8Tile4x1Fn one = gguf::q8_tile_4x1_fn(W.type);
+        pool.run((int)((N + chunk - 1) / chunk), [&](int task, int) {
+            const int64_t n0 = (int64_t)task * chunk, n1 = std::min(N, n0 + chunk);
+            alignas(16) float out[4 * gguf::kQ8Panel];
+            const uint8_t* rows[4];
+            for (int p = 0; p < panels; ++p) {
+                const int t0 = p * gguf::kQ8Panel, nt = std::min(gguf::kQ8Panel, T - t0);
+                const gguf::Q8GemmFn many = T > 1 ? gguf::q8_tile_4xn_fn(W.type, nt) : nullptr;
+                const gguf::Q8Panel xp = T > 1 ? xq.tile_panel(p) : gguf::Q8Panel{};
+                const int stride = T > 1 ? gguf::kQ8Panel : 1;
+                for (int64_t n = n0; n < n1; n += 4) {
+                    const int nr = (int)std::min<int64_t>(4, n1 - n);
+                    for (int i = 0; i < 4; ++i) rows[i] = W.row(n + std::min(i, nr - 1));
+                    if (T > 1) many(rows, xp, K, out);
+                    else one(rows, xq.row(0), K, out);
+                    for (int t = 0; t < nt; ++t) {
+                        float* yt = y + (size_t)(t0 + t) * N + n;
+                        for (int i = 0; i < nr; ++i) yt[i] = out[i * stride + t] + (bias ? bias[n + i] : 0.0f);
+                    }
+                }
+            }
+        });
+    }
+
+    /// Runs fn(t) for every token, on the pool once min_t tokens pay for the dispatch.
+    template <class F>
+    void for_each_token(int T, int min_t, const F& fn) {
+        if (T < min_t) {
+            for (int t = 0; t < T; ++t) fn(t);
+            return;
+        }
+        pool_.run(T, [&](int t, int) { fn(t); });
+    }
+    static constexpr int kParallelLightMinT = 12;
+    static constexpr int kParallelHeavyMinT = 2;
+
     void matmul(const GgufMatrix& W, const float* x, int T, float* y, const std::vector<float>* bias = nullptr,
                 const gguf::Q8ActBuffer* xq = nullptr) {
         if (W.fitq) {
@@ -5265,6 +5512,10 @@ private:
             if (!xq || xq->T() < T || xq->K() != K) {
                 quantize_act(x, T, K, actq_tmp_);
                 xq = &actq_tmp_;
+            }
+            if (xq->tiled()) {
+                matmul_tiled(W, *xq, T, y, has_bias ? bias->data() : nullptr, active_pool);
+                return;
             }
             const gguf::Q8Gemm16x16Fn gemm16 = T >= gguf::kQ8PackMinT ? gguf::q8_gemm_16x16_sme2_fn(W.type) : nullptr;
             if (gemm16 && xq->packed()) {
@@ -6916,20 +7167,20 @@ private:
             const float inv_sqrt2 = 0.7071067811865475244f;
             const float tok_scale = std::sqrt((float)P) * inv_sqrt2;
             const float proj_eps = cfg.rms_eps * (float)D;
-            for (int t = 0; t < T; ++t) {
+            for_each_token(T, kParallelHeavyMinT, [&](int t) {
                 float* pt = ple_.data() + (size_t)t * ple_tot;
                 gguf::dequant_row(per_layer_tok_embd.type, per_layer_tok_embd.row(toks[t]), pt, (int64_t)ple_tot);
                 for (size_t i = 0; i < ple_tot; ++i) pt[i] *= tok_scale;
-            }
+            });
             matmul(per_layer_model_proj, x_.data(), T, ple_proj_tmp_.data());
-            for (int t = 0; t < T; ++t) {
+            for_each_token(T, kParallelHeavyMinT, [&](int t) {
                 for (int l = 0; l < cfg.num_layers; ++l) {
                     float* pr = ple_proj_tmp_.data() + ((size_t)t * (size_t)cfg.num_layers + (size_t)l) * (size_t)P;
                     float* pt = ple_.data() + ((size_t)t * (size_t)cfg.num_layers + (size_t)l) * (size_t)P;
                     rms_norm_row(pr, per_layer_proj_norm.data(), pr, P, proj_eps);
                     for (int p = 0; p < P; ++p) pt[p] += pr[p] * inv_sqrt2;
                 }
-            }
+            });
         }
 
         using clk = std::chrono::steady_clock;
@@ -7084,8 +7335,9 @@ private:
             const VkLayerIds& vid = vk_ids_[(size_t)l];
             const VkLayerIds& pid = plugin_ids_[(size_t)l];
             auto t0 = clk::now();
-            for (int t = 0; t < T; ++t)
+            for_each_token(T, kParallelLightMinT, [&](int t) {
                 rms_norm_row(x_.data() + (size_t)t * D, L.attn_norm.data(), xn_.data() + (size_t)t * D, D, cfg.rms_eps, cfg.rms_weight_offset);
+            });
             const bool use_rope = layer_uses_rope(l, cfg.no_rope_layer_step);
             if (cfg.is_mla) {
                 const int d_c = cfg.kv_lora_rank, d_q = cfg.q_lora_rank;
@@ -7141,7 +7393,7 @@ private:
                     std::memcpy(v_.data(), k_.data(), (size_t)T * l_kvd * sizeof(float));
                 }
                 const bool is_swa_ring_layer = swa_ring_mode_ && L.is_swa && L.has_kv;
-                for (int t = 0; t < T; ++t) {
+                for_each_token(T, kParallelHeavyMinT, [&](int t) {
                     const float* cs = cs_buf + (size_t)t * l_rdim;
                     for (int h = 0; h < Hq; ++h) {
                         float* qh = q_.data() + (size_t)t * l_qd + (size_t)h * l_hd;
@@ -7161,7 +7413,7 @@ private:
                             }
                         }
                     }
-                }
+                });
             }
             auto t1 = clk::now();
             if (cfg.is_mla) {
@@ -7188,15 +7440,14 @@ private:
             }
             auto t2 = clk::now();
             project(L.wo, vid.o, att_.data(), T, tmp_d_.data(), nullptr, nullptr, pid.o);
-            if (!L.post_attn_norm.empty()) {
-                for (int t = 0; t < T; ++t) {
-                    float* row = tmp_d_.data() + (size_t)t * D;
+            for_each_token(T, kParallelLightMinT, [&](int t) {
+                float* row = tmp_d_.data() + (size_t)t * D;
+                float* xt = x_.data() + (size_t)t * D;
+                if (!L.post_attn_norm.empty())
                     rms_norm_row(row, L.post_attn_norm.data(), row, D, cfg.rms_eps, cfg.rms_weight_offset);
-                }
-            }
-            for (size_t i = 0; i < (size_t)T * D; ++i) x_[i] += tmp_d_[i];
-            for (int t = 0; t < T; ++t)
-                rms_norm_row(x_.data() + (size_t)t * D, L.ffn_norm.data(), xn_.data() + (size_t)t * D, D, cfg.rms_eps, cfg.rms_weight_offset);
+                for (int i = 0; i < D; ++i) xt[i] += row[i];
+                rms_norm_row(xt, L.ffn_norm.data(), xn_.data() + (size_t)t * D, D, cfg.rms_eps, cfg.rms_weight_offset);
+            });
             auto t3 = clk::now();
             if (L.is_moe) {
                 forward_moe_ffn(l, L, T);
@@ -7207,33 +7458,38 @@ private:
                 float* ys[2] = {gate_.data(), up_.data()};
                 const std::vector<float>* bs[2] = {nullptr, nullptr};
                 project_group(2, W, ids, xn_.data(), T, D, ys, bs, pids);
-                for (size_t i = 0; i < (size_t)T * I; ++i) {
-                    gate_[i] = ffn_gate_act(gate_[i], cfg.use_geglu || cfg.is_gemma4) * up_[i];
-                }
-                project(L.w_down, vid.down, gate_.data(), T, tmp_d_.data(), nullptr, nullptr, pid.down);
-                if (!L.post_ffw_norm.empty()) {
-                    for (int t = 0; t < T; ++t) {
-                        float* row = tmp_d_.data() + (size_t)t * D;
-                        rms_norm_row(row, L.post_ffw_norm.data(), row, D, cfg.rms_eps, cfg.rms_weight_offset);
+                const bool geglu = cfg.use_geglu || cfg.is_gemma4;
+                for_each_token(T, kParallelHeavyMinT, [&](int t) {
+                    float* g = gate_.data() + (size_t)t * I;
+                    const float* u = up_.data() + (size_t)t * I;
+                    if (geglu) {
+                        geglu_row(g, u, I);
+                    } else {
+                        for (int i = 0; i < I; ++i) g[i] = ffn_gate_act(g[i], false) * u[i];
                     }
-                }
-                for (size_t i = 0; i < (size_t)T * D; ++i) x_[i] += tmp_d_[i];
+                });
+                project(L.w_down, vid.down, gate_.data(), T, tmp_d_.data(), nullptr, nullptr, pid.down);
+                for_each_token(T, kParallelLightMinT, [&](int t) {
+                    float* row = tmp_d_.data() + (size_t)t * D;
+                    float* xt = x_.data() + (size_t)t * D;
+                    if (!L.post_ffw_norm.empty())
+                        rms_norm_row(row, L.post_ffw_norm.data(), row, D, cfg.rms_eps, cfg.rms_weight_offset);
+                    for (int i = 0; i < D; ++i) xt[i] += row[i];
+                });
                 if (cfg.ple_dim > 0 && L.inp_gate.data && L.ple_proj.data) {
                     const int P = cfg.ple_dim;
                     matmul(L.inp_gate, x_.data(), T, ple_g_.data());
                     for (int t = 0; t < T; ++t) {
-                        float* gt = ple_g_.data() + (size_t)t * (size_t)P;
                         const float* pt = ple_.data() + ((size_t)t * (size_t)cfg.num_layers + (size_t)l) * (size_t)P;
-                        for (int p = 0; p < P; ++p) gt[p] = gelu_tanh_f32(gt[p]) * pt[p];
+                        geglu_row(ple_g_.data() + (size_t)t * (size_t)P, pt, P);
                     }
                     matmul(L.ple_proj, ple_g_.data(), T, tmp_d_.data());
-                    if (!L.post_norm.empty()) {
-                        for (int t = 0; t < T; ++t) {
-                            float* row = tmp_d_.data() + (size_t)t * D;
-                            rms_norm_row(row, L.post_norm.data(), row, D, cfg.rms_eps);
-                        }
-                    }
-                    for (size_t i = 0; i < (size_t)T * D; ++i) x_[i] += tmp_d_[i];
+                    for_each_token(T, kParallelLightMinT, [&](int t) {
+                        float* row = tmp_d_.data() + (size_t)t * D;
+                        float* xt = x_.data() + (size_t)t * D;
+                        if (!L.post_norm.empty()) rms_norm_row(row, L.post_norm.data(), row, D, cfg.rms_eps);
+                        for (int i = 0; i < D; ++i) xt[i] += row[i];
+                    });
                 }
             }
             if (L.layer_output_scale != 1.0f) {
@@ -7265,13 +7521,14 @@ private:
         logits_.resize((size_t)n_logits * cfg.vocab_size);
         project(output, vk_out_, hn.data(), n_logits, logits_.data(), nullptr, nullptr, plugin_out_);
         const float fcap = cfg.final_logit_softcap;
-        const float inv_fcap = fcap > 0.0f ? (1.0f / fcap) : 0.0f;
         for (int i = 0; i < n_logits; ++i) {
             float* lr = logits_.data() + (size_t)i * cfg.vocab_size;
             if (fcap > 0.0f) {
-                for (int vi = 0; vi < cfg.n_vocab_tokens; ++vi) {
-                    lr[vi] = fcap * std::tanh(lr[vi] * inv_fcap);
-                }
+                const int span = 16384;
+                pool_.run((cfg.n_vocab_tokens + span - 1) / span, [&](int task, int) {
+                    const int v0 = task * span;
+                    softcap_row(lr + v0, std::min(span, cfg.n_vocab_tokens - v0), fcap);
+                });
             }
             for (int vi = cfg.n_vocab_tokens; vi < cfg.vocab_size; ++vi) lr[vi] = -std::numeric_limits<float>::infinity();
         }
