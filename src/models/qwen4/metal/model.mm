@@ -7,6 +7,7 @@
 #include <dispatch/dispatch.h>
 #include "models/qwen4/metal/model.hpp"
 #include "models/qwen4/fitq_weights.hpp"
+#include "fitq2_loader.hpp"
 #include "metal/metal_smallbox.hpp"
 #include "ngram_drafter.hpp"
 #include "telemetry.hpp"
@@ -113,6 +114,7 @@ struct MetalQ4Linear {
     bool is_fp8 = false;
     bool is_nvfp4 = false;
     bool is_fitq_packed = false;
+    bool is_fitq2_packed = false;
     bool is_fitq_plain8 = false;
     bool is_fitq_int8row = false;
     id<MTLBuffer> w = nil;
@@ -193,6 +195,7 @@ struct MetalQ4PLEWeights {
     // NVMe pread() PLE mode (saves ~19.1 GiB wired GPU RAM)
     bool nvme_mode = false;
     bool fitq_mode = false;
+    bool fitq2_mode = false;
     std::vector<int64_t> h_multipliers;
     std::vector<int64_t> h_head_vocab_sizes;
     std::vector<int64_t> h_head_offsets;
@@ -296,6 +299,7 @@ struct MetalQ4LayerWeights {
     bool moe_is_q3 = false;
     bool moe_is_fp8 = false;
     bool moe_is_fitq = false;
+    bool moe_is_fitq2 = false;
     bool fitq_moe_le4 = false;
     uint32_t fitq_gu_rot_in = 1u;
     uint32_t fitq_gu_rot_out = 1u;
@@ -429,6 +433,18 @@ struct Qwen4Model::Impl {
     id<MTLComputePipelineState> pso_fitq_packed_gemv_splitk8_sc[7] = {nil};
     id<MTLComputePipelineState> pso_fitq_packed_gemv_rot128_sc[7] = {nil};
     id<MTLComputePipelineState> pso_fitq_packed_gemm_mpp_sc[7] = {nil};
+    id<MTLComputePipelineState> pso_fitq2_packed_gemv_sc[15] = {nil};
+    id<MTLComputePipelineState> pso_fitq2_packed_gemv_splitk4_sc[15] = {nil};
+    id<MTLComputePipelineState> pso_fitq2_packed_gemv_splitk8_sc[15] = {nil};
+    id<MTLComputePipelineState> pso_fitq2_packed_gemv_rot128_sc[15] = {nil};
+    id<MTLComputePipelineState> pso_fitq2_packed_gemm_mpp_sc[15] = {nil};
+    id<MTLComputePipelineState> pso_fitq2_packed_gemm = nil;
+    id<MTLComputePipelineState> pso_fitq2_moe_gu = nil;
+    id<MTLComputePipelineState> pso_fitq2_moe_dn = nil;
+    id<MTLComputePipelineState> pso_fitq2_moe_fused_gu = nil;
+    id<MTLComputePipelineState> pso_fitq2_moe_gu_unrot128 = nil;
+    id<MTLComputePipelineState> pso_fitq2_moe_fused_dn = nil;
+    id<MTLComputePipelineState> pso_fitq2_moe_dn_unrot128_w = nil;
     id<MTLComputePipelineState> pso_fitq_plain8_gemv = nil;
     id<MTLComputePipelineState> pso_fitq_plain8_gemv_4row = nil;
     id<MTLComputePipelineState> pso_fitq_plain8_gemv_splitk4 = nil;
@@ -712,7 +728,9 @@ struct Qwen4Model::Impl {
     id<MTLBuffer> b_lin_ab = nil;
     id<MTLBuffer> b_lin_out = nil;
     FitqFile fitq_file;
+    fitq2::Fitq2ModelArchive fitq2_archive;
     bool is_fitq_model = false;
+    bool is_fitq2_model = false;
     id<MTLBuffer> b_fitq_x_rot = nil;
     id<MTLBuffer> b_fitq_y_tilde = nil;
     id<MTLBuffer> b_fitq_moe_gu_tilde = nil;
@@ -1350,6 +1368,31 @@ struct Qwen4Model::Impl {
             pso_fitq_packed_gemv_rot128_sc[cid] = make_fitq_sc_pso("fitq_packed_gemv_rot128_sc", cid);
             pso_fitq_packed_gemm_mpp_sc[cid] = make_fitq_sc_pso("fitq_packed_gemm_mpp_sc", cid);
         }
+        auto make_fitq2_sc_pso = [&](const char* name, uint32_t ci) -> id<MTLComputePipelineState> {
+            MTLFunctionConstantValues* cv = [[MTLFunctionConstantValues alloc] init];
+            [cv setConstantValue:&ci type:MTLDataTypeUInt atIndex:20];
+            NSError* fn_err = nil;
+            id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]
+                                           constantValues:cv
+                                                    error:&fn_err];
+            if (!fn) return nil;
+            NSError* ps_err = nil;
+            return [dev newComputePipelineStateWithFunction:fn error:&ps_err];
+        };
+        for (uint32_t ci = 0u; ci < 15u; ++ci) {
+            pso_fitq2_packed_gemv_sc[ci] = make_fitq2_sc_pso("fitq2_packed_gemv_sc", ci);
+            pso_fitq2_packed_gemv_splitk4_sc[ci] = make_fitq2_sc_pso("fitq2_packed_gemv_splitk4_sc", ci);
+            pso_fitq2_packed_gemv_splitk8_sc[ci] = make_fitq2_sc_pso("fitq2_packed_gemv_splitk8_sc", ci);
+            pso_fitq2_packed_gemv_rot128_sc[ci] = make_fitq2_sc_pso("fitq2_packed_gemv_rot128_sc", ci);
+            pso_fitq2_packed_gemm_mpp_sc[ci] = make_fitq2_sc_pso("fitq2_packed_gemm_mpp_sc", ci);
+        }
+        pso_fitq2_packed_gemm = make_pso("fitq2_packed_gemm_f32", true);
+        pso_fitq2_moe_gu = make_pso("fitq2_qwen4_moe_gate_up_f32", true);
+        pso_fitq2_moe_dn = make_pso("fitq2_qwen4_moe_down_f32", true);
+        pso_fitq2_moe_fused_gu = make_pso("fitq2_qwen4_moe_fused_gu_swiglu_rot_f32", true);
+        pso_fitq2_moe_gu_unrot128 = make_pso("fitq2_qwen4_moe_gu_unrot128_f32", true);
+        pso_fitq2_moe_fused_dn = make_pso("fitq2_qwen4_moe_fused_dn_unrot_reduce_bf16", true);
+        pso_fitq2_moe_dn_unrot128_w = make_pso("fitq2_qwen4_moe_dn_unrot128_weighted_f32", true);
         pso_fitq_plain8_gemv = make_pso("fitq_plain8_gemv_f32", true);
         pso_fitq_plain8_gemv_4row = make_pso("fitq_plain8_gemv_4row_f32", true);
         pso_fitq_plain8_gemv_splitk4 = make_pso("fitq_plain8_gemv_splitk4_f32", true);
@@ -1619,7 +1662,7 @@ struct Qwen4Model::Impl {
                        uint32_t M, uint32_t N, uint32_t K, bool out_fp32,
                        bool reuse_fitq_x_rot = false)
     {
-        if (W.is_fitq_packed || W.is_fitq_plain8) {
+        if (W.is_fitq_packed || W.is_fitq2_packed || W.is_fitq_plain8) {
             const uint32_t rot_in = std::max(1u, W.fitq_rot_in);
             const uint32_t rot_out = std::max(1u, W.fitq_rot_out);
             if (!reuse_fitq_x_rot) {
@@ -1655,11 +1698,59 @@ struct Qwen4Model::Impl {
                 }
             }
 
-            const uint32_t cid_clamped = std::min<uint32_t>(W.fitq_code_id, 6u);
+            const uint32_t cid_clamped = W.is_fitq2_packed ? std::min<uint32_t>(W.fitq_code_id, 14u) : std::min<uint32_t>(W.fitq_code_id, 6u);
             const bool direct_f32 = out_fp32 && rot_out == 1u && W.fitq_out_signs == nil && Y_f32 != nil;
             id<MTLBuffer> y_mid = direct_f32 ? Y_f32 : b_fitq_y_tilde;
             const size_t y_mid_off = direct_f32 ? y_f32_off : 0u;
-            if (W.is_fitq_packed) {
+            if (W.is_fitq2_packed) {
+                Q4FitqPackedParams pp{M, N, K, cid_clamped, W.fitq_W, W.fitq_unit, W.fitq_centre};
+                if (M == 1u && N <= 2048u && K >= 2048u && pso_fitq2_packed_gemv_splitk8_sc[cid_clamped] != nil) {
+                    [enc setComputePipelineState:pso_fitq2_packed_gemv_splitk8_sc[cid_clamped]];
+                    [enc setBuffer:b_fitq_x_rot offset:0 atIndex:0];
+                    [enc setBuffer:W.w offset:W.w_off atIndex:1];
+                    [enc setBuffer:W.w_sc offset:W.w_sc_off atIndex:2];
+                    [enc setBuffer:y_mid offset:y_mid_off atIndex:3];
+                    [enc setBytes:&pp length:sizeof(pp) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(N >> 4u, 1u, 1u)
+                        threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+                } else if (M == 1u && pso_fitq2_packed_gemv_splitk4_sc[cid_clamped] != nil && (K >= 64u)) {
+                    [enc setComputePipelineState:pso_fitq2_packed_gemv_splitk4_sc[cid_clamped]];
+                    [enc setBuffer:b_fitq_x_rot offset:0 atIndex:0];
+                    [enc setBuffer:W.w offset:W.w_off atIndex:1];
+                    [enc setBuffer:W.w_sc offset:W.w_sc_off atIndex:2];
+                    [enc setBuffer:y_mid offset:y_mid_off atIndex:3];
+                    [enc setBytes:&pp length:sizeof(pp) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(N >> 4u, 1u, 1u)
+                        threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+                } else if (M == 1u) {
+                    [enc setComputePipelineState:pso_fitq2_packed_gemv_sc[cid_clamped]];
+                    [enc setBuffer:b_fitq_x_rot offset:0 atIndex:0];
+                    [enc setBuffer:W.w offset:W.w_off atIndex:1];
+                    [enc setBuffer:W.w_sc offset:W.w_sc_off atIndex:2];
+                    [enc setBuffer:y_mid offset:y_mid_off atIndex:3];
+                    [enc setBytes:&pp length:sizeof(pp) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(N >> 4u, 1u, 1u)
+                        threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+                } else if (M >= 4u && pso_fitq2_packed_gemm_mpp_sc[cid_clamped] != nil) {
+                    [enc setComputePipelineState:pso_fitq2_packed_gemm_mpp_sc[cid_clamped]];
+                    [enc setBuffer:b_fitq_x_rot offset:0 atIndex:0];
+                    [enc setBuffer:W.w offset:W.w_off atIndex:1];
+                    [enc setBuffer:W.w_sc offset:W.w_sc_off atIndex:2];
+                    [enc setBuffer:y_mid offset:y_mid_off atIndex:3];
+                    [enc setBytes:&pp length:sizeof(pp) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake((N + 63u) >> 6u, (M + 31u) >> 5u, 1u)
+                        threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+                } else {
+                    [enc setComputePipelineState:pso_fitq2_packed_gemm];
+                    [enc setBuffer:b_fitq_x_rot offset:0 atIndex:0];
+                    [enc setBuffer:W.w offset:W.w_off atIndex:1];
+                    [enc setBuffer:W.w_sc offset:W.w_sc_off atIndex:2];
+                    [enc setBuffer:y_mid offset:y_mid_off atIndex:3];
+                    [enc setBytes:&pp length:sizeof(pp) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(N >> 4u, M, 1u)
+                        threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+                }
+            } else if (W.is_fitq_packed) {
                 Q4FitqPackedParams pp{M, N, K, W.fitq_code_id, W.fitq_W, W.fitq_unit, W.fitq_centre};
                 if (M == 1u && N <= 2048u && K >= 2048u && pso_fitq_packed_gemv_splitk8_sc[cid_clamped] != nil) {
                     [enc setComputePipelineState:pso_fitq_packed_gemv_splitk8_sc[cid_clamped]];
@@ -1850,8 +1941,8 @@ struct Qwen4Model::Impl {
         hc_inj_used_part = false;
         if (T >= 1u && T <= 8u && lowrank <= 256u && (lowrank & 3u) == 0u && (hc_D & 3u) == 0u &&
             !w.input_mix_weight_down.is_nvfp4 && !w.input_mix_weight_up.is_nvfp4 &&
-            !w.input_mix_weight_down.is_fitq_packed && !w.input_mix_weight_down.is_fitq_plain8 &&
-            !w.input_mix_weight_up.is_fitq_packed && !w.input_mix_weight_up.is_fitq_plain8) {
+            !w.input_mix_weight_down.is_fitq_packed && !w.input_mix_weight_down.is_fitq2_packed && !w.input_mix_weight_down.is_fitq_plain8 &&
+            !w.input_mix_weight_up.is_fitq_packed && !w.input_mix_weight_up.is_fitq2_packed && !w.input_mix_weight_up.is_fitq_plain8) {
             Q4HcDownParams dp{lowrank, hc_D, 1.0f / float(hc), T};
             if (can_fuse_inj) {
                 if (w.input_mix_weight_down.is_fp8) {
@@ -2127,9 +2218,15 @@ struct Qwen4Model::Impl {
                             std::memset(out_row, 0, 128u * sizeof(uint16_t));
                             continue;
                         }
-                        qwen4_fitq_dequant_int8row_rows_to_bf16(
-                            fitq_file, lw.ple.fitq_shard_names[static_cast<size_t>(loc.shard)],
-                            &loc.local_row, 1u, out_row);
+                        if (lw.ple.fitq2_mode) {
+                            fitq2_archive.dequant_int8row_rows_to_bf16(
+                                lw.ple.fitq_shard_names[static_cast<size_t>(loc.shard)],
+                                &loc.local_row, 1u, out_row);
+                        } else {
+                            qwen4_fitq_dequant_int8row_rows_to_bf16(
+                                fitq_file, lw.ple.fitq_shard_names[static_cast<size_t>(loc.shard)],
+                                &loc.local_row, 1u, out_row);
+                        }
                     }
                 }
                 continue;
@@ -2213,9 +2310,15 @@ struct Qwen4Model::Impl {
                                 std::memset(out_row, 0, 128u * sizeof(uint16_t));
                                 continue;
                             }
-                            qwen4_fitq_dequant_int8row_rows_to_bf16(
-                                fitq_file, lw.ple.fitq_shard_names[static_cast<size_t>(loc.shard)],
-                                &loc.local_row, 1u, out_row);
+                            if (lw.ple.fitq2_mode) {
+                                fitq2_archive.dequant_int8row_rows_to_bf16(
+                                    lw.ple.fitq_shard_names[static_cast<size_t>(loc.shard)],
+                                    &loc.local_row, 1u, out_row);
+                            } else {
+                                qwen4_fitq_dequant_int8row_rows_to_bf16(
+                                    fitq_file, lw.ple.fitq_shard_names[static_cast<size_t>(loc.shard)],
+                                    &loc.local_row, 1u, out_row);
+                            }
                         }
                     }
                 }
@@ -3526,7 +3629,8 @@ struct Qwen4Model::Impl {
                     cur_z_off = (size_t)lin_conv_dim * sizeof(uint16_t);
                 } else {
                     encode_linear(enc, b_mixed, 0, lw.lin_in_proj_qkv, b_lin_qkv, 0, nil, 0, T, lin_conv_dim, D, false);
-                    const bool reuse_qkv_rot = lw.lin_in_proj_qkv.is_fitq_packed && lw.lin_in_proj_z.is_fitq_packed &&
+                    const bool reuse_qkv_rot = (lw.lin_in_proj_qkv.is_fitq_packed || lw.lin_in_proj_qkv.is_fitq2_packed) &&
+                        (lw.lin_in_proj_z.is_fitq_packed || lw.lin_in_proj_z.is_fitq2_packed) &&
                                                lw.lin_in_proj_qkv.fitq_rot_in == lw.lin_in_proj_z.fitq_rot_in &&
                                                !lw.lin_in_proj_qkv.fitq_sign_in_name.empty() &&
                                                lw.lin_in_proj_qkv.fitq_sign_in_name == lw.lin_in_proj_z.fitq_sign_in_name;
@@ -4208,10 +4312,10 @@ struct Qwen4Model::Impl {
                 (!use_expert_pool && T >= 1u && T <= 8u && !lw.moe_cold && sh_inter <= 512u && (sh_inter & 3u) == 0u && (D & 3u) == 0u &&
                  !lw.shared_gate_proj.is_nvfp4 && !lw.shared_up_proj.is_nvfp4 && !lw.shared_down_proj.is_nvfp4 &&
                  !lw.shared_expert_gate.is_fp8 && !lw.shared_expert_gate.is_nvfp4 &&
-                 !lw.shared_gate_proj.is_fitq_packed && !lw.shared_gate_proj.is_fitq_plain8 &&
-                 !lw.shared_up_proj.is_fitq_packed && !lw.shared_up_proj.is_fitq_plain8 &&
-                 !lw.shared_down_proj.is_fitq_packed && !lw.shared_down_proj.is_fitq_plain8 &&
-                 !lw.shared_expert_gate.is_fitq_packed && !lw.shared_expert_gate.is_fitq_plain8 &&
+                 !lw.shared_gate_proj.is_fitq_packed && !lw.shared_gate_proj.is_fitq2_packed && !lw.shared_gate_proj.is_fitq_plain8 &&
+                 !lw.shared_up_proj.is_fitq_packed && !lw.shared_up_proj.is_fitq2_packed && !lw.shared_up_proj.is_fitq_plain8 &&
+                 !lw.shared_down_proj.is_fitq_packed && !lw.shared_down_proj.is_fitq2_packed && !lw.shared_down_proj.is_fitq_plain8 &&
+                 !lw.shared_expert_gate.is_fitq_packed && !lw.shared_expert_gate.is_fitq2_packed && !lw.shared_expert_gate.is_fitq_plain8 &&
                  (lw.shared_gate_proj.is_fp8 == lw.shared_up_proj.is_fp8));
             auto encode_shared_expert = [&](id<MTLComputeCommandEncoder> e_sh) {
                 if (use_fused_shared_t1) {
@@ -4312,7 +4416,7 @@ struct Qwen4Model::Impl {
             }
             if (remote_moe_ok) {
                 prof_mark(kProfMoE);
-            } else if (lw.moe_is_fitq) {
+            } else if (lw.moe_is_fitq || lw.moe_is_fitq2) {
                 const uint32_t slots_tk = T * K;
                 const uint32_t rot_in = std::max(1u, lw.fitq_gu_rot_in);
                 Q4FitqRotParams rpin{T, D, rot_in, lw.fitq_gu_isigns != nil ? 1u : 0u, 0u};
@@ -4329,16 +4433,23 @@ struct Qwen4Model::Impl {
                 [enc dispatchThreadgroups:MTLSizeMake(D / rot_in, T, 1u)
                     threadsPerThreadgroup:MTLSizeMake(in_tpg, 1u, 1u)];
 
+                id<MTLComputePipelineState> use_moe_gu = lw.moe_is_fitq2 ? pso_fitq2_moe_gu : pso_fitq_moe_gu;
+                id<MTLComputePipelineState> use_moe_dn = lw.moe_is_fitq2 ? pso_fitq2_moe_dn : pso_fitq_moe_dn;
+                id<MTLComputePipelineState> use_fused_gu = lw.moe_is_fitq2 ? pso_fitq2_moe_fused_gu : pso_fitq_moe_fused_gu;
+                id<MTLComputePipelineState> use_gu_unrot128 = lw.moe_is_fitq2 ? pso_fitq2_moe_gu_unrot128 : pso_fitq_moe_gu_unrot128;
+                id<MTLComputePipelineState> use_fused_dn = lw.moe_is_fitq2 ? pso_fitq2_moe_fused_dn : pso_fitq_moe_fused_dn;
+                id<MTLComputePipelineState> use_dn_unrot128_w = lw.moe_is_fitq2 ? pso_fitq2_moe_dn_unrot128_w : pso_fitq_moe_dn_unrot128_w;
+
                 const bool fast_moe_ok = (lw.fitq_gu_rot_out == 128u) && (lw.fitq_dn_rot_out == 128u) &&
                                          (lw.fitq_dn_rot_in >= 128u) && (lw.fitq_dn_rot_in <= 512u) &&
                                          ((inter % lw.fitq_dn_rot_in) == 0u) && ((D & 127u) == 0u) &&
-                                         pso_fitq_moe_fused_gu != nil && pso_fitq_moe_fused_dn != nil &&
-                                         pso_fitq_moe_gu_unrot128 != nil && pso_fitq_moe_swiglu_rot_only != nil &&
-                                         pso_fitq_moe_dn_unrot128_w != nil && pso_fitq_moe_reduce_only != nil;
+                                         use_fused_gu != nil && use_fused_dn != nil &&
+                                         use_gu_unrot128 != nil && pso_fitq_moe_swiglu_rot_only != nil &&
+                                         use_dn_unrot128_w != nil && pso_fitq_moe_reduce_only != nil;
 
                 if (fast_moe_ok && T >= 2u) {
                     Q4FitqMoeFusedGuParams fgup{T, K, D, inter, lw.fitq_gu_rot_out, lw.fitq_dn_rot_in};
-                    [enc setComputePipelineState:pso_fitq_moe_fused_gu];
+                    [enc setComputePipelineState:use_fused_gu];
                     [enc setBuffer:b_fitq_x_rot offset:0 atIndex:0];
                     [enc setBuffer:b_topk_ids offset:0 atIndex:1];
                     [enc setBuffer:lw.fitq_descs offset:0 atIndex:2];
@@ -4352,7 +4463,7 @@ struct Qwen4Model::Impl {
                         threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 
                     Q4FitqMoeFusedDnParams fdnp{T, K, D, inter, lw.fitq_dn_rot_out};
-                    [enc setComputePipelineState:pso_fitq_moe_fused_dn];
+                    [enc setComputePipelineState:use_fused_dn];
                     [enc setBuffer:b_fitq_moe_act_rot offset:0 atIndex:0];
                     [enc setBuffer:b_topk_ids offset:0 atIndex:1];
                     [enc setBuffer:b_topk_weights offset:0 atIndex:2];
@@ -4364,7 +4475,7 @@ struct Qwen4Model::Impl {
                     [enc setBytes:&fdnp length:sizeof(fdnp) atIndex:8];
                     [enc dispatchThreadgroups:MTLSizeMake(D >> 7u, T, 1u)
                         threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
-                } else if (fast_moe_ok && lw.fitq_moe_le4 && pso_fitq_moe_gu_splitk4 != nil && pso_fitq_moe_mid_fast128 != nil &&
+                } else if (!lw.moe_is_fitq2 && fast_moe_ok && lw.fitq_moe_le4 && pso_fitq_moe_gu_splitk4 != nil && pso_fitq_moe_mid_fast128 != nil &&
                            pso_fitq_moe_dn_splitk2 != nil && pso_fitq_moe_red_fast128 != nil && inter <= 512u) {
                     Q4FitqMoeGuParams gup{T, K, D, inter * 2u};
                     [enc setComputePipelineState:pso_fitq_moe_gu_splitk4];
@@ -4415,7 +4526,7 @@ struct Qwen4Model::Impl {
                         threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
                 } else if (fast_moe_ok) {
                     Q4FitqMoeFusedGuParams fgup{T, K, D, inter, lw.fitq_gu_rot_out, lw.fitq_dn_rot_in};
-                    [enc setComputePipelineState:pso_fitq_moe_gu_unrot128];
+                    [enc setComputePipelineState:use_gu_unrot128];
                     [enc setBuffer:b_fitq_x_rot offset:0 atIndex:0];
                     [enc setBuffer:b_topk_ids offset:0 atIndex:1];
                     [enc setBuffer:lw.fitq_descs offset:0 atIndex:2];
@@ -4439,7 +4550,7 @@ struct Qwen4Model::Impl {
                         threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
 
                     Q4FitqMoeFusedDnParams fdnp{T, K, D, inter, lw.fitq_dn_rot_out};
-                    [enc setComputePipelineState:pso_fitq_moe_dn_unrot128_w];
+                    [enc setComputePipelineState:use_dn_unrot128_w];
                     [enc setBuffer:b_fitq_moe_act_rot offset:0 atIndex:0];
                     [enc setBuffer:b_topk_ids offset:0 atIndex:1];
                     [enc setBuffer:b_topk_weights offset:0 atIndex:2];
@@ -4461,7 +4572,7 @@ struct Qwen4Model::Impl {
                         threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
                 } else {
                     Q4FitqMoeGuParams gup{T, K, D, inter * 2u};
-                    [enc setComputePipelineState:pso_fitq_moe_gu];
+                    [enc setComputePipelineState:use_moe_gu];
                     [enc setBuffer:b_fitq_x_rot offset:0 atIndex:0];
                     [enc setBuffer:b_topk_ids offset:0 atIndex:1];
                     [enc setBuffer:lw.fitq_descs offset:0 atIndex:2];
@@ -4486,7 +4597,7 @@ struct Qwen4Model::Impl {
                         threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 
                     Q4FitqMoeDnParams dnp{slots_tk, D, inter};
-                    [enc setComputePipelineState:pso_fitq_moe_dn];
+                    [enc setComputePipelineState:use_moe_dn];
                     [enc setBuffer:b_fitq_moe_act_rot offset:0 atIndex:0];
                     [enc setBuffer:b_topk_ids offset:0 atIndex:1];
                     [enc setBuffer:lw.fitq_descs offset:0 atIndex:2];
@@ -6088,7 +6199,212 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         Qwen4MetalMemoryPlan mem_plan{};
         mem_plan.wired_budget_gib = pin.gpu_ws_gib * 0.85;
         std::string fitq_path;
-        if (qwen4_fitq_detect_dir(model_dir, fitq_path)) {
+        if (is_fitq2_model_dir(model_dir)) {
+            const char* env_sig = std::getenv("WARPGRID_FITQ2_SKIP_SIG");
+            const bool verify_sig = !(env_sig != nullptr && env_sig[0] == '1');
+            impl_->fitq2_archive.open(model_dir, verify_sig);
+            const auto& ar = impl_->fitq2_archive;
+            impl_->is_fitq_model = true;
+            impl_->is_fitq2_model = true;
+            impl_->nvme_ple_active = true;
+            impl_->nvme_embed_active = false;
+            impl_->cold_moe_active = false;
+            mem_plan.est_total_gib = 14.5;
+
+            auto upload_fitq2_part = [&](const std::string& tname, const std::string& part) -> id<MTLBuffer> {
+                const size_t nb = ar.part_bytes(tname, part);
+                id<MTLBuffer> b = impl_->alloc_buf(std::max<size_t>(nb, 16u));
+                if (nb > 0u) ar.read_part(tname, part, b.contents, nb);
+                return b;
+            };
+            auto upload_vec = [&](const void* data, size_t nb) -> id<MTLBuffer> {
+                id<MTLBuffer> b = impl_->alloc_buf(std::max<size_t>(nb, 16u));
+                if (nb > 0u) std::memcpy(b.contents, data, nb);
+                return b;
+            };
+            auto load_fitq2_exact = [&](const std::string& name) -> id<MTLBuffer> {
+                std::vector<uint16_t> bf16;
+                ar.read_exact_as_bf16(name, bf16);
+                return upload_vec(bf16.data(), bf16.size() * sizeof(uint16_t));
+            };
+            auto load_fitq2_linear = [&](const std::string& name) -> MetalQ4Linear {
+                MetalQ4Linear lin;
+                const auto& m = ar.require(name);
+                if (m.kind == fitq2::Fitq2Kind::Exact) {
+                    lin.w = load_fitq2_exact(name);
+                    return lin;
+                }
+                if (m.kind == fitq2::Fitq2Kind::Int8Row) {
+                    lin.is_fitq_int8row = true;
+                    lin.w = upload_fitq2_part(name, "u8");
+                    lin.w_sc = upload_fitq2_part(name, "scale");
+                    return lin;
+                }
+                if (m.kind == fitq2::Fitq2Kind::Plain8) {
+                    lin.is_fitq_plain8 = true;
+                    lin.w = upload_fitq2_part(name, "u8");
+                    lin.w_sc = upload_fitq2_part(name, "s_row");
+                    lin.fitq_rot_in = m.rot_in;
+                    lin.fitq_rot_out = m.rot_out;
+                    if (m.has_sign_in) {
+                        lin.fitq_in_signs = upload_fitq2_part(m.sign_in, "bits");
+                        lin.fitq_sign_in_name = m.sign_in;
+                    }
+                    if (m.parts.count("out_signs") > 0u) lin.fitq_out_signs = upload_fitq2_part(name, "out_signs");
+                    return lin;
+                }
+                if (m.kind == fitq2::Fitq2Kind::Packed) {
+                    const uint32_t ci = fitq2::code_idx_from_id(m.code_id);
+                    const auto& desc = fitq2::FITQ2_CODE_TABLE[ci];
+                    if (desc.family == fitq2::Family::plain8) {
+                        throw std::runtime_error("Unsupported FITQ 2.0 packed code in " + name);
+                    }
+                    lin.is_fitq2_packed = true;
+                    lin.w = upload_fitq2_part(name, "streams");
+                    lin.w_sc = upload_fitq2_part(name, "s_row");
+                    lin.fitq_code_id = ci;
+                    lin.fitq_W = static_cast<uint32_t>(desc.words());
+                    lin.fitq_unit = fitq2::effective_unit(m, desc);
+                    lin.fitq_centre = desc.centre;
+                    lin.fitq_rot_in = m.rot_in;
+                    lin.fitq_rot_out = m.rot_out;
+                    if (m.has_sign_in) {
+                        lin.fitq_in_signs = upload_fitq2_part(m.sign_in, "bits");
+                        lin.fitq_sign_in_name = m.sign_in;
+                    }
+                    if (m.parts.count("out_signs") > 0u) lin.fitq_out_signs = upload_fitq2_part(name, "out_signs");
+                    return lin;
+                }
+                throw std::runtime_error("Unsupported FITQ 2.0 kind for linear weight: " + name);
+            };
+            auto load_fitq2_hc = [&](const std::string& prefix, bool with_inject) -> MetalQ4HCWeights {
+                MetalQ4HCWeights hc;
+                hc.hc_norm = load_fitq2_exact(prefix + ".hc_norm.weight");
+                hc.input_mix_weight_down = load_fitq2_linear(prefix + ".input_mix_weight_down.weight");
+                hc.input_mix_weight_up = load_fitq2_linear(prefix + ".input_mix_weight_up.weight");
+                if (with_inject) {
+                    hc.block_inject_weight = load_fitq2_linear(prefix + ".block_inject_weight.weight");
+                }
+                return hc;
+            };
+
+            fprintf(stderr, "[warpgrid-qwen4-metal] Loading FITQ 2.0 checkpoint %s on %s (layers=%d: %d linear + %d full, E=%d top-%d, max_seq=%d, slots=%d)\n",
+                    model_dir.c_str(), impl_->dev.name.UTF8String,
+                    cfg.num_hidden_layers, cfg.num_linear_layers(), cfg.num_full_layers(),
+                    E, cfg.num_experts_per_tok, max_seq_len, max_slots);
+
+            impl_->embed_w = load_fitq2_linear("model.language_model.embed_tokens.weight");
+            if (cfg.tie_word_embeddings) {
+                impl_->lm_head_w = impl_->embed_w;
+            } else {
+                impl_->lm_head_w = load_fitq2_linear("lm_head.weight");
+            }
+            impl_->final_hc = load_fitq2_hc("model.language_model.hyper_connection_mixer", false);
+
+            int lin_counter = 0;
+            int full_counter = 0;
+            impl_->layers.resize(cfg.num_hidden_layers);
+            for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+                auto& lw = impl_->layers[l];
+                std::string lp = "model.language_model.layers." + std::to_string(l);
+                lw.is_linear = cfg.is_linear(l);
+                if (lw.is_linear) lw.linear_idx = lin_counter++;
+                else lw.full_idx = full_counter++;
+
+                lw.attn_hc = load_fitq2_hc(lp + ".attn_hyper_connection", true);
+                lw.mlp_hc = load_fitq2_hc(lp + ".mlp_hyper_connection", true);
+
+                int ple_idx = cfg.ple_index_for_layer(l);
+                if (ple_idx >= 0) {
+                    lw.ple.present = true;
+                    lw.ple.ple_index = ple_idx;
+                    lw.ple.nvme_mode = true;
+                    lw.ple.fitq_mode = true;
+                    lw.ple.fitq2_mode = true;
+                    std::string pp = lp + ".ple";
+                    lw.ple.conv1d_w = load_fitq2_exact(pp + ".conv1d.weight");
+                    lw.ple.key_proj = load_fitq2_linear(pp + ".key_proj.weight");
+                    lw.ple.value_proj = load_fitq2_linear(pp + ".value_proj.weight");
+                    lw.ple.norm_conv = load_fitq2_exact(pp + ".norm_conv.weight");
+                    lw.ple.norm_key = load_fitq2_exact(pp + ".norm_key.weight");
+                    lw.ple.norm_query = load_fitq2_exact(pp + ".norm_query.weight");
+
+                    std::string ep = pp + ".ple_embedding";
+                    ar.read_exact_as_i64(ep + ".layer_multipliers", lw.ple.h_multipliers);
+                    ar.read_exact_as_i64(ep + ".ngram_heads_vocab_sizes", lw.ple.h_head_vocab_sizes);
+                    ar.read_exact_as_i64(ep + ".ngram_heads_offsets", lw.ple.h_head_offsets);
+                    lw.ple.fitq_shard_names.resize(cfg.split_ngram_parts);
+                    for (int s = 0; s < cfg.split_ngram_parts; ++s) {
+                        std::string sname = ep + ".ngram_embedding.shard_" + std::to_string(s) + ".weight";
+                        const auto& sm = ar.require(sname);
+                        if (s == 0) lw.ple.rows_per_shard = sm.shape[0];
+                        lw.ple.fitq_shard_names[static_cast<size_t>(s)] = std::move(sname);
+                    }
+                    lw.ple.fitq_staged_bf16 = impl_->alloc_buf(static_cast<size_t>(max_batch_tokens) * 2048u * sizeof(uint16_t));
+                }
+
+                if (lw.is_linear) {
+                    std::string ap = lp + ".linear_attn";
+                    lw.lin_A_log = load_fitq2_exact(ap + ".A_log");
+                    lw.lin_dt_bias = load_fitq2_exact(ap + ".dt_bias");
+                    lw.lin_conv1d_w = load_fitq2_exact(ap + ".conv1d.weight");
+                    lw.lin_in_proj_qkv = load_fitq2_linear(ap + ".in_proj_qkv.weight");
+                    lw.lin_in_proj_z = load_fitq2_linear(ap + ".in_proj_z.weight");
+                    lw.lin_in_proj_a = load_fitq2_linear(ap + ".in_proj_a.weight");
+                    lw.lin_in_proj_b = load_fitq2_linear(ap + ".in_proj_b.weight");
+                    lw.lin_norm_w = load_fitq2_exact(ap + ".norm.weight");
+                    lw.lin_out_proj = load_fitq2_linear(ap + ".out_proj.weight");
+                } else {
+                    std::string ap = lp + ".self_attn";
+                    lw.attn_q_proj = load_fitq2_linear(ap + ".q_proj.weight");
+                    lw.attn_k_proj = load_fitq2_linear(ap + ".k_proj.weight");
+                    lw.attn_v_proj = load_fitq2_linear(ap + ".v_proj.weight");
+                    lw.attn_o_proj = load_fitq2_linear(ap + ".o_proj.weight");
+                    lw.attn_q_norm = load_fitq2_exact(ap + ".q_norm.weight");
+                    lw.attn_k_norm = load_fitq2_exact(ap + ".k_norm.weight");
+                    lw.idx_qk_proj = load_fitq2_linear(ap + ".indexer.index_qk_proj.weight");
+                    lw.idx_q_norm = load_fitq2_exact(ap + ".indexer.q_layernorm.weight");
+                    lw.idx_k_norm = load_fitq2_exact(ap + ".indexer.k_layernorm.weight");
+                }
+
+                std::string mp = lp + ".mlp";
+                lw.moe_gate = load_fitq2_linear(mp + ".gate.weight");
+                lw.shared_gate_proj = load_fitq2_linear(mp + ".shared_expert.gate_proj.weight");
+                lw.shared_up_proj = load_fitq2_linear(mp + ".shared_expert.up_proj.weight");
+                lw.shared_down_proj = load_fitq2_linear(mp + ".shared_expert.down_proj.weight");
+                lw.shared_expert_gate = load_fitq2_linear(mp + ".shared_expert_gate.weight");
+
+                Qwen4FitqPackedLayerExperts packed;
+                fitq2::qwen4_fitq2_pack_layer_experts(ar, l, E, D, inter, packed);
+                lw.moe_is_fitq2 = true;
+                lw.moe_cold = false;
+                lw.fitq_gu_rot_in = packed.gu_rot_in;
+                lw.fitq_gu_rot_out = packed.gu_rot_out;
+                lw.fitq_dn_rot_in = packed.dn_rot_in;
+                lw.fitq_dn_rot_out = packed.dn_rot_out;
+                lw.fitq_descs = upload_vec(packed.descs.data(), packed.descs.size() * sizeof(Qwen4FitqExpertDesc));
+                lw.fitq_gu_streams = upload_vec(packed.gu_streams.data(), packed.gu_streams.size() * sizeof(uint32_t));
+                lw.fitq_gu_srow = upload_vec(packed.gu_srow.data(), packed.gu_srow.size() * sizeof(uint16_t));
+                if (!packed.gu_out_signs.empty()) lw.fitq_gu_osigns = upload_vec(packed.gu_out_signs.data(), packed.gu_out_signs.size() * sizeof(uint32_t));
+                if (!packed.gu_in_signs.empty()) lw.fitq_gu_isigns = upload_vec(packed.gu_in_signs.data(), packed.gu_in_signs.size() * sizeof(uint32_t));
+                lw.fitq_dn_streams = upload_vec(packed.dn_streams.data(), packed.dn_streams.size() * sizeof(uint32_t));
+                lw.fitq_dn_srow = upload_vec(packed.dn_srow.data(), packed.dn_srow.size() * sizeof(uint16_t));
+                if (!packed.dn_out_signs.empty()) lw.fitq_dn_osigns = upload_vec(packed.dn_out_signs.data(), packed.dn_out_signs.size() * sizeof(uint32_t));
+                if (!packed.dn_in_signs.empty()) lw.fitq_dn_isigns = upload_vec(packed.dn_in_signs.data(), packed.dn_in_signs.size() * sizeof(uint32_t));
+            }
+
+            const size_t max_k_dim = std::max<size_t>(static_cast<size_t>(cfg.hc_count * D), 8192u);
+            const size_t xrot_elems = static_cast<size_t>(max_batch_tokens) * max_k_dim;
+            const size_t ytilde_elems = std::max<size_t>(
+                static_cast<size_t>(max_batch_tokens) * max_k_dim,
+                static_cast<size_t>(std::max(max_slots, 1) * 8) * static_cast<size_t>(cfg.vocab_size));
+            const size_t moe_slots = static_cast<size_t>(max_batch_tokens) * static_cast<size_t>(cfg.num_experts_per_tok);
+            impl_->b_fitq_x_rot = impl_->alloc_buf(xrot_elems * sizeof(float));
+            impl_->b_fitq_y_tilde = impl_->alloc_buf(ytilde_elems * sizeof(float));
+            impl_->b_fitq_moe_gu_tilde = impl_->alloc_buf(moe_slots * static_cast<size_t>(inter * 2) * sizeof(float));
+            impl_->b_fitq_moe_act_rot = impl_->alloc_buf(moe_slots * static_cast<size_t>(inter) * sizeof(float));
+            impl_->b_fitq_moe_dn_tilde = impl_->alloc_buf(moe_slots * static_cast<size_t>(D) * sizeof(float));
+        } else if (qwen4_fitq_detect_dir(model_dir, fitq_path)) {
             const char* env_sha = std::getenv("WARPGRID_FITQ_VERIFY_SHA");
             const bool verify_sha = (env_sha != nullptr && env_sha[0] == '1');
             impl_->fitq_file.open(fitq_path, verify_sha);
@@ -7733,12 +8049,14 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         }
 
         impl_->vram_total_mib = pin.phys_ram_gib * 1024.0;
-        impl_->weight_format_label = impl_->is_fitq_model
+        impl_->weight_format_label = impl_->is_fitq2_model
+            ? std::string("FITQ2")
+            : (impl_->is_fitq_model
             ? std::string("FITQ")
             : (std::string(checkpoint_moe_fp8 ? "FP8_B128" : (checkpoint_moe_q3 ? "Q3_G32" : (checkpoint_moe_q2 ? "Q2_G32" : "NVFP4"))) +
                                      (impl_->dense_nvfp4_active ? "+NVFP4" :
                                      (impl_->fp8_dense_active ? (impl_->head_nvfp4_active ? "+FP8/H4" : "+FP8")
-                                                              : (impl_->head_nvfp4_active ? "+BF16/H4" : "+BF16"))));
+                                                              : (impl_->head_nvfp4_active ? "+BF16/H4" : "+BF16")))));
         if (!loop_sidecar_path.empty()) {
             impl_->init_loop_sidecar(cfg, loop_sidecar_path, loop_mode, max_batch_tokens, max_slots);
         }

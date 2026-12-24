@@ -23807,6 +23807,54 @@ int main(int argc, char** argv) {
         EXPECT_EQ(sp_ids.back(), 5);
     });
 
+    run_test("gemma4_gguf_sentencepiece_metaspace_decode_with_multilingual_vocab", [] {
+        ink::Tokenizer tok;
+        std::vector<std::string> vocab = {
+            "<pad>", "<eos>", "<bos>", "<unk>",
+            "<|turn>", "<turn|>", "<|channel>", "<channel|>",
+            "\n", "\xE2\x96\x81", "\xC4\x8A", "\xC4\xA0",
+            "Hello", ",", "\xE2\x96\x81this", "\xE2\x96\x81is", "\xE2\x96\x81" "a",
+            "\xE2\x96\x81" "five", "-", "word", "\xE2\x96\x81greeting", ".",
+            "H", "e", "l", "o", "t", "h", "i", "s", "a", "f", "v", "w", "r", "d", "g", "n",
+            "<0x21>"
+        };
+        std::vector<double> ttypes(vocab.size(), 1.0);
+        ttypes[0] = 3.0; ttypes[1] = 3.0; ttypes[2] = 3.0; ttypes[3] = 2.0;
+        ttypes[4] = 4.0; ttypes[5] = 4.0; ttypes[6] = 4.0; ttypes[7] = 4.0;
+        ttypes[38] = 6.0;
+        std::vector<std::string> merges = {
+            "H e", "He l", "Hel l", "Hell o",
+            "\xE2\x96\x81 t", "\xE2\x96\x81t h", "\xE2\x96\x81th i", "\xE2\x96\x81thi s",
+            "\xE2\x96\x81 i", "\xE2\x96\x81i s",
+            "\xE2\x96\x81 a",
+            "\xE2\x96\x81 f", "\xE2\x96\x81" "f i", "\xE2\x96\x81" "fi v", "\xE2\x96\x81" "fiv e",
+            "w o", "wo r", "wor d",
+            "\xE2\x96\x81 g", "\xE2\x96\x81g r", "\xE2\x96\x81gr e", "\xE2\x96\x81gre e",
+            "\xE2\x96\x81gree t", "\xE2\x96\x81greet i", "\xE2\x96\x81greeti n", "\xE2\x96\x81greetin g"
+        };
+        tok.load_from_vocab(vocab, &ttypes, merges, true, nullptr, false);
+        tok.set_chat_template(ink::Tokenizer::ChatTemplate::Gemma4);
+
+        EXPECT_TRUE(tok.is_spm_bpe());
+        const std::vector<int32_t> raw_ids = {12, 13, 14, 15, 16, 17, 18, 19, 20, 21};
+        const std::string decoded = tok.decode(raw_ids, true);
+        EXPECT_EQ(decoded, std::string("Hello, this is a five-word greeting."));
+        EXPECT_TRUE(decoded.find("\xE2\x96\x81") == std::string::npos);
+
+        const auto encoded = tok.encode("Hello, this is a five-word greeting.\n!", false);
+        EXPECT_EQ(tok.decode(encoded, true), std::string("Hello, this is a five-word greeting.\n!"));
+
+        ink::Tokenizer gpt2_tok;
+        std::vector<std::string> gpt2_vocab = {
+            "<|im_start|>", "<|im_end|>", "\xC4\x8A", "\xC4\xA0", "\xC4\xA0world", "Hi"
+        };
+        std::vector<double> gpt2_types = {3.0, 3.0, 1.0, 1.0, 1.0, 1.0};
+        gpt2_tok.load_from_vocab(gpt2_vocab, &gpt2_types, {}, true, nullptr, false);
+        gpt2_tok.set_chat_template(ink::Tokenizer::ChatTemplate::ChatML);
+        EXPECT_TRUE(!gpt2_tok.is_spm_bpe());
+        EXPECT_EQ(gpt2_tok.decode({5, 4, 2}, true), std::string("Hi world\n"));
+    });
+
     run_test("gemma3_tool_calling_prompt_and_text_tag_stream_parser", [] {
         // 1) Verify Gemma chat template renders tools, assistant tool_calls, and tool responses.
         ink::Tokenizer tok;

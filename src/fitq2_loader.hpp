@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -16,10 +17,40 @@
 namespace ink {
 namespace fitq2 {
 
+inline uint32_t code_idx_from_id(int32_t code_id) {
+    for (size_t i = 0u; i < kFitq2CodeCount; ++i) {
+        if (FITQ2_CODE_TABLE[i].code_id == code_id) {
+            return static_cast<uint32_t>(i);
+        }
+    }
+    throw std::invalid_argument("Unknown FITQ 2.0 code_id: " + std::to_string(code_id));
+}
+
 inline float effective_unit(const Fitq2TensorRecord& rec, const Fitq2CodeDesc& desc) noexcept {
     if (rec.has_unit_override) return rec.unit_override;
     if (rec.has_unit) return rec.unit;
     return desc.unit_f32();
+}
+
+inline uint16_t f32_to_bf16_rn(float v) noexcept {
+    uint32_t u = 0u;
+    std::memcpy(&u, &v, sizeof(u));
+    const uint32_t lsb = (u >> 16u) & 1u;
+    u += 0x7FFFu + lsb;
+    return static_cast<uint16_t>(u >> 16u);
+}
+
+inline float bf16_to_f32(uint16_t h) noexcept {
+    uint32_t u = static_cast<uint32_t>(h) << 16u;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+inline uint16_t load_u16_unaligned(const uint8_t* base, size_t elem_idx) noexcept {
+    uint16_t v = 0u;
+    std::memcpy(&v, base + elem_idx * sizeof(uint16_t), sizeof(uint16_t));
+    return v;
 }
 
 inline uint32_t swar_decode4_u8(const Fitq2CodeDesc& c, const uint32_t* tile_words, uint32_t step) noexcept {
@@ -83,46 +114,19 @@ inline uint32_t swar_decode4_u8(const Fitq2CodeDesc& c, const uint32_t* tile_wor
     return static_cast<uint32_t>(c.sc) * cv + static_cast<uint32_t>(c.delta) * fv;
 }
 
-class Fitq2Store {
-    std::string dir_;
+class Fitq2ModelArchive {
+    std::filesystem::path base_dir_;
     Fitq2Manifest manifest_;
     std::vector<SafetensorsFile> shards_;
     bool open_ = false;
 
-    static float bf16_to_f32(uint16_t b) noexcept {
-        uint32_t u = static_cast<uint32_t>(b) << 16u;
-        float f = 0.0f;
-        std::memcpy(&f, &u, sizeof(f));
-        return f;
-    }
-
-    const std::string& resolve_part(const Fitq2TensorRecord& rec, const std::string& part) const {
-        auto it = rec.parts.find(part);
-        if (it == rec.parts.end()) {
-            throw std::runtime_error("FITQ 2.0 missing part '" + part + "' for tensor " + rec.name);
-        }
-        return it->second;
-    }
-
-    const SafetensorsFile& shard_for(const Fitq2TensorRecord& rec) const {
-        if (rec.shard < 0 || static_cast<size_t>(rec.shard) >= shards_.size()) {
-            throw std::runtime_error("FITQ 2.0 shard index out of range for tensor " + rec.name);
-        }
-        return shards_[static_cast<size_t>(rec.shard)];
-    }
-
 public:
-    Fitq2Store() = default;
-
     void close() noexcept {
         shards_.clear();
         manifest_ = Fitq2Manifest{};
-        dir_.clear();
+        base_dir_.clear();
         open_ = false;
     }
-
-    bool is_open() const noexcept { return open_; }
-    const Fitq2Manifest& manifest() const noexcept { return manifest_; }
 
     void open(const std::string& model_dir, bool verify_signature = true, bool verify_shards = false) {
         close();
@@ -177,9 +181,12 @@ public:
             }
             shards_[i].open(resolved_shard);
         }
-        dir_ = base.string();
+        base_dir_ = base;
         open_ = true;
     }
+
+    bool is_open() const noexcept { return open_; }
+    const Fitq2Manifest& manifest() const noexcept { return manifest_; }
 
     bool has(const std::string& name) const noexcept {
         return open_ && manifest_.tensors.find(name) != manifest_.tensors.end();
@@ -188,36 +195,52 @@ public:
     const Fitq2TensorRecord& require(const std::string& name) const {
         auto it = manifest_.tensors.find(name);
         if (it == manifest_.tensors.end()) {
-            throw std::runtime_error("FITQ 2.0 missing tensor: " + name);
+            throw std::runtime_error("Missing FITQ 2.0 tensor in manifest: " + name);
         }
         return it->second;
     }
 
-    size_t part_nbytes(const std::string& tname, const std::string& part) const {
-        const auto& rec = require(tname);
-        const auto& st_name = resolve_part(rec, part);
-        return shard_for(rec).info(st_name).nbytes;
+    const SafetensorsFile& shard_for(const Fitq2TensorRecord& rec) const {
+        if (rec.shard < 0 || static_cast<size_t>(rec.shard) >= shards_.size()) {
+            throw std::runtime_error("FITQ 2.0 out-of-range shard for tensor: " + rec.name);
+        }
+        return shards_[static_cast<size_t>(rec.shard)];
     }
 
-    const uint8_t* part_ptr(const std::string& tname, const std::string& part) const {
-        const auto& rec = require(tname);
-        const auto& st_name = resolve_part(rec, part);
-        return shard_for(rec).tensor_ptr(st_name);
+    const std::string& part_st_name(const Fitq2TensorRecord& rec, const std::string& part_key) const {
+        auto it = rec.parts.find(part_key);
+        if (it == rec.parts.end()) {
+            throw std::runtime_error("Missing FITQ 2.0 part '" + part_key + "' for tensor: " + rec.name);
+        }
+        return it->second;
     }
 
-    void read_part(
-        const std::string& tname,
-        const std::string& part,
-        void* dst,
-        size_t nbytes,
-        size_t byte_offset = 0u) const {
-        if (nbytes == 0u) return;
-        const auto& rec = require(tname);
-        const auto& st_name = resolve_part(rec, part);
+    size_t part_bytes(const std::string& name, const std::string& part_key) const {
+        const auto& rec = require(name);
         const auto& sh = shard_for(rec);
+        const auto& st_name = part_st_name(rec, part_key);
+        return sh.info(st_name).nbytes;
+    }
+
+    size_t part_nbytes(const std::string& name, const std::string& part_key) const {
+        return part_bytes(name, part_key);
+    }
+
+    const uint8_t* part_ptr(const std::string& name, const std::string& part_key) const {
+        const auto& rec = require(name);
+        const auto& sh = shard_for(rec);
+        const auto& st_name = part_st_name(rec, part_key);
+        return sh.tensor_ptr(st_name);
+    }
+
+    void read_part(const std::string& name, const std::string& part_key, void* dst, size_t nbytes, size_t byte_offset = 0u) const {
+        if (nbytes == 0u) return;
+        const auto& rec = require(name);
+        const auto& sh = shard_for(rec);
+        const auto& st_name = part_st_name(rec, part_key);
         const auto& info = sh.info(st_name);
         if (byte_offset > info.nbytes || nbytes > info.nbytes - byte_offset) {
-            throw std::out_of_range("FITQ 2.0 read_part out of bounds for " + tname + "." + part);
+            throw std::out_of_range("FITQ 2.0 read_part out of bounds for " + name + "." + part_key);
         }
         if (byte_offset == 0u && nbytes == info.nbytes) {
             sh.read_into(st_name, dst, nbytes);
@@ -229,48 +252,48 @@ public:
     void read_exact_as_bf16(const std::string& name, std::vector<uint16_t>& out) const {
         const auto& rec = require(name);
         if (rec.kind != Fitq2Kind::Exact) {
-            throw std::runtime_error("FITQ 2.0 expected exact tensor: " + name);
+            throw std::runtime_error("Expected exact FITQ 2.0 tensor: " + name);
         }
-        const size_t nb = part_nbytes(name, "data");
+        const size_t nb = part_bytes(name, "data");
         if (rec.dtype == Fitq2Dtype::BF16) {
-            if ((nb & 1u) != 0u) throw std::runtime_error("FITQ 2.0 invalid BF16 byte size: " + name);
+            if ((nb & 1u) != 0u) throw std::runtime_error("Invalid BF16 byte size for " + name);
             out.resize(nb / 2u);
             if (nb > 0u) read_part(name, "data", out.data(), nb);
             return;
         }
         if (rec.dtype == Fitq2Dtype::F32) {
-            if ((nb & 3u) != 0u) throw std::runtime_error("FITQ 2.0 invalid F32 byte size: " + name);
+            if ((nb & 3u) != 0u) throw std::runtime_error("Invalid F32 byte size for " + name);
             std::vector<float> tmp(nb / 4u);
             if (nb > 0u) read_part(name, "data", tmp.data(), nb);
             out.resize(tmp.size());
-            for (size_t i = 0u; i < tmp.size(); ++i) out[i] = fitq_f32_to_bf16_rn(tmp[i]);
+            for (size_t i = 0u; i < tmp.size(); ++i) out[i] = f32_to_bf16_rn(tmp[i]);
             return;
         }
         if (rec.dtype == Fitq2Dtype::F16) {
-            if ((nb & 1u) != 0u) throw std::runtime_error("FITQ 2.0 invalid F16 byte size: " + name);
+            if ((nb & 1u) != 0u) throw std::runtime_error("Invalid F16 byte size for " + name);
             std::vector<uint16_t> tmp(nb / 2u);
             if (nb > 0u) read_part(name, "data", tmp.data(), nb);
             out.resize(tmp.size());
-            for (size_t i = 0u; i < tmp.size(); ++i) out[i] = fitq_f32_to_bf16_rn(f16_to_f32(tmp[i]));
+            for (size_t i = 0u; i < tmp.size(); ++i) out[i] = f32_to_bf16_rn(f16_to_f32(tmp[i]));
             return;
         }
-        throw std::runtime_error("FITQ 2.0 unsupported exact dtype for BF16 conversion: " + name);
+        throw std::runtime_error("Unsupported exact FITQ 2.0 dtype for BF16 tensor: " + name);
     }
 
     void read_exact_as_f32(const std::string& name, std::vector<float>& out) const {
         const auto& rec = require(name);
         if (rec.kind != Fitq2Kind::Exact) {
-            throw std::runtime_error("FITQ 2.0 expected exact tensor: " + name);
+            throw std::runtime_error("Expected exact FITQ 2.0 tensor: " + name);
         }
-        const size_t nb = part_nbytes(name, "data");
+        const size_t nb = part_bytes(name, "data");
         if (rec.dtype == Fitq2Dtype::F32) {
-            if ((nb & 3u) != 0u) throw std::runtime_error("FITQ 2.0 invalid F32 byte size: " + name);
+            if ((nb & 3u) != 0u) throw std::runtime_error("Invalid F32 byte size for " + name);
             out.resize(nb / 4u);
             if (nb > 0u) read_part(name, "data", out.data(), nb);
             return;
         }
         if (rec.dtype == Fitq2Dtype::BF16) {
-            if ((nb & 1u) != 0u) throw std::runtime_error("FITQ 2.0 invalid BF16 byte size: " + name);
+            if ((nb & 1u) != 0u) throw std::runtime_error("Invalid BF16 byte size for " + name);
             std::vector<uint16_t> tmp(nb / 2u);
             if (nb > 0u) read_part(name, "data", tmp.data(), nb);
             out.resize(tmp.size());
@@ -278,14 +301,52 @@ public:
             return;
         }
         if (rec.dtype == Fitq2Dtype::F16) {
-            if ((nb & 1u) != 0u) throw std::runtime_error("FITQ 2.0 invalid F16 byte size: " + name);
+            if ((nb & 1u) != 0u) throw std::runtime_error("Invalid F16 byte size for " + name);
             std::vector<uint16_t> tmp(nb / 2u);
             if (nb > 0u) read_part(name, "data", tmp.data(), nb);
             out.resize(tmp.size());
             for (size_t i = 0u; i < tmp.size(); ++i) out[i] = f16_to_f32(tmp[i]);
             return;
         }
-        throw std::runtime_error("FITQ 2.0 unsupported exact dtype for F32 conversion: " + name);
+        throw std::runtime_error("Unsupported exact FITQ 2.0 dtype for F32 tensor: " + name);
+    }
+
+    void read_exact_as_i64(const std::string& name, std::vector<int64_t>& out) const {
+        const auto& rec = require(name);
+        if (rec.kind != Fitq2Kind::Exact) {
+            throw std::runtime_error("Expected exact FITQ 2.0 tensor: " + name);
+        }
+        const size_t nb = part_bytes(name, "data");
+        if ((nb & 7u) != 0u) throw std::runtime_error("Invalid I64 byte size for " + name);
+        out.resize(nb / 8u);
+        if (nb > 0u) read_part(name, "data", out.data(), nb);
+    }
+
+    void read_int8row_as_bf16(const std::string& name, std::vector<uint16_t>& out) const {
+        const auto& rec = require(name);
+        if (rec.kind != Fitq2Kind::Int8Row || rec.shape.size() != 2u) {
+            throw std::runtime_error("Expected int8row 2D FITQ 2.0 tensor: " + name);
+        }
+        const size_t rows = static_cast<size_t>(rec.shape[0]);
+        const size_t cols = static_cast<size_t>(rec.shape[1]);
+        const size_t total = checked_mul(rows, cols, "int8row dequant elements");
+        std::vector<uint8_t> u8(total);
+        std::vector<uint16_t> sc(rows);
+        read_part(name, "u8", u8.data(), u8.size());
+        read_part(name, "scale", sc.data(), sc.size() * sizeof(uint16_t));
+        out.resize(total);
+        for (size_t r = 0u; r < rows; ++r) {
+            const float sr = f16_to_f32(sc[r]);
+            const uint8_t* src = u8.data() + r * cols;
+            uint16_t* dst = out.data() + r * cols;
+            for (size_t c = 0u; c < cols; ++c) {
+                dst[c] = f32_to_bf16_rn(sr * static_cast<float>(static_cast<int>(src[c]) - 128));
+            }
+        }
+    }
+
+    void dequant_int8row_all_to_bf16(const std::string& name, std::vector<uint16_t>& out_bf16) const {
+        read_int8row_as_bf16(name, out_bf16);
     }
 
     void dequant_int8row_rows_to_bf16(
@@ -295,12 +356,12 @@ public:
         uint16_t* out_bf16) const {
         const auto& rec = require(name);
         if (rec.kind != Fitq2Kind::Int8Row || rec.shape.size() != 2u) {
-            throw std::runtime_error("FITQ 2.0 expected 2D int8row tensor: " + name);
+            throw std::runtime_error("Expected int8row 2D FITQ 2.0 tensor: " + name);
         }
         const int64_t total_rows = rec.shape[0];
         const size_t d = static_cast<size_t>(rec.shape[1]);
         const uint8_t* u8_base = part_ptr(name, "u8");
-        const uint16_t* sc_base = reinterpret_cast<const uint16_t*>(part_ptr(name, "scale"));
+        const uint8_t* sc_base = part_ptr(name, "scale");
         std::vector<uint8_t> tmp_u8;
         if (!u8_base || !sc_base) tmp_u8.resize(d);
         for (size_t i = 0u; i < n_rows; ++i) {
@@ -312,7 +373,7 @@ public:
             uint16_t sc_bits = 0u;
             const uint8_t* src = nullptr;
             if (u8_base && sc_base) {
-                sc_bits = sc_base[static_cast<size_t>(r)];
+                sc_bits = load_u16_unaligned(sc_base, static_cast<size_t>(r));
                 src = u8_base + static_cast<size_t>(r) * d;
             } else {
                 read_part(name, "scale", &sc_bits, sizeof(uint16_t), static_cast<size_t>(r) * sizeof(uint16_t));
@@ -322,36 +383,16 @@ public:
             const float sr = f16_to_f32(sc_bits);
             uint16_t* dst = out_bf16 + i * d;
             for (size_t c = 0u; c < d; ++c) {
-                dst[c] = fitq_f32_to_bf16_rn(sr * static_cast<float>(static_cast<int>(src[c]) - 128));
-            }
-        }
-    }
-
-    void dequant_int8row_all_to_bf16(const std::string& name, std::vector<uint16_t>& out_bf16) const {
-        const auto& rec = require(name);
-        if (rec.kind != Fitq2Kind::Int8Row || rec.shape.size() != 2u) {
-            throw std::runtime_error("FITQ 2.0 expected 2D int8row tensor: " + name);
-        }
-        const size_t nrows = static_cast<size_t>(rec.shape[0]);
-        const size_t d = static_cast<size_t>(rec.shape[1]);
-        out_bf16.resize(checked_mul(nrows, d, "int8row dequant elements"));
-        std::vector<uint8_t> u8(out_bf16.size());
-        std::vector<uint16_t> sc(nrows);
-        read_part(name, "u8", u8.data(), u8.size());
-        read_part(name, "scale", sc.data(), sc.size() * sizeof(uint16_t));
-        for (size_t r = 0u; r < nrows; ++r) {
-            const float sr = f16_to_f32(sc[r]);
-            const uint8_t* src = u8.data() + r * d;
-            uint16_t* dst = out_bf16.data() + r * d;
-            for (size_t c = 0u; c < d; ++c) {
-                dst[c] = fitq_f32_to_bf16_rn(sr * static_cast<float>(static_cast<int>(src[c]) - 128));
+                dst[c] = f32_to_bf16_rn(sr * static_cast<float>(static_cast<int>(src[c]) - 128));
             }
         }
     }
 };
 
+using Fitq2Store = Fitq2ModelArchive;
+
 inline void ple_lookup_bf16(
-    const Fitq2Store& store,
+    const Fitq2ModelArchive& ar,
     const std::vector<std::string>& shard_names,
     int64_t rows_per_shard,
     const int64_t* h_multipliers,
@@ -389,36 +430,54 @@ inline void ple_lookup_bf16(
                 continue;
             }
             const std::string& sname = shard_names[shard_idx];
-            const uint8_t* u8_base = store.part_ptr(sname, "u8");
-            const uint16_t* sc_base = reinterpret_cast<const uint16_t*>(store.part_ptr(sname, "scale"));
+            const uint8_t* u8_base = ar.part_ptr(sname, "u8");
+            const uint8_t* sc_base = ar.part_ptr(sname, "scale");
             uint16_t sc_bits = 0u;
             const uint8_t* src = nullptr;
             if (u8_base && sc_base) {
-                sc_bits = sc_base[static_cast<size_t>(local_row)];
+                sc_bits = load_u16_unaligned(sc_base, static_cast<size_t>(local_row));
                 src = u8_base + static_cast<size_t>(local_row) * 128u;
             } else {
-                store.read_part(sname, "scale", &sc_bits, sizeof(uint16_t), static_cast<size_t>(local_row) * sizeof(uint16_t));
-                store.read_part(sname, "u8", tmp_row, 128u, static_cast<size_t>(local_row) * 128u);
+                ar.read_part(sname, "scale", &sc_bits, sizeof(uint16_t), static_cast<size_t>(local_row) * sizeof(uint16_t));
+                ar.read_part(sname, "u8", tmp_row, 128u, static_cast<size_t>(local_row) * 128u);
                 src = tmp_row;
             }
             const float sr = f16_to_f32(sc_bits);
             for (size_t c = 0u; c < 128u; ++c) {
-                dst[c] = fitq_f32_to_bf16_rn(sr * static_cast<float>(static_cast<int>(src[c]) - 128));
+                dst[c] = f32_to_bf16_rn(sr * static_cast<float>(static_cast<int>(src[c]) - 128));
             }
         }
     }
 }
 
+inline void qwen4_fitq2_ple_lookup_bf16(
+    const Fitq2ModelArchive& ar,
+    const std::vector<std::string>& shard_names,
+    int64_t rows_per_shard,
+    const int64_t* h_multipliers,
+    const int64_t* h_head_vocab_sizes,
+    const int64_t* h_head_offsets,
+    int32_t eos_token_id,
+    const int32_t* tok_hist_in,
+    const int32_t* tokens,
+    uint32_t T,
+    uint16_t* out_bf16) {
+    ple_lookup_bf16(
+        ar, shard_names, rows_per_shard, h_multipliers, h_head_vocab_sizes,
+        h_head_offsets, eos_token_id, tok_hist_in, tokens, T, out_bf16);
+}
+
 template <typename ResolveFn>
 inline void pack_layer_experts(
-    const Fitq2Store& store,
+    const Fitq2ModelArchive& store,
     int num_experts,
     uint32_t w1_rows,
     uint32_t w1_cols,
     uint32_t w2_rows,
     uint32_t w2_cols,
     ResolveFn&& resolve_names,
-    Qwen4FitqPackedLayerExperts& out) {
+    Qwen4FitqPackedLayerExperts& out,
+    bool use_dense_code_idx = false) {
     out = Qwen4FitqPackedLayerExperts{};
     out.num_experts = static_cast<uint32_t>(num_experts);
     out.hidden_size = w2_rows;
@@ -502,8 +561,10 @@ inline void pack_layer_experts(
         resolve_names(e, w1_name, w2_name);
         const auto& gm = store.require(w1_name);
         const auto& dm = store.require(w2_name);
-        const Fitq2CodeDesc gspec = lookup(gm.code_id);
-        const Fitq2CodeDesc dspec = lookup(dm.code_id);
+        const uint32_t gci = code_idx_from_id(gm.code_id);
+        const uint32_t dci = code_idx_from_id(dm.code_id);
+        const Fitq2CodeDesc& gspec = FITQ2_CODE_TABLE[gci];
+        const Fitq2CodeDesc& dspec = FITQ2_CODE_TABLE[dci];
 
         Qwen4FitqExpertDesc desc{};
         const size_t expect_gst_bytes = packed_stream_bytes(gspec, w1_rows, w1_cols);
@@ -514,7 +575,7 @@ inline void pack_layer_experts(
         desc.gu_streams_off = w1_st_cur;
         desc.gu_srow_off = static_cast<size_t>(e) * static_cast<size_t>(w1_rows);
         desc.gu_osigns_off = static_cast<size_t>(e) * w1_os_words;
-        desc.gu_code_id = static_cast<uint32_t>(gspec.code_id);
+        desc.gu_code_id = use_dense_code_idx ? gci : static_cast<uint32_t>(gspec.code_id);
         desc.gu_W = static_cast<uint32_t>(gspec.words());
         desc.gu_unit = effective_unit(gm, gspec);
         desc.gu_centre = gspec.centre;
@@ -535,7 +596,7 @@ inline void pack_layer_experts(
         desc.dn_srow_off = static_cast<size_t>(e) * static_cast<size_t>(w2_rows);
         desc.dn_osigns_off = static_cast<size_t>(e) * w2_os_words;
         desc.dn_isigns_off = static_cast<size_t>(e) * w2_is_words;
-        desc.dn_code_id = static_cast<uint32_t>(dspec.code_id);
+        desc.dn_code_id = use_dense_code_idx ? dci : static_cast<uint32_t>(dspec.code_id);
         desc.dn_W = static_cast<uint32_t>(dspec.words());
         desc.dn_unit = effective_unit(dm, dspec);
         desc.dn_centre = dspec.centre;
@@ -551,6 +612,25 @@ inline void pack_layer_experts(
         }
         out.descs[static_cast<size_t>(e)] = desc;
     }
+}
+
+inline void qwen4_fitq2_pack_layer_experts(
+    const Fitq2ModelArchive& ar,
+    int layer,
+    int num_experts,
+    int hidden_size,
+    int moe_inter,
+    Qwen4FitqPackedLayerExperts& out) {
+    pack_layer_experts(
+        ar, num_experts,
+        static_cast<uint32_t>(moe_inter) * 2u, static_cast<uint32_t>(hidden_size),
+        static_cast<uint32_t>(hidden_size), static_cast<uint32_t>(moe_inter),
+        [&](int e, std::string& out_gu, std::string& out_dn) {
+            qwen4_fitq_resolve_expert_names(layer, e, out_gu, out_dn);
+            if (!ar.has(out_gu) && ar.has(out_gu + ".weight")) out_gu += ".weight";
+            if (!ar.has(out_dn) && ar.has(out_dn + ".weight")) out_dn += ".weight";
+        },
+        out, true);
 }
 
 }

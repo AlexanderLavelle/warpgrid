@@ -2045,6 +2045,7 @@ static void test_fitq2_store_multishard_and_expert_packing() {
     EXPECT_EQ(packed.descs[1].dn_code_id, static_cast<uint32_t>(c_dn1.code_id));
     EXPECT_EQ(packed.gu_streams.size(), gu0_st.size() + gu1_st.size());
     EXPECT_EQ(packed.dn_streams.size(), dn0_st.size() + dn1_st.size());
+    store.close();
 
     auto bad_shard0 = shard0;
     bad_shard0.back() ^= 0xFFu;
