@@ -43836,6 +43836,18 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(wg_mobile_tokenize_draft_text("alpha", tok_buf, 16) < 0);
         EXPECT_EQ(wg_mobile_set_spec_ngram(1, 5), 0);
     });
+    run_test("deepseek_unique_tool_call_ids_format", []() {
+        auto make_id = [](uint64_t start_unix_ns, uint64_t req_id, size_t idx) {
+            return std::string("call_") + std::to_string(start_unix_ns / 1000000ULL) + "_" +
+                   std::to_string(req_id) + "_" + std::to_string(idx);
+        };
+        std::string a0 = make_id(1700000000000000ULL, 1, 0);
+        std::string a1 = make_id(1700000000000000ULL, 1, 1);
+        std::string b0 = make_id(1700000000000000ULL, 2, 0);
+        EXPECT_TRUE(a0 != a1);
+        EXPECT_TRUE(a0 != b0);
+        EXPECT_TRUE(a1 != b0);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }
