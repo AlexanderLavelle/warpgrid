@@ -342,6 +342,7 @@ class EdgeTpuExternalDrafterTest {
         val id: Int,
         private val throwOnClone: (() -> Throwable)? = null,
         private val throwOnPrefill: ((String) -> Throwable?)? = null,
+        private val onPrefill: ((String) -> Unit)? = null,
         private val decodeHandler: (prefilledHistory: List<String>, maxDraftK: Int) -> EdgeTpuExternalDrafter.LiteRtDraftOutcome
     ) : EdgeTpuExternalDrafter.DraftSession {
         val prefillCalls = mutableListOf<String>()
@@ -352,6 +353,7 @@ class EdgeTpuExternalDrafterTest {
 
         override fun runPrefill(text: String) {
             throwOnPrefill?.invoke(text)?.let { throw it }
+            onPrefill?.invoke(text)
             prefillCalls.add(text)
         }
 
@@ -361,6 +363,7 @@ class EdgeTpuExternalDrafterTest {
                 id = id * 100 + clones.size + 1,
                 throwOnClone = throwOnClone,
                 throwOnPrefill = throwOnPrefill,
+                onPrefill = onPrefill,
                 decodeHandler = decodeHandler
             )
             copy.prefillCalls.addAll(prefillCalls)
@@ -832,6 +835,130 @@ class EdgeTpuExternalDrafterTest {
 
         assertArrayEquals(intArrayOf(100, 101, 102), drafter.draft(intArrayOf(1, 2, 100, 101, 999, 888), 3))
         assertArrayEquals(IntArray(0), drafter.draft(intArrayOf(1, 2, 100, 101, 999, 888, 777), 3))
+        assertTrue(drafter.isCircuitBreakerOpen)
+        assertEquals(1, drafter.circuitBreakerTrips)
+
+        drafter.close()
+    }
+
+    @Test
+    fun defaultLatencyBudgetAndTimeoutMatchTensorG6Headroom() {
+        assertEquals(6, EdgeTpuExternalDrafter.DEFAULT_TPU_DRAFT_K)
+        assertEquals(600L, EdgeTpuExternalDrafter.DEFAULT_MAX_DRAFT_LATENCY_MS)
+        assertEquals(700L, EdgeTpuExternalDrafter.DEFAULT_TIMEOUT_MS)
+    }
+
+    @Test
+    fun coldResetPrefillLatencyIsExemptFromSteadyStateBreaker() {
+        var nowNs = 1_000_000_000L
+        var nextPrefillMs = 250L
+        var nextDecodeMs = 180L
+        val createdSessions = mutableListOf<FakeDraftSession>()
+        val factory = object : EdgeTpuExternalDrafter.DraftSessionFactory {
+            override fun createSession(): EdgeTpuExternalDrafter.DraftSession {
+                val session = FakeDraftSession(
+                    id = createdSessions.size + 1,
+                    onPrefill = { nowNs += nextPrefillMs * 1_000_000L }
+                ) { _, _ ->
+                    nowNs += nextDecodeMs * 1_000_000L
+                    EdgeTpuExternalDrafter.LiteRtDraftOutcome("draft_ok", timedOut = false)
+                }
+                createdSessions.add(session)
+                return session
+            }
+        }
+
+        val drafter = EdgeTpuExternalDrafter.createForSessionTesting(
+            sessionFactory = factory,
+            detokenizer = { tokens -> tokens.joinToString(" ") { "t$it" } },
+            tokenizer = { intArrayOf(10, 11, 12, 13) },
+            maxDraftLatencyMs = 350L,
+            cooldownSteps = 8,
+            clockNanos = { nowNs }
+        )
+
+        val step1 = drafter.draft(intArrayOf(1, 2, 3, 4), 4)
+        assertArrayEquals(intArrayOf(10, 11, 12, 13), step1)
+        assertTrue(!drafter.isCircuitBreakerOpen)
+        assertEquals(0, drafter.circuitBreakerTrips)
+
+        nextPrefillMs = 200L
+        nextDecodeMs = 200L
+        val step2 = drafter.draft(intArrayOf(1, 2, 3, 4, 10, 11, 12, 13, 99), 4)
+        assertArrayEquals(intArrayOf(10, 11, 12, 13), step2)
+        assertEquals(4L, drafter.totalAcceptedTokens)
+        assertTrue(drafter.isCircuitBreakerOpen)
+        assertEquals(1, drafter.circuitBreakerTrips)
+
+        drafter.close()
+    }
+
+    @Test
+    fun coldResetWithSlowDecodeStillTripsLatencyBreaker() {
+        var nowNs = 1_000_000_000L
+        val factory = object : EdgeTpuExternalDrafter.DraftSessionFactory {
+            override fun createSession(): EdgeTpuExternalDrafter.DraftSession {
+                return FakeDraftSession(
+                    id = 1,
+                    onPrefill = { nowNs += 50_000_000L }
+                ) { _, _ ->
+                    nowNs += 400_000_000L
+                    EdgeTpuExternalDrafter.LiteRtDraftOutcome("slow_decode", timedOut = false)
+                }
+            }
+        }
+
+        val drafter = EdgeTpuExternalDrafter.createForSessionTesting(
+            sessionFactory = factory,
+            detokenizer = { tokens -> tokens.joinToString(" ") { "t$it" } },
+            tokenizer = { intArrayOf(10, 11, 12, 13) },
+            maxDraftLatencyMs = 350L,
+            cooldownSteps = 8,
+            clockNanos = { nowNs }
+        )
+
+        val step1 = drafter.draft(intArrayOf(1, 2, 3, 4), 4)
+        assertArrayEquals(intArrayOf(10, 11, 12, 13), step1)
+        assertTrue(drafter.isCircuitBreakerOpen)
+        assertEquals(1, drafter.circuitBreakerTrips)
+
+        drafter.onSync(intArrayOf(10, 11, 99))
+        assertEquals(2L, drafter.totalAcceptedTokens)
+
+        drafter.close()
+    }
+
+    @Test
+    fun repeatedConsecutiveResetsTripLatencyBreakerInsteadOfBypassingIndefinitely() {
+        var nowNs = 1_000_000_000L
+        val factory = object : EdgeTpuExternalDrafter.DraftSessionFactory {
+            override fun createSession(): EdgeTpuExternalDrafter.DraftSession {
+                return FakeDraftSession(
+                    id = 1,
+                    onPrefill = { nowNs += 500_000_000L }
+                ) { _, _ ->
+                    nowNs += 100_000_000L
+                    EdgeTpuExternalDrafter.LiteRtDraftOutcome("ok", timedOut = false)
+                }
+            }
+        }
+
+        val drafter = EdgeTpuExternalDrafter.createForSessionTesting(
+            sessionFactory = factory,
+            detokenizer = { tokens -> tokens.joinToString(" ") { "t$it" } },
+            tokenizer = { intArrayOf(301, 302) },
+            maxNumTokens = 200,
+            maxDraftLatencyMs = 350L,
+            cooldownSteps = 8,
+            clockNanos = { nowNs }
+        )
+
+        val ctx1 = IntArray(150) { it + 1 }
+        assertArrayEquals(intArrayOf(301, 302), drafter.draft(ctx1, 2))
+        assertTrue(!drafter.isCircuitBreakerOpen)
+
+        val ctx2 = IntArray(151) { it + 1 }
+        assertArrayEquals(intArrayOf(301, 302), drafter.draft(ctx2, 2))
         assertTrue(drafter.isCircuitBreakerOpen)
         assertEquals(1, drafter.circuitBreakerTrips)
 
