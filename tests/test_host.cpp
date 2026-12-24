@@ -151,6 +151,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/reap_profile.hpp"
 #include "../src/safetensors.hpp"
 #include "../src/fitq_format.hpp"
+#include "../src/fitq2_format.hpp"
 #include "../src/fitq_loader.hpp"
 #include "../src/models/qwen4/fitq_weights.hpp"
 #include "../src/sampling.hpp"
@@ -17944,6 +17945,10 @@ int main(int argc, char** argv) {
     run_test("test_fitq_qwen4_detection_and_routing", test_fitq_qwen4_detection_and_routing);
     run_test("test_fitq_qwen4_rot8192_mixed_storage_and_moe_ref", test_fitq_qwen4_rot8192_mixed_storage_and_moe_ref);
     run_test("test_fitq_tiktoken_loader", test_fitq_tiktoken_loader);
+    run_test("test_fitq2_code_table_and_descriptors", test_fitq2_code_table_and_descriptors);
+    run_test("test_fitq2_decode_all_7_families_and_16_codes", test_fitq2_decode_all_7_families_and_16_codes);
+    run_test("test_fitq2_manifest_parse_and_dir_detection", test_fitq2_manifest_parse_and_dir_detection);
+    run_test("test_fitq2_malformed_and_bounds_rejection", test_fitq2_malformed_and_bounds_rejection);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
     run_test("test_safetensors_portable_read_into_and_errors", test_safetensors_portable_read_into_and_errors);
     run_test("test_tokenizer_render_chat_and_tools", test_tokenizer_render_chat_and_tools);
