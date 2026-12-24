@@ -677,14 +677,17 @@ void launch_fitq2_nemochonk_moe_bf16(
     uint32_t w2_rot_in,
     uint32_t w2_rot_out,
     float clamp_scale,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    int uniform_w1_code,
+    int uniform_w2_code) {
     cuda_quant::QuantNemoChonkMoE<cuda_quant::Fitq2MoeDecoderDispatcher, Fitq2NemoChonkExpertDesc>::launch_bf16(
         x_bf16, topk_ids, topk_w, descs,
         w1_streams, w1_srow_f16, w1_osigns, w1_isigns,
         w2_streams, w2_srow_f16, w2_osigns, w2_isigns,
         x_rot_scratch, w1_tilde_scratch, act_rot_scratch, w2_tilde_scratch, out_bf16, per_slot_out_f32,
         T, K_top, D, inter, e_start, e_count,
-        w1_rot_in, w1_rot_out, w2_rot_in, w2_rot_out, clamp_scale, stream);
+        w1_rot_in, w1_rot_out, w2_rot_in, w2_rot_out, clamp_scale, stream,
+        uniform_w1_code, uniform_w2_code);
 }
 
 }

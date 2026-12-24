@@ -274,7 +274,9 @@ void launch_fitq2_nemochonk_moe_bf16(
     uint32_t w2_rot_in,
     uint32_t w2_rot_out,
     float clamp_scale,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int uniform_w1_code = -1,
+    int uniform_w2_code = -1);
 
 }
 }

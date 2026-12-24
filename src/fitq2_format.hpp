@@ -255,6 +255,83 @@ inline float f16_to_f32(uint16_t h) noexcept {
     return out;
 }
 
+inline uint16_t f32_to_f16(float x) noexcept {
+    uint32_t f = 0u;
+    std::memcpy(&f, &x, sizeof(f));
+    const uint16_t sign = static_cast<uint16_t>((f >> 16) & 0x8000u);
+    const uint32_t exp = (f >> 23) & 0xFFu;
+    const uint32_t mant = f & 0x7FFFFFu;
+    if (exp == 0xFFu) {
+        if (mant == 0u) return static_cast<uint16_t>(sign | 0x7C00u);
+        return static_cast<uint16_t>(sign | 0x7E00u | ((mant >> 13) & 0x03FFu));
+    }
+    const int32_t e = static_cast<int32_t>(exp) - 127 + 15;
+    if (e >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+    if (e <= 0) {
+        if (e < -10) return sign;
+        const uint32_t m = mant | 0x800000u;
+        const uint32_t shift = static_cast<uint32_t>(14 - e);
+        const uint32_t half = 1u << (shift - 1u);
+        const uint32_t rem = m & ((1u << shift) - 1u);
+        uint32_t rounded = m >> shift;
+        if (rem > half || (rem == half && (rounded & 1u))) ++rounded;
+        return static_cast<uint16_t>(sign | rounded);
+    }
+    const uint32_t rem = mant & 0x1FFFu;
+    uint32_t rounded = mant >> 13;
+    if (rem > 0x1000u || (rem == 0x1000u && (rounded & 1u))) {
+        ++rounded;
+        if (rounded == 0x400u) {
+            rounded = 0u;
+            const int32_t e2 = e + 1;
+            if (e2 >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+            return static_cast<uint16_t>(sign | (static_cast<uint32_t>(e2) << 10));
+        }
+    }
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(e) << 10) | rounded);
+}
+
+inline void convert_srow_to_f16(
+    std::string_view dtype,
+    const uint8_t* src,
+    size_t src_bytes,
+    uint16_t* dst,
+    size_t count) {
+    if (dtype == "F16") {
+        if (src_bytes != count * 2u) {
+            throw std::runtime_error("FITQ 2.0 s_row F16 byte size mismatch");
+        }
+        if (src_bytes > 0u) std::memcpy(dst, src, src_bytes);
+        return;
+    }
+    if (dtype == "F32") {
+        if (src_bytes != count * 4u) {
+            throw std::runtime_error("FITQ 2.0 s_row F32 byte size mismatch");
+        }
+        for (size_t i = 0; i < count; ++i) {
+            float v = 0.0f;
+            std::memcpy(&v, src + i * 4u, sizeof(v));
+            dst[i] = f32_to_f16(v);
+        }
+        return;
+    }
+    if (dtype == "BF16") {
+        if (src_bytes != count * 2u) {
+            throw std::runtime_error("FITQ 2.0 s_row BF16 byte size mismatch");
+        }
+        for (size_t i = 0; i < count; ++i) {
+            uint16_t b = 0u;
+            std::memcpy(&b, src + i * 2u, sizeof(b));
+            uint32_t f = static_cast<uint32_t>(b) << 16;
+            float v = 0.0f;
+            std::memcpy(&v, &f, sizeof(v));
+            dst[i] = f32_to_f16(v);
+        }
+        return;
+    }
+    throw std::runtime_error("FITQ 2.0 unsupported s_row dtype: " + std::string(dtype));
+}
+
 inline int decode_fine(const uint8_t* plane, int t, int lane, int bits) noexcept {
     if (bits == 0) return 0;
     if (bits != 3) {

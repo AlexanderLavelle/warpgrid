@@ -64,6 +64,14 @@ inline std::string find_block_linear_base(
     const std::string& base_suffix) {
     std::string kw = find_block_tensor(st, mixer_sublayer, ffn_sublayer, base_suffix + ".weight");
     if (!kw.empty()) return kw.substr(0, kw.size() - std::strlen(".weight"));
+    std::string kws = find_block_tensor(st, mixer_sublayer, ffn_sublayer, base_suffix + ".weight.streams");
+    if (!kws.empty()) return kws.substr(0, kws.size() - std::strlen(".weight.streams"));
+    std::string kwu = find_block_tensor(st, mixer_sublayer, ffn_sublayer, base_suffix + ".weight.u8");
+    if (!kwu.empty()) return kwu.substr(0, kwu.size() - std::strlen(".weight.u8"));
+    std::string ks = find_block_tensor(st, mixer_sublayer, ffn_sublayer, base_suffix + ".streams");
+    if (!ks.empty()) return ks.substr(0, ks.size() - std::strlen(".streams"));
+    std::string ku = find_block_tensor(st, mixer_sublayer, ffn_sublayer, base_suffix + ".u8");
+    if (!ku.empty()) return ku.substr(0, ku.size() - std::strlen(".u8"));
     std::string kt = find_block_tensor(st, mixer_sublayer, ffn_sublayer, base_suffix + ".trellis");
     if (!kt.empty()) return kt.substr(0, kt.size() - std::strlen(".trellis"));
     return "";
@@ -571,7 +579,13 @@ NemoChonkLinearWeight NemoChonkModel::upload_linear_rows(
             std::vector<uint8_t> full_data(st.info(data_key).nbytes);
             st.read_into(data_key, full_data.data(), full_data.size());
             std::vector<uint16_t> full_srow(full_N);
-            st.read_into(rec.parts.at("s_row"), full_srow.data(), full_srow.size() * sizeof(uint16_t));
+            {
+                const std::string& sr_key = rec.parts.at("s_row");
+                const auto& sr_info = st.info(sr_key);
+                std::vector<uint8_t> sr_raw(sr_info.nbytes);
+                if (sr_info.nbytes > 0u) st.read_into(sr_key, sr_raw.data(), sr_info.nbytes);
+                fitq2::convert_srow_to_f16(sr_info.dtype, sr_raw.data(), sr_raw.size(), full_srow.data(), full_N);
+            }
             std::vector<uint32_t> sin_vec;
             if (rec.has_sign_in) {
                 sin_vec.resize((full_K + 31u) / 32u);
@@ -1027,7 +1041,13 @@ NemoChonkLinearWeight NemoChonkModel::upload_linear_cols(
             std::vector<uint8_t> full_data(st.info(data_key).nbytes);
             st.read_into(data_key, full_data.data(), full_data.size());
             std::vector<uint16_t> srow_vec(full_N);
-            st.read_into(rec.parts.at("s_row"), srow_vec.data(), srow_vec.size() * sizeof(uint16_t));
+            {
+                const std::string& sr_key = rec.parts.at("s_row");
+                const auto& sr_info = st.info(sr_key);
+                std::vector<uint8_t> sr_raw(sr_info.nbytes);
+                if (sr_info.nbytes > 0u) st.read_into(sr_key, sr_raw.data(), sr_info.nbytes);
+                fitq2::convert_srow_to_f16(sr_info.dtype, sr_raw.data(), sr_raw.size(), srow_vec.data(), full_N);
+            }
             std::vector<uint32_t> full_sin;
             if (rec.has_sign_in) {
                 full_sin.resize((full_K + 31u) / 32u);
@@ -1393,7 +1413,7 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
 #endif
     }
 
-    static constexpr uint64_t kCacheMagic = 0x4E43484B52433038ULL;
+    static constexpr uint64_t kCacheMagic = 0x4E43484B52433039ULL;
     auto fnv1a_mix = [](uint64_t h, const void* data, size_t len) -> uint64_t {
         const uint8_t* p = reinterpret_cast<const uint8_t*>(data);
         for (size_t i = 0; i < len; ++i) {
@@ -1708,18 +1728,24 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
                                    uint64_t remaining_moe_blocks = 1) {
         auto find_f2_exp_rec = [&](int ge, const char* which) -> const fitq2::Fitq2TensorRecord* {
             if (!is_fitq2_model) return nullptr;
-            std::string kw = tname(ge, (std::string(which) + ".weight").c_str());
-            if (!kw.empty()) {
-                auto it = fitq2_manifest.tensors.find(kw);
-                if (it != fitq2_manifest.tensors.end()) return &it->second;
-            }
-            std::string k1 = tname(ge, which);
-            if (!k1.empty()) {
-                auto it = fitq2_manifest.tensors.find(k1 + ".weight");
-                if (it != fitq2_manifest.tensors.end()) return &it->second;
-                it = fitq2_manifest.tensors.find(k1);
-                if (it != fitq2_manifest.tensors.end()) return &it->second;
-            }
+            auto lookup_key = [&](const char* w) -> const fitq2::Fitq2TensorRecord* {
+                std::string kw = tname(ge, (std::string(w) + ".weight").c_str());
+                if (!kw.empty()) {
+                    auto it = fitq2_manifest.tensors.find(kw);
+                    if (it != fitq2_manifest.tensors.end()) return &it->second;
+                }
+                std::string k1 = tname(ge, w);
+                if (!k1.empty()) {
+                    auto it = fitq2_manifest.tensors.find(k1 + ".weight");
+                    if (it != fitq2_manifest.tensors.end()) return &it->second;
+                    it = fitq2_manifest.tensors.find(k1);
+                    if (it != fitq2_manifest.tensors.end()) return &it->second;
+                }
+                return nullptr;
+            };
+            if (const auto* r = lookup_key(which)) return r;
+            if (std::strcmp(which, "w1") == 0) return lookup_key("gate_up");
+            if (std::strcmp(which, "w2") == 0) return lookup_key("down");
             return nullptr;
         };
         const bool is_fitq2_exp = sync_flag(
@@ -1731,11 +1757,16 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             }
             target.cold_plan = NemoChonkColdMoePlan{};
             const int D_lat = cfg.moe.expert_latent_dim;
-            const int I_exp = cfg.moe.expert_hidden_dim;
             const size_t ec = static_cast<size_t>(e_count_loc);
             struct Fitq2ExpHdr {
-                uint32_t w1_rot_in, w1_rot_out, w2_rot_in, w2_rot_out;
+                uint32_t w1_rot_in, w1_rot_out, w2_rot_in, w2_rot_out, i_exp;
                 uint64_t w1_st_words, w2_st_words, w1_os_words, w1_is_words, w2_os_words, w2_is_words;
+            };
+            auto read_f2_srow_f16 = [&](const std::string& st_key, uint16_t* dst, size_t count) {
+                const auto& info = src_st.info(st_key);
+                std::vector<uint8_t> raw(info.nbytes);
+                if (info.nbytes > 0u) src_st.read_into(st_key, raw.data(), info.nbytes);
+                fitq2::convert_srow_to_f16(info.dtype, raw.data(), raw.size(), dst, count);
             };
             auto build_exp_pack = [&](int es, int cnt, Fitq2ExpHdr& hdr,
                                       std::vector<cuda_fitq::Fitq2NemoChonkExpertDesc>& descs,
@@ -1745,6 +1776,15 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
                                       std::vector<uint32_t>& w2_os, std::vector<uint32_t>& w2_is) {
                 hdr = Fitq2ExpHdr{};
                 descs.resize(static_cast<size_t>(cnt));
+                const auto* r1_first = find_f2_exp_rec(es, "w1");
+                if (!r1_first || r1_first->shape.size() < 2u) {
+                    throw std::runtime_error("Missing FITQ 2.0 NemoChonk expert record");
+                }
+                const int I_exp = static_cast<int>(r1_first->shape[0]);
+                if (I_exp <= 0 || I_exp > cfg.moe.expert_hidden_dim || (I_exp & 15) != 0) {
+                    throw std::runtime_error("Invalid FITQ 2.0 NemoChonk expert hidden dim");
+                }
+                hdr.i_exp = static_cast<uint32_t>(I_exp);
                 const size_t w1_os_w = (static_cast<size_t>(I_exp) + 31u) / 32u;
                 const size_t w2_os_w = (static_cast<size_t>(D_lat) + 31u) / 32u;
                 const size_t w2_is_w = (static_cast<size_t>(I_exp) + 31u) / 32u;
@@ -1755,6 +1795,9 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
                     const auto* r1 = find_f2_exp_rec(es + le, "w1");
                     const auto* r2 = find_f2_exp_rec(es + le, "w2");
                     if (!r1 || !r2) throw std::runtime_error("Missing FITQ 2.0 NemoChonk expert record");
+                    if (static_cast<int>(r1->shape[0]) != I_exp || static_cast<int>(r2->shape[1]) != I_exp) {
+                        throw std::runtime_error("Inconsistent FITQ 2.0 NemoChonk expert hidden dim within layer");
+                    }
                     if (le == 0) {
                         hdr.w1_rot_in = r1->rot_in;
                         hdr.w1_rot_out = r1->rot_out;
@@ -1813,7 +1856,7 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
                     d.w1_centre = d1.centre;
                     src_st.read_into(r1->parts.at("streams"), w1_st.data() + w1_cur, n1 * sizeof(uint32_t));
                     w1_cur += n1;
-                    src_st.read_into(r1->parts.at("s_row"), w1_sr.data() + d.w1_srow_off, static_cast<size_t>(I_exp) * sizeof(uint16_t));
+                    read_f2_srow_f16(r1->parts.at("s_row"), w1_sr.data() + d.w1_srow_off, static_cast<size_t>(I_exp));
                     if (has_w1_os) src_st.read_into(r1->parts.at("out_signs"), w1_os.data() + d.w1_osigns_off, w1_os_w * sizeof(uint32_t));
                     const size_t n2 = src_st.info(r2->parts.at("streams")).nbytes / 4u;
                     d.w2_streams_off = w2_cur;
@@ -1825,7 +1868,7 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
                     d.w2_centre = d2.centre;
                     src_st.read_into(r2->parts.at("streams"), w2_st.data() + w2_cur, n2 * sizeof(uint32_t));
                     w2_cur += n2;
-                    src_st.read_into(r2->parts.at("s_row"), w2_sr.data() + d.w2_srow_off, static_cast<size_t>(D_lat) * sizeof(uint16_t));
+                    read_f2_srow_f16(r2->parts.at("s_row"), w2_sr.data() + d.w2_srow_off, static_cast<size_t>(D_lat));
                     if (has_w2_os) src_st.read_into(r2->parts.at("out_signs"), w2_os.data() + d.w2_osigns_off, w2_os_w * sizeof(uint32_t));
                     if (has_w2_is) src_st.read_into(fitq2_manifest.tensors.at(r2->sign_in).parts.at("bits"), w2_is.data() + d.w2_isigns_off, w2_is_w * sizeof(uint32_t));
                     descs[static_cast<size_t>(le)] = d;
@@ -1841,13 +1884,14 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             Fitq2ExpHdr hdr{};
             std::vector<cuda_fitq::Fitq2NemoChonkExpertDesc> h_descs(ec);
             std::vector<uint32_t> h_w1_st, h_w2_st, h_w1_os, h_w1_is, h_w2_os, h_w2_is;
-            std::vector<uint16_t> h_w1_sr(ec * static_cast<size_t>(I_exp)), h_w2_sr(ec * static_cast<size_t>(D_lat));
+            std::vector<uint16_t> h_w1_sr, h_w2_sr(ec * static_cast<size_t>(D_lat));
             if (rank_cache_r || recv_from_peer) {
                 if (rank_cache_r) {
                     if (fread(&hdr, sizeof(hdr), 1, rank_cache_r) != 1) throw std::runtime_error("rank-cache f2 exp hdr");
                 } else {
                     tp_comm.ctrl.recv_bytes(&hdr, sizeof(hdr));
                 }
+                h_w1_sr.resize(ec * static_cast<size_t>(hdr.i_exp));
                 h_w1_st.resize(hdr.w1_st_words);
                 h_w2_st.resize(hdr.w2_st_words);
                 h_w1_os.resize(hdr.w1_os_words);
@@ -1892,10 +1936,17 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
                 return p;
             };
             target.moe_is_fitq2 = true;
+            target.exp_max_inter = hdr.i_exp;
             target.fitq2_w1_rot_in = hdr.w1_rot_in;
             target.fitq2_w1_rot_out = hdr.w1_rot_out;
             target.fitq2_w2_rot_in = hdr.w2_rot_in;
             target.fitq2_w2_rot_out = hdr.w2_rot_out;
+            target.fitq2_w1_uniform_code = h_descs.empty() ? -1 : static_cast<int>(h_descs[0].w1_code_idx);
+            target.fitq2_w2_uniform_code = h_descs.empty() ? -1 : static_cast<int>(h_descs[0].w2_code_idx);
+            for (const auto& hd : h_descs) {
+                if (static_cast<int>(hd.w1_code_idx) != target.fitq2_w1_uniform_code) target.fitq2_w1_uniform_code = -1;
+                if (static_cast<int>(hd.w2_code_idx) != target.fitq2_w2_uniform_code) target.fitq2_w2_uniform_code = -1;
+            }
             target.fitq2_descs = reinterpret_cast<cuda_fitq::Fitq2NemoChonkExpertDesc*>(
                 upload_u(h_descs.data(), h_descs.size() * sizeof(cuda_fitq::Fitq2NemoChonkExpertDesc)));
             target.fitq2_w1_streams = reinterpret_cast<uint32_t*>(upload_u(h_w1_st.data(), h_w1_st.size() * sizeof(uint32_t)));
@@ -4205,6 +4256,7 @@ void NemoChonkModel::run_moe_routed_experts(
     const bool do_reap = reap_profile_enabled && record_reap && d_reap_hits != nullptr &&
                          bw.spec.moe_idx >= 0 && bw.spec.moe_idx < cfg.num_moe_blocks;
     if (bw.has_fitq2_experts()) {
+        const uint32_t I_use = bw.exp_max_inter > 0u ? bw.exp_max_inter : static_cast<uint32_t>(cfg.moe.expert_hidden_dim);
         if (do_reap) {
             cuda_fitq::launch_fitq2_nemochonk_moe_bf16(
                 d_h_lat, d_moe_ids, d_moe_wts, bw.fitq2_descs,
@@ -4213,10 +4265,10 @@ void NemoChonkModel::run_moe_routed_experts(
                 d_fitq2_moe_x_rot, d_fitq2_moe_w1_tilde, d_fitq2_moe_act_rot, d_fitq2_moe_w2_tilde,
                 nullptr, d_reap_expert_out,
                 static_cast<uint32_t>(T), static_cast<uint32_t>(cfg.moe.num_experts_per_tok),
-                static_cast<uint32_t>(cfg.moe.expert_latent_dim), static_cast<uint32_t>(cfg.moe.expert_hidden_dim),
+                static_cast<uint32_t>(cfg.moe.expert_latent_dim), I_use,
                 static_cast<uint32_t>(e_start_use), static_cast<uint32_t>(e_count_use),
                 bw.fitq2_w1_rot_in, bw.fitq2_w1_rot_out, bw.fitq2_w2_rot_in, bw.fitq2_w2_rot_out,
-                cfg.clamped_relu2_scale, stream);
+                cfg.clamped_relu2_scale, stream, bw.fitq2_w1_uniform_code, bw.fitq2_w2_uniform_code);
             launch_nemochonk_reap_accum_and_reduce(
                 d_reap_expert_out, d_moe_ids, d_moe_wts, d_y_lat,
                 d_reap_hits, d_reap_mass_sum, d_reap_saliency_sum,
@@ -4232,10 +4284,10 @@ void NemoChonkModel::run_moe_routed_experts(
             d_fitq2_moe_x_rot, d_fitq2_moe_w1_tilde, d_fitq2_moe_act_rot, d_fitq2_moe_w2_tilde,
             d_y_lat, nullptr,
             static_cast<uint32_t>(T), static_cast<uint32_t>(cfg.moe.num_experts_per_tok),
-            static_cast<uint32_t>(cfg.moe.expert_latent_dim), static_cast<uint32_t>(cfg.moe.expert_hidden_dim),
+            static_cast<uint32_t>(cfg.moe.expert_latent_dim), I_use,
             static_cast<uint32_t>(e_start_use), static_cast<uint32_t>(e_count_use),
             bw.fitq2_w1_rot_in, bw.fitq2_w1_rot_out, bw.fitq2_w2_rot_in, bw.fitq2_w2_rot_out,
-            cfg.clamped_relu2_scale, stream);
+            cfg.clamped_relu2_scale, stream, bw.fitq2_w1_uniform_code, bw.fitq2_w2_uniform_code);
         return;
     }
     if (bw.has_exl3_experts()) {
