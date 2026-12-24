@@ -233,6 +233,28 @@ public:
         return sh.tensor_ptr(st_name);
     }
 
+    const std::string& part_dtype(const std::string& name, const std::string& part_key) const {
+        const auto& rec = require(name);
+        const auto& sh = shard_for(rec);
+        const auto& st_name = part_st_name(rec, part_key);
+        return sh.info(st_name).dtype;
+    }
+
+    void read_srow_as_f16(const std::string& name, uint16_t* dst, size_t count) const {
+        const auto& rec = require(name);
+        const auto& sh = shard_for(rec);
+        const auto& st_name = part_st_name(rec, "s_row");
+        const auto& info = sh.info(st_name);
+        const uint8_t* ptr = sh.tensor_ptr(st_name);
+        if (ptr != nullptr) {
+            convert_srow_to_f16(info.dtype, ptr, info.nbytes, dst, count);
+        } else {
+            std::vector<uint8_t> raw(info.nbytes);
+            if (info.nbytes > 0u) sh.read_into(st_name, raw.data(), info.nbytes);
+            convert_srow_to_f16(info.dtype, raw.data(), raw.size(), dst, count);
+        }
+    }
+
     void read_part(const std::string& name, const std::string& part_key, void* dst, size_t nbytes, size_t byte_offset = 0u) const {
         if (nbytes == 0u) return;
         const auto& rec = require(name);
@@ -582,7 +604,7 @@ inline void pack_layer_experts(
 
         copy_part(w1_name, "streams", out.gu_streams.data() + w1_st_cur, expect_gst_bytes);
         w1_st_cur += gst_n;
-        copy_part(w1_name, "s_row", out.gu_srow.data() + desc.gu_srow_off, static_cast<size_t>(w1_rows) * sizeof(uint16_t));
+        store.read_srow_as_f16(w1_name, out.gu_srow.data() + desc.gu_srow_off, static_cast<size_t>(w1_rows));
         if (out.gu_has_out_signs) {
             copy_part(w1_name, "out_signs", out.gu_out_signs.data() + desc.gu_osigns_off, w1_os_words * sizeof(uint32_t));
         }
@@ -603,7 +625,7 @@ inline void pack_layer_experts(
 
         copy_part(w2_name, "streams", out.dn_streams.data() + w2_st_cur, expect_dst_bytes);
         w2_st_cur += dst_n;
-        copy_part(w2_name, "s_row", out.dn_srow.data() + desc.dn_srow_off, static_cast<size_t>(w2_rows) * sizeof(uint16_t));
+        store.read_srow_as_f16(w2_name, out.dn_srow.data() + desc.dn_srow_off, static_cast<size_t>(w2_rows));
         if (out.dn_has_out_signs) {
             copy_part(w2_name, "out_signs", out.dn_out_signs.data() + desc.dn_osigns_off, w2_os_words * sizeof(uint32_t));
         }

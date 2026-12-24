@@ -1150,6 +1150,11 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             if (nb > 0u) Q4_HIP_CHECK(hipMemcpy(dptr, data, nb, hipMemcpyHostToDevice));
             return dptr;
         };
+        auto upload_fitq2_srow = [&](const std::string& tname, size_t count) -> const uint16_t* {
+            std::vector<uint16_t> f16(count);
+            fitq2_store.read_srow_as_f16(tname, f16.data(), count);
+            return reinterpret_cast<const uint16_t*>(upload_vec(f16.data(), f16.size() * sizeof(uint16_t)));
+        };
         auto load_fitq2_bf16 = [&](const std::string& name) -> __hip_bfloat16* {
             std::vector<uint16_t> bf16;
             fitq2_store.read_exact_as_bf16(name, bf16);
@@ -1161,6 +1166,9 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             if (m.kind == fitq2::Fitq2Kind::Exact) {
                 out_bf16 = load_fitq2_bf16(name);
                 return;
+            }
+            if (m.shape.size() != 2u || m.shape[0] <= 0 || m.shape[1] <= 0) {
+                throw std::runtime_error("FITQ 2.0 invalid linear shape: " + name);
             }
             out_fp4.N = static_cast<int>(m.shape[0]);
             out_fp4.K = static_cast<int>(m.shape[1]);
@@ -1179,7 +1187,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             if (m.parts.count("out_signs") > 0u) {
                 out_fp4.fitq_out_signs = reinterpret_cast<const uint32_t*>(upload_fitq2_part(name, "out_signs"));
             }
-            out_fp4.fitq_srow = reinterpret_cast<const uint16_t*>(upload_fitq2_part(name, "s_row"));
+            out_fp4.fitq_srow = upload_fitq2_srow(name, static_cast<size_t>(out_fp4.N));
             if (m.kind == fitq2::Fitq2Kind::Plain8) {
                 out_fp4.is_fitq_plain8 = true;
                 out_fp4.fitq_u8 = reinterpret_cast<const uint8_t*>(upload_fitq2_part(name, "u8"));
