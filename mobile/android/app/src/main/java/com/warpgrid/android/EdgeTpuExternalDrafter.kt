@@ -19,10 +19,19 @@ import com.google.ai.edge.litertlm.Session
 import com.google.ai.edge.litertlm.SessionConfig
 import com.google.ai.edge.litertlm.ThinkingConfig
 import java.io.File
+import java.util.concurrent.Callable
+import java.util.concurrent.CancellationException
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 enum class SpeculativeDraftMode(val extraValue: String, val label: String) {
@@ -46,6 +55,7 @@ class EdgeTpuExternalDrafter private constructor(
     private val maxDraftLatencyMs: Long,
     private val maxConsecutiveZeroAccepted: Int,
     private val cooldownSteps: Int,
+    private val enableAsyncLookahead: Boolean,
     private val clockNanos: () -> Long,
     private val draftTextProvider: ((String, Int) -> String?)?,
     private val testSessionFactory: DraftSessionFactory?,
@@ -83,6 +93,26 @@ class EdgeTpuExternalDrafter private constructor(
     )
 
     private class PendingDraft(val contextTail: IntArray, val draftedTokens: IntArray)
+
+    private data class LookaheadResult(
+        val lookaheadTokens: IntArray,
+        val draftText: String,
+        val draftMs: Long,
+        val timedOut: Boolean
+    )
+
+    private class PendingLookahead(
+        val generation: Long,
+        val baseContext: IntArray,
+        val draftedTokens: IntArray,
+        val future: Future<LookaheadResult?>
+    )
+
+    private data class BaseSyncResult(
+        val didReset: Boolean,
+        val prefillTokens: Int,
+        val prefillMs: Long
+    )
 
     private class LiteRtDraftSession(private val session: Session) : DraftSession {
         private val closed = AtomicBoolean(false)
@@ -177,10 +207,11 @@ class EdgeTpuExternalDrafter private constructor(
         context: Context,
         modelPath: String,
         timeoutMs: Long = DEFAULT_TIMEOUT_MS,
-        maxNumTokens: Int = DEFAULT_MAX_NUM_TOKENS,
+        maxNumTokens: Int = resolveDefaultMaxNumTokens(modelPath),
         maxDraftLatencyMs: Long = DEFAULT_MAX_DRAFT_LATENCY_MS,
         maxConsecutiveZeroAccepted: Int = DEFAULT_MAX_CONSECUTIVE_ZERO_ACCEPTED,
-        cooldownSteps: Int = DEFAULT_CIRCUIT_BREAKER_COOLDOWN_STEPS
+        cooldownSteps: Int = DEFAULT_CIRCUIT_BREAKER_COOLDOWN_STEPS,
+        enableAsyncLookahead: Boolean = DEFAULT_ENABLE_ASYNC_LOOKAHEAD
     ) : this(
         context = context.applicationContext,
         modelPath = modelPath,
@@ -189,6 +220,7 @@ class EdgeTpuExternalDrafter private constructor(
         maxDraftLatencyMs = maxDraftLatencyMs,
         maxConsecutiveZeroAccepted = maxConsecutiveZeroAccepted,
         cooldownSteps = cooldownSteps,
+        enableAsyncLookahead = enableAsyncLookahead,
         clockNanos = { System.nanoTime() },
         draftTextProvider = null,
         testSessionFactory = null,
@@ -205,14 +237,22 @@ class EdgeTpuExternalDrafter private constructor(
         const val DEFAULT_TPU_DRAFT_K = 6
         const val DEFAULT_TIMEOUT_MS = 700L
         const val DEFAULT_MAX_NUM_TOKENS = 4096
+        const val DEFAULT_MAX_NUM_TOKENS_16K = 16384
+        const val DEFAULT_ENABLE_ASYNC_LOOKAHEAD = true
         const val DEFAULT_MAX_DRAFT_LATENCY_MS = 600L
         const val DEFAULT_MAX_CONSECUTIVE_ZERO_ACCEPTED = 3
         const val DEFAULT_CIRCUIT_BREAKER_COOLDOWN_STEPS = 64
         private const val CONTEXT_HEADROOM_TOKENS = 64
         private const val FALLBACK_CONTEXT_TAIL_TOKENS = 128
         private const val CANCEL_SETTLE_WAIT_MS = 50L
+        private const val EXECUTOR_DRAIN_WAIT_MS = 500L
         private const val MIN_SLIDING_OVERLAP_TOKENS = 16
         private const val DEBUG_TELEMETRY_STEPS = 5L
+
+        fun resolveDefaultMaxNumTokens(modelPath: String): Int {
+            val fileName = File(modelPath).name.lowercase()
+            return if (fileName.contains("16k")) DEFAULT_MAX_NUM_TOKENS_16K else DEFAULT_MAX_NUM_TOKENS
+        }
 
         fun findDrafterModelFile(targetModelPath: String, modelsDir: File?): File? {
             if (targetModelPath.isBlank() || LiteRtLmOpenAiServer.isLiteRtModelPath(targetModelPath)) {
@@ -266,6 +306,7 @@ class EdgeTpuExternalDrafter private constructor(
                 maxDraftLatencyMs = maxDraftLatencyMs,
                 maxConsecutiveZeroAccepted = maxConsecutiveZeroAccepted,
                 cooldownSteps = cooldownSteps,
+                enableAsyncLookahead = false,
                 clockNanos = clockNanos,
                 draftTextProvider = draftTextProvider,
                 testSessionFactory = null,
@@ -284,20 +325,23 @@ class EdgeTpuExternalDrafter private constructor(
             tokenizer: (String) -> IntArray?,
             onResetHook: (() -> Unit)? = null,
             onCloseHook: (() -> Unit)? = null,
-            maxNumTokens: Int = DEFAULT_MAX_NUM_TOKENS,
+            modelPath: String = "test-drafter.litertlm",
+            maxNumTokens: Int = resolveDefaultMaxNumTokens(modelPath),
             maxDraftLatencyMs: Long = DEFAULT_MAX_DRAFT_LATENCY_MS,
             maxConsecutiveZeroAccepted: Int = DEFAULT_MAX_CONSECUTIVE_ZERO_ACCEPTED,
             cooldownSteps: Int = DEFAULT_CIRCUIT_BREAKER_COOLDOWN_STEPS,
+            enableAsyncLookahead: Boolean = false,
             clockNanos: () -> Long = { System.nanoTime() }
         ): EdgeTpuExternalDrafter {
             return EdgeTpuExternalDrafter(
                 context = null,
-                modelPath = "test-drafter.litertlm",
+                modelPath = modelPath,
                 timeoutMs = DEFAULT_TIMEOUT_MS,
                 maxNumTokens = maxNumTokens,
                 maxDraftLatencyMs = maxDraftLatencyMs,
                 maxConsecutiveZeroAccepted = maxConsecutiveZeroAccepted,
                 cooldownSteps = cooldownSteps,
+                enableAsyncLookahead = enableAsyncLookahead,
                 clockNanos = clockNanos,
                 draftTextProvider = null,
                 testSessionFactory = sessionFactory,
@@ -402,6 +446,35 @@ class EdgeTpuExternalDrafter private constructor(
             return matched
         }
 
+        internal fun extractBonusTokenIfFullAccept(
+            prevCtx: IntArray,
+            prevDrafted: IntArray,
+            nextCtx: IntArray
+        ): Int? {
+            val k = prevDrafted.size
+            if (k == 0 || nextCtx.size < k + 1) return null
+            val draftStart = nextCtx.size - 1 - k
+            for (i in 0 until k) {
+                if (nextCtx[draftStart + i] != prevDrafted[i]) return null
+            }
+            if (draftStart == prevCtx.size) {
+                for (i in 0 until prevCtx.size) {
+                    if (nextCtx[i] != prevCtx[i]) return null
+                }
+                return nextCtx[nextCtx.size - 1]
+            }
+            if (nextCtx.size == prevCtx.size && draftStart > 0) {
+                val minOverlap = minOf(MIN_SLIDING_OVERLAP_TOKENS, prevCtx.size)
+                if (draftStart < minOverlap) return null
+                val shift = k + 1
+                for (i in 0 until draftStart) {
+                    if (nextCtx[i] != prevCtx[shift + i]) return null
+                }
+                return nextCtx[nextCtx.size - 1]
+            }
+            return null
+        }
+
         private fun escapeForLog(text: String, maxChars: Int = 64): String {
             val sb = StringBuilder(minOf(text.length, maxChars))
             for (ch in text) {
@@ -426,6 +499,18 @@ class EdgeTpuExternalDrafter private constructor(
     private val permanentlyDisabled = AtomicBoolean(false)
     private val activeDraftSession = AtomicReference<DraftSession?>(null)
     private val activeConversation = AtomicReference<Conversation?>(null)
+    private val activeForegroundFuture = AtomicReference<Future<*>?>(null)
+    private val npuExecutor: ExecutorService? = if (enableAsyncLookahead) {
+        Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "WarpGridTpuDrafter-NPU").apply {
+                isDaemon = true
+            }
+        }
+    } else {
+        null
+    }
+    private val lookaheadGeneration = AtomicLong(0L)
+    private val pendingLookahead = AtomicReference<PendingLookahead?>(null)
     private var engine: Engine? = null
     private var baseSession: DraftSession? = null
     private var committedTokens: IntArray = IntArray(0)
@@ -437,6 +522,8 @@ class EdgeTpuExternalDrafter private constructor(
     private var consecutiveResetSteps: Int = 0
     private var acceptedTokenCount: Long = 0L
     private var draftedTokenCount: Long = 0L
+    private var lookaheadAttemptCount: Long = 0L
+    private var lookaheadHitCount: Long = 0L
     private val debugTelemetryEnabled: Boolean =
         ((context?.applicationInfo?.flags ?: 0) and ApplicationInfo.FLAG_DEBUGGABLE) != 0
     private var consecutiveZeroAccepted: Int = 0
@@ -449,6 +536,8 @@ class EdgeTpuExternalDrafter private constructor(
 
     val activeBackendLabel = AtomicReference("Tensor TPU")
     val modelDisplayName: String = formatDrafterShortName(File(modelPath))
+    val configuredMaxNumTokens: Int
+        get() = maxNumTokens.coerceAtLeast(1024)
     val isCircuitBreakerOpen: Boolean
         get() = synchronized(lifecycleLock) { circuitBreakerCooldownSteps > 0 }
     val circuitBreakerTrips: Int
@@ -461,6 +550,10 @@ class EdgeTpuExternalDrafter private constructor(
         get() = synchronized(lifecycleLock) { acceptedTokenCount }
     val totalDraftedTokens: Long
         get() = synchronized(lifecycleLock) { draftedTokenCount }
+    val totalLookaheadAttempts: Long
+        get() = synchronized(lifecycleLock) { lookaheadAttemptCount }
+    val totalLookaheadHits: Long
+        get() = synchronized(lifecycleLock) { lookaheadHitCount }
 
     fun initialize(): Result<String> {
         if (closed.get()) {
@@ -554,17 +647,117 @@ class EdgeTpuExternalDrafter private constructor(
         }
         ctxSyncDebugLog?.let { safeLogInfo(it) }
         if (shouldBypass) {
+            cancelPendingLookahead()
             return IntArray(0)
         }
         val cappedK = maxDraftK.coerceIn(1, 7)
         var draftStartNs = -1L
+        var lookaheadWaitMs = 0L
+        var lookaheadTimedOut = false
         return try {
+            if (draftTextProvider == null && enableAsyncLookahead) {
+                val pending = pendingLookahead.getAndSet(null)
+                if (pending != null) {
+                    val bonusToken = extractBonusTokenIfFullAccept(
+                        pending.baseContext,
+                        pending.draftedTokens,
+                        contextTokens
+                    )
+                    if (bonusToken != null) {
+                        val waitStartNs = clockNanos()
+                        draftStartNs = waitStartNs
+                        val (lhResult, waitTimedOut) = awaitLookaheadFuture(pending)
+                        lookaheadWaitMs = (clockNanos() - waitStartNs) / 1_000_000L
+                        lookaheadTimedOut = waitTimedOut || (lhResult?.timedOut == true)
+                        if (!closed.get() &&
+                            lhResult != null &&
+                            !lhResult.timedOut &&
+                            lhResult.lookaheadTokens.size >= 2 &&
+                            lhResult.lookaheadTokens[0] == bonusToken
+                        ) {
+                            val hitTokens = lhResult.lookaheadTokens.copyOfRange(
+                                1,
+                                minOf(1 + cappedK, lhResult.lookaheadTokens.size)
+                            )
+                            val trippedByLatency = lookaheadWaitMs > maxDraftLatencyMs
+                            if (trippedByLatency) {
+                                synchronized(lifecycleLock) {
+                                    tripCircuitBreakerLocked("lookahead wait ${lookaheadWaitMs}ms > ${maxDraftLatencyMs}ms")
+                                }
+                            }
+                            val (step, totalAcc, totalDrf, lhHits, lhAttempts) = synchronized(lifecycleLock) {
+                                draftStepCount++
+                                consecutiveResetSteps = 0
+                                draftedTokenCount += hitTokens.size.toLong()
+                                lookaheadAttemptCount++
+                                lookaheadHitCount++
+                                if (hitTokens.isNotEmpty()) {
+                                    if (pendingDrafts.size >= MAX_PENDING_DRAFTS) {
+                                        pendingDrafts.removeFirst()
+                                    }
+                                    pendingDrafts.addLast(PendingDraft(currentTail, hitTokens.copyOf()))
+                                }
+                                arrayOf(
+                                    draftStepCount,
+                                    acceptedTokenCount,
+                                    draftedTokenCount,
+                                    lookaheadHitCount,
+                                    lookaheadAttemptCount
+                                )
+                            }
+                            if (!trippedByLatency && !closed.get() && !permanentlyDisabled.get()) {
+                                scheduleAsyncLookahead(contextTokens, hitTokens, cappedK)
+                            }
+                            safeLogInfo(
+                                "draft step=$step mode=session+clone reset=false " +
+                                    "prefillTok=0 prefillMs=0 " +
+                                    "draftMs=${lhResult.draftMs} totalMs=$lookaheadWaitMs drafted=${hitTokens.size} " +
+                                    "accTotal=$totalAcc/$totalDrf " +
+                                    "lookaheadHit=true waitMs=$lookaheadWaitMs hitRate=$lhHits/$lhAttempts"
+                            )
+                            if (debugTelemetryEnabled && step <= DEBUG_TELEMETRY_STEPS) {
+                                val tailPreview = currentTail.takeLast(minOf(currentTail.size, 6))
+                                    .joinToString(prefix = "[", postfix = "]")
+                                safeLogInfo(
+                                    "draft debug step=$step draftText=\"${escapeForLog(lhResult.draftText)}\" " +
+                                        "draftedIds=${hitTokens.contentToString()} ctxTail=$tailPreview"
+                                )
+                            }
+                            return hitTokens
+                        }
+                        synchronized(lifecycleLock) {
+                            lookaheadAttemptCount++
+                        }
+                        if (lookaheadTimedOut || lookaheadWaitMs > maxDraftLatencyMs) {
+                            val reason = if (lookaheadTimedOut) {
+                                "lookahead timeout (${lookaheadWaitMs}ms)"
+                            } else {
+                                "lookahead miss wait ${lookaheadWaitMs}ms > ${maxDraftLatencyMs}ms"
+                            }
+                            synchronized(lifecycleLock) {
+                                tripCircuitBreakerLocked(reason)
+                            }
+                            return IntArray(0)
+                        }
+                    } else {
+                        lookaheadGeneration.incrementAndGet()
+                        pending.future.cancel(false)
+                        cancelActiveOperations()
+                        synchronized(lifecycleLock) {
+                            lookaheadAttemptCount++
+                        }
+                    }
+                }
+            }
+
             val sessionResult = if (draftTextProvider != null) {
                 val decodedContext = detokenizeFallbackTail(contextTokens)
                 if (closed.get() || decodedContext.isNullOrBlank()) {
                     return IntArray(0)
                 }
-                draftStartNs = clockNanos()
+                if (draftStartNs < 0L) {
+                    draftStartNs = clockNanos()
+                }
                 val text = draftTextProvider.invoke(decodedContext, cappedK)
                 val elapsedMs = (clockNanos() - draftStartNs) / 1_000_000L
                 SessionDraftResult(
@@ -576,7 +769,9 @@ class EdgeTpuExternalDrafter private constructor(
                     draftMs = elapsedMs
                 )
             } else {
-                draftStartNs = clockNanos()
+                if (draftStartNs < 0L) {
+                    draftStartNs = clockNanos()
+                }
                 runStatefulOrFallbackDraft(contextTokens, cappedK) ?: return IntArray(0)
             }
 
@@ -593,7 +788,7 @@ class EdgeTpuExternalDrafter private constructor(
                 }
             }
             val latencyForBreakerMs = if (exemptColdResetPrefill) sessionResult.draftMs else totalMs
-            val trippedByLatency = outcome.timedOut || latencyForBreakerMs > maxDraftLatencyMs
+            val trippedByLatency = outcome.timedOut || lookaheadTimedOut || latencyForBreakerMs > maxDraftLatencyMs
             if (trippedByLatency) {
                 val reason = if (outcome.timedOut) {
                     "timeout (${totalMs}ms)"
@@ -618,7 +813,7 @@ class EdgeTpuExternalDrafter private constructor(
             } else {
                 tokenIds
             }
-            val (step, totalAcc, totalDrf) = synchronized(lifecycleLock) {
+            val (step, totalAcc, totalDrf, lhHits, lhAttempts) = synchronized(lifecycleLock) {
                 draftStepCount++
                 draftedTokenCount += result.size.toLong()
                 if (result.isNotEmpty()) {
@@ -627,14 +822,31 @@ class EdgeTpuExternalDrafter private constructor(
                     }
                     pendingDrafts.addLast(PendingDraft(currentTail, result.copyOf()))
                 }
-                Triple(draftStepCount, acceptedTokenCount, draftedTokenCount)
+                arrayOf(
+                    draftStepCount,
+                    acceptedTokenCount,
+                    draftedTokenCount,
+                    lookaheadHitCount,
+                    lookaheadAttemptCount
+                )
+            }
+            if (enableAsyncLookahead &&
+                sessionResult.usedClone &&
+                result.isNotEmpty() &&
+                !trippedByLatency &&
+                !closed.get() &&
+                !permanentlyDisabled.get() &&
+                !isCircuitBreakerOpen
+            ) {
+                scheduleAsyncLookahead(contextTokens, result, cappedK)
             }
             val mode = if (sessionResult.usedClone) "session+clone" else "fallback"
             safeLogInfo(
                 "draft step=$step mode=$mode reset=${sessionResult.didReset} " +
                     "prefillTok=${sessionResult.prefillTokens} prefillMs=${sessionResult.prefillMs} " +
                     "draftMs=${sessionResult.draftMs} totalMs=$totalMs drafted=${result.size} " +
-                    "accTotal=$totalAcc/$totalDrf"
+                    "accTotal=$totalAcc/$totalDrf " +
+                    "lookaheadHit=false waitMs=$lookaheadWaitMs hitRate=$lhHits/$lhAttempts"
             )
             if (debugTelemetryEnabled && step <= DEBUG_TELEMETRY_STEPS) {
                 val tailPreview = currentTail.takeLast(minOf(currentTail.size, 6)).joinToString(prefix = "[", postfix = "]")
@@ -681,16 +893,17 @@ class EdgeTpuExternalDrafter private constructor(
     }
 
     override fun onReset() {
+        cancelPendingLookahead()
         cancelActiveOperations()
-        synchronized(sessionLock) {
-            closeBaseSessionLocked()
-        }
+        drainAndCloseBaseSession()
         synchronized(lifecycleLock) {
             draftStepCount = 0L
             acceptanceEvalCount = 0L
             consecutiveResetSteps = 0
             acceptedTokenCount = 0L
             draftedTokenCount = 0L
+            lookaheadAttemptCount = 0L
+            lookaheadHitCount = 0L
             consecutiveZeroAccepted = 0
             circuitBreakerCooldownSteps = 0
             pendingDrafts.clear()
@@ -705,10 +918,9 @@ class EdgeTpuExternalDrafter private constructor(
         if (!closed.compareAndSet(false, true)) {
             return
         }
+        cancelPendingLookahead()
         cancelActiveOperations()
-        synchronized(sessionLock) {
-            closeBaseSessionLocked()
-        }
+        shutdownExecutorAndCloseBaseSession()
         synchronized(lifecycleLock) {
             try {
                 engine?.close()
@@ -720,6 +932,8 @@ class EdgeTpuExternalDrafter private constructor(
             consecutiveResetSteps = 0
             acceptedTokenCount = 0L
             draftedTokenCount = 0L
+            lookaheadAttemptCount = 0L
+            lookaheadHitCount = 0L
             consecutiveZeroAccepted = 0
             circuitBreakerCooldownSteps = 0
             pendingDrafts.clear()
@@ -764,7 +978,14 @@ class EdgeTpuExternalDrafter private constructor(
         if (canUseClone) {
             val factory = resolveSessionFactory()
             if (factory != null) {
-                return runStatefulSessionDraft(factory, contextTokens, cappedK)
+                val exec = npuExecutor
+                return if (exec != null) {
+                    runOnNpuExecutor(exec) {
+                        runStatefulSessionDraft(factory, contextTokens, cappedK)
+                    }
+                } else {
+                    runStatefulSessionDraft(factory, contextTokens, cappedK)
+                }
             }
         }
         if (permanentlyDisabled.get()) {
@@ -791,6 +1012,78 @@ class EdgeTpuExternalDrafter private constructor(
         )
     }
 
+    private fun syncBaseSessionLocked(
+        factory: DraftSessionFactory,
+        contextTokens: IntArray
+    ): BaseSyncResult? {
+        val maxCommittedBudget = (maxNumTokens - CONTEXT_HEADROOM_TOKENS).coerceAtLeast(128)
+        val effectiveTokens = if (contextTokens.size > maxCommittedBudget) {
+            contextTokens.copyOfRange(contextTokens.size - maxCommittedBudget, contextTokens.size)
+        } else {
+            contextTokens
+        }
+        var didReset = false
+        var prefillTokenCount = 0
+        val prefillStartNs = clockNanos()
+
+        try {
+            val existing = baseSession
+            val overlapLen = if (existing != null && !lastPrefillHadReplacementChar && committedTotalTokens > 0) {
+                findSlidingOverlapLength(committedTokens, effectiveTokens)
+            } else {
+                -1
+            }
+            val canReuseIncremental = overlapLen >= 0 &&
+                (committedTotalTokens + (effectiveTokens.size - overlapLen)) <= maxCommittedBudget
+            var reused = false
+            if (existing != null && canReuseIncremental) {
+                val deltaCount = effectiveTokens.size - overlapLen
+                if (deltaCount == 0) {
+                    committedTokens = effectiveTokens.copyOf()
+                    reused = true
+                } else {
+                    val deltaTokens = effectiveTokens.copyOfRange(overlapLen, effectiveTokens.size)
+                    val deltaText = detokenizer(deltaTokens)?.trimEnd('\u0000')
+                    if (deltaText == null || !deltaText.contains('\uFFFD')) {
+                        if (!deltaText.isNullOrEmpty()) {
+                            existing.runPrefill(deltaText)
+                        }
+                        prefillTokenCount = deltaCount
+                        committedTokens = effectiveTokens.copyOf()
+                        committedTotalTokens += deltaCount
+                        reused = true
+                    }
+                }
+            }
+            if (!reused) {
+                val baseText = detokenizer(effectiveTokens)?.trimEnd('\u0000')
+                if (baseText.isNullOrEmpty()) {
+                    closeBaseSessionLocked()
+                    return null
+                }
+                closeBaseSessionLocked()
+                val fresh = factory.createSession()
+                baseSession = fresh
+                didReset = true
+                fresh.runPrefill(baseText)
+                lastPrefillHadReplacementChar = baseText.contains('\uFFFD')
+                prefillTokenCount = effectiveTokens.size
+                committedTokens = effectiveTokens.copyOf()
+                committedTotalTokens = effectiveTokens.size
+            }
+        } catch (e: Throwable) {
+            closeBaseSessionLocked()
+            throw e
+        }
+
+        val prefillMs = (clockNanos() - prefillStartNs) / 1_000_000L
+        return BaseSyncResult(
+            didReset = didReset,
+            prefillTokens = prefillTokenCount,
+            prefillMs = prefillMs
+        )
+    }
+
     private fun runStatefulSessionDraft(
         factory: DraftSessionFactory,
         contextTokens: IntArray,
@@ -801,67 +1094,7 @@ class EdgeTpuExternalDrafter private constructor(
             val stillCloneSupported = synchronized(lifecycleLock) { cloneSupported }
             if (!stillCloneSupported) return@synchronized null
 
-            val maxCommittedBudget = (maxNumTokens - CONTEXT_HEADROOM_TOKENS).coerceAtLeast(128)
-            val effectiveTokens = if (contextTokens.size > maxCommittedBudget) {
-                contextTokens.copyOfRange(contextTokens.size - maxCommittedBudget, contextTokens.size)
-            } else {
-                contextTokens
-            }
-            var didReset = false
-            var prefillTokenCount = 0
-            val prefillStartNs = clockNanos()
-
-            try {
-                val existing = baseSession
-                val overlapLen = if (existing != null && !lastPrefillHadReplacementChar && committedTotalTokens > 0) {
-                    findSlidingOverlapLength(committedTokens, effectiveTokens)
-                } else {
-                    -1
-                }
-                val canReuseIncremental = overlapLen >= 0 &&
-                    (committedTotalTokens + (effectiveTokens.size - overlapLen)) <= maxCommittedBudget
-                var reused = false
-                if (existing != null && canReuseIncremental) {
-                    val deltaCount = effectiveTokens.size - overlapLen
-                    if (deltaCount == 0) {
-                        committedTokens = effectiveTokens.copyOf()
-                        reused = true
-                    } else {
-                        val deltaTokens = effectiveTokens.copyOfRange(overlapLen, effectiveTokens.size)
-                        val deltaText = detokenizer(deltaTokens)?.trimEnd('\u0000')
-                        if (deltaText == null || !deltaText.contains('\uFFFD')) {
-                            if (!deltaText.isNullOrEmpty()) {
-                                existing.runPrefill(deltaText)
-                            }
-                            prefillTokenCount = deltaCount
-                            committedTokens = effectiveTokens.copyOf()
-                            committedTotalTokens += deltaCount
-                            reused = true
-                        }
-                    }
-                }
-                if (!reused) {
-                    val baseText = detokenizer(effectiveTokens)?.trimEnd('\u0000')
-                    if (baseText.isNullOrEmpty()) {
-                        closeBaseSessionLocked()
-                        return@synchronized null
-                    }
-                    closeBaseSessionLocked()
-                    val fresh = factory.createSession()
-                    baseSession = fresh
-                    didReset = true
-                    fresh.runPrefill(baseText)
-                    lastPrefillHadReplacementChar = baseText.contains('\uFFFD')
-                    prefillTokenCount = effectiveTokens.size
-                    committedTokens = effectiveTokens.copyOf()
-                    committedTotalTokens = effectiveTokens.size
-                }
-            } catch (e: Throwable) {
-                closeBaseSessionLocked()
-                throw e
-            }
-
-            val prefillMs = (clockNanos() - prefillStartNs) / 1_000_000L
+            val syncResult = syncBaseSessionLocked(factory, contextTokens) ?: return@synchronized null
             if (closed.get()) return@synchronized null
 
             val activeBase = baseSession ?: return@synchronized null
@@ -911,11 +1144,220 @@ class EdgeTpuExternalDrafter private constructor(
             SessionDraftResult(
                 outcome = outcome,
                 usedClone = true,
-                didReset = didReset,
-                prefillTokens = prefillTokenCount,
-                prefillMs = prefillMs,
+                didReset = syncResult.didReset,
+                prefillTokens = syncResult.prefillTokens,
+                prefillMs = syncResult.prefillMs,
                 draftMs = draftMs
             )
+        }
+    }
+
+    private fun runOnNpuExecutor(
+        exec: ExecutorService,
+        task: () -> SessionDraftResult?
+    ): SessionDraftResult? {
+        val future = try {
+            exec.submit(Callable { task() })
+        } catch (_: RejectedExecutionException) {
+            return null
+        }
+        activeForegroundFuture.set(future)
+        if (closed.get()) {
+            future.cancel(false)
+            activeForegroundFuture.compareAndSet(future, null)
+            return null
+        }
+        return try {
+            future.get()
+        } catch (e: ExecutionException) {
+            throw e.cause ?: e
+        } catch (_: CancellationException) {
+            null
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            future.cancel(false)
+            cancelActiveOperations()
+            null
+        } finally {
+            activeForegroundFuture.compareAndSet(future, null)
+        }
+    }
+
+    private fun scheduleAsyncLookahead(
+        baseContext: IntArray,
+        draftedTokens: IntArray,
+        targetK: Int
+    ) {
+        val exec = npuExecutor ?: return
+        if (closed.get() || permanentlyDisabled.get() || draftedTokens.isEmpty()) return
+        val factory = resolveSessionFactory() ?: return
+        val generation = lookaheadGeneration.incrementAndGet()
+        val ctxCopy = baseContext.copyOf()
+        val draftedCopy = draftedTokens.copyOf()
+        val future = try {
+            exec.submit(Callable {
+                runLookaheadDraft(factory, generation, ctxCopy, draftedCopy, targetK)
+            })
+        } catch (_: RejectedExecutionException) {
+            return
+        }
+        val prev = pendingLookahead.getAndSet(PendingLookahead(generation, ctxCopy, draftedCopy, future))
+        prev?.future?.cancel(false)
+    }
+
+    private fun runLookaheadDraft(
+        factory: DraftSessionFactory,
+        generation: Long,
+        baseContext: IntArray,
+        draftedTokens: IntArray,
+        targetK: Int
+    ): LookaheadResult? {
+        if (closed.get() || permanentlyDisabled.get() || generation != lookaheadGeneration.get()) {
+            return null
+        }
+        return synchronized(sessionLock) {
+            if (closed.get() || permanentlyDisabled.get() || generation != lookaheadGeneration.get()) {
+                return@synchronized null
+            }
+            val stillCloneSupported = synchronized(lifecycleLock) { cloneSupported }
+            if (!stillCloneSupported) return@synchronized null
+
+            try {
+                syncBaseSessionLocked(factory, baseContext) ?: return@synchronized null
+                if (closed.get() || generation != lookaheadGeneration.get()) {
+                    return@synchronized null
+                }
+                val maxCommittedBudget = (maxNumTokens - CONTEXT_HEADROOM_TOKENS).coerceAtLeast(128)
+                if (committedTotalTokens + draftedTokens.size + 1 > maxCommittedBudget) {
+                    return@synchronized null
+                }
+                val draftedText = detokenizer(draftedTokens)?.trimEnd('\u0000')
+                if (draftedText.isNullOrEmpty() || draftedText.contains('\uFFFD')) {
+                    return@synchronized null
+                }
+                val activeBase = baseSession ?: return@synchronized null
+                val lookaheadClone = activeBase.clone()
+                activeDraftSession.set(lookaheadClone)
+                try {
+                    lookaheadClone.use { cloneSession ->
+                        if (closed.get() || generation != lookaheadGeneration.get()) {
+                            return@synchronized null
+                        }
+                        cloneSession.runPrefill(draftedText)
+                        if (closed.get() || generation != lookaheadGeneration.get()) {
+                            return@synchronized null
+                        }
+                        val decodeStartNs = clockNanos()
+                        val outcome = cloneSession.decodeStream(
+                            maxDraftK = targetK + 1,
+                            timeoutMs = timeoutMs,
+                            isClosed = { closed.get() || generation != lookaheadGeneration.get() }
+                        )
+                        val draftMs = (clockNanos() - decodeStartNs) / 1_000_000L
+                        if (closed.get() || generation != lookaheadGeneration.get()) {
+                            return@synchronized null
+                        }
+                        if (outcome.timedOut || outcome.text.isNullOrEmpty()) {
+                            return@synchronized LookaheadResult(
+                                lookaheadTokens = IntArray(0),
+                                draftText = "",
+                                draftMs = draftMs,
+                                timedOut = outcome.timedOut
+                            )
+                        }
+                        val tokens = tokenizer(outcome.text) ?: IntArray(0)
+                        LookaheadResult(
+                            lookaheadTokens = tokens,
+                            draftText = outcome.text,
+                            draftMs = draftMs,
+                            timedOut = false
+                        )
+                    }
+                } finally {
+                    activeDraftSession.compareAndSet(lookaheadClone, null)
+                }
+            } catch (e: Throwable) {
+                safeLogWarn("Async lookahead draft failed: ${e.message}")
+                null
+            }
+        }
+    }
+
+    private fun awaitLookaheadFuture(pending: PendingLookahead): Pair<LookaheadResult?, Boolean> {
+        return try {
+            pending.future.get(timeoutMs, TimeUnit.MILLISECONDS) to false
+        } catch (_: TimeoutException) {
+            lookaheadGeneration.incrementAndGet()
+            pending.future.cancel(false)
+            cancelActiveOperations()
+            null to true
+        } catch (_: CancellationException) {
+            null to false
+        } catch (_: ExecutionException) {
+            null to false
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            lookaheadGeneration.incrementAndGet()
+            pending.future.cancel(false)
+            cancelActiveOperations()
+            null to false
+        }
+    }
+
+    private fun cancelPendingLookahead() {
+        lookaheadGeneration.incrementAndGet()
+        val pending = pendingLookahead.getAndSet(null)
+        pending?.future?.cancel(false)
+    }
+
+    private fun drainAndCloseBaseSession() {
+        val exec = npuExecutor
+        if (exec != null && !exec.isShutdown) {
+            try {
+                val closeFuture = exec.submit {
+                    synchronized(sessionLock) {
+                        closeBaseSessionLocked()
+                    }
+                }
+                closeFuture.get(EXECUTOR_DRAIN_WAIT_MS, TimeUnit.MILLISECONDS)
+                return
+            } catch (_: Throwable) {
+            }
+        }
+        synchronized(sessionLock) {
+            closeBaseSessionLocked()
+        }
+    }
+
+    private fun shutdownExecutorAndCloseBaseSession() {
+        activeForegroundFuture.getAndSet(null)?.cancel(false)
+        val exec = npuExecutor
+        if (exec != null) {
+            try {
+                exec.submit {
+                    synchronized(sessionLock) {
+                        closeBaseSessionLocked()
+                    }
+                }
+            } catch (_: RejectedExecutionException) {
+            }
+            exec.shutdown()
+            val terminated = try {
+                exec.awaitTermination(EXECUTOR_DRAIN_WAIT_MS, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                false
+            }
+            if (!terminated) {
+                val dropped = exec.shutdownNow()
+                for (runnable in dropped) {
+                    (runnable as? Future<*>)?.cancel(false)
+                }
+                activeForegroundFuture.getAndSet(null)?.cancel(false)
+            }
+        }
+        synchronized(sessionLock) {
+            closeBaseSessionLocked()
         }
     }
 

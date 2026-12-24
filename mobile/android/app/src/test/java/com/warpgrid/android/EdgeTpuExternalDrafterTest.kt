@@ -964,4 +964,329 @@ class EdgeTpuExternalDrafterTest {
 
         drafter.close()
     }
+
+    @Test
+    fun autoDetects16kKvBudgetFromModelFilenameAndDefaultsTo4096Otherwise() {
+        assertEquals(
+            16384,
+            EdgeTpuExternalDrafter.resolveDefaultMaxNumTokens(
+                "/data/local/tmp/gemma-4-E2B-it_w48a16_pb_16k_Google_Tensor_G6.litertlm"
+            )
+        )
+        assertEquals(
+            16384,
+            EdgeTpuExternalDrafter.resolveDefaultMaxNumTokens("Gemma-4-E2B-16K-TPU.litertlm")
+        )
+        assertEquals(
+            4096,
+            EdgeTpuExternalDrafter.resolveDefaultMaxNumTokens(
+                "/data/local/tmp/gemma-4-E2B-it_w48a16_pb_4k_Google_Tensor_G6.litertlm"
+            )
+        )
+        assertEquals(
+            4096,
+            EdgeTpuExternalDrafter.resolveDefaultMaxNumTokens("test-drafter.litertlm")
+        )
+
+        val factory = object : EdgeTpuExternalDrafter.DraftSessionFactory {
+            override fun createSession(): EdgeTpuExternalDrafter.DraftSession {
+                return FakeDraftSession(1) { _, _ ->
+                    EdgeTpuExternalDrafter.LiteRtDraftOutcome("ok", timedOut = false)
+                }
+            }
+        }
+        val drafter16k = EdgeTpuExternalDrafter.createForSessionTesting(
+            sessionFactory = factory,
+            tokenizer = { intArrayOf(1, 2) },
+            modelPath = "gemma-4-E2B-it_w48a16_pb_16k_Google_Tensor_G6.litertlm"
+        )
+        assertEquals(16384, drafter16k.configuredMaxNumTokens)
+        drafter16k.close()
+
+        val drafterOverride = EdgeTpuExternalDrafter.createForSessionTesting(
+            sessionFactory = factory,
+            tokenizer = { intArrayOf(1, 2) },
+            modelPath = "gemma-4-E2B-it_w48a16_pb_16k_Google_Tensor_G6.litertlm",
+            maxNumTokens = 8192
+        )
+        assertEquals(8192, drafterOverride.configuredMaxNumTokens)
+        drafterOverride.close()
+    }
+
+    @Test
+    fun asyncLookaheadHitReturnsPrecomputedTokensInNearZeroMsAndAdvancesBaseSession() {
+        val createdSessions = mutableListOf<FakeDraftSession>()
+        val lookahead1Done = java.util.concurrent.CountDownLatch(1)
+        val lookahead2Done = java.util.concurrent.CountDownLatch(1)
+        val decodeCounter = AtomicInteger(0)
+
+        val factory = object : EdgeTpuExternalDrafter.DraftSessionFactory {
+            override fun createSession(): EdgeTpuExternalDrafter.DraftSession {
+                val session = FakeDraftSession(createdSessions.size + 1) { _, maxK ->
+                    val call = decodeCounter.incrementAndGet()
+                    when (call) {
+                        1 -> {
+                            assertEquals(3, maxK)
+                            EdgeTpuExternalDrafter.LiteRtDraftOutcome("d1", timedOut = false)
+                        }
+                        2 -> {
+                            assertEquals(4, maxK)
+                            lookahead1Done.countDown()
+                            EdgeTpuExternalDrafter.LiteRtDraftOutcome("lh1", timedOut = false)
+                        }
+                        3 -> {
+                            assertEquals(4, maxK)
+                            lookahead2Done.countDown()
+                            EdgeTpuExternalDrafter.LiteRtDraftOutcome("lh2", timedOut = false)
+                        }
+                        else -> EdgeTpuExternalDrafter.LiteRtDraftOutcome("fg_fallback", timedOut = false)
+                    }
+                }
+                createdSessions.add(session)
+                return session
+            }
+        }
+
+        val drafter = EdgeTpuExternalDrafter.createForSessionTesting(
+            sessionFactory = factory,
+            detokenizer = { tokens -> tokens.joinToString(" ") { "t$it" } },
+            tokenizer = { text ->
+                when (text) {
+                    "d1" -> intArrayOf(10, 11, 12)
+                    "lh1" -> intArrayOf(99, 20, 21, 22)
+                    "lh2" -> intArrayOf(88, 30, 31, 32)
+                    else -> intArrayOf(40, 41, 42)
+                }
+            },
+            enableAsyncLookahead = true
+        )
+
+        val step1 = drafter.draft(intArrayOf(1, 2, 3), 3)
+        assertArrayEquals(intArrayOf(10, 11, 12), step1)
+        assertTrue(lookahead1Done.await(2, java.util.concurrent.TimeUnit.SECONDS))
+        Thread.sleep(20)
+
+        val hitStartNs = System.nanoTime()
+        val step2 = drafter.draft(intArrayOf(1, 2, 3, 10, 11, 12, 99), 3)
+        val hitElapsedMs = (System.nanoTime() - hitStartNs) / 1_000_000.0
+        assertArrayEquals(intArrayOf(20, 21, 22), step2)
+        assertTrue("Expected near-zero ms lookahead hit, took ${hitElapsedMs}ms", hitElapsedMs < 50.0)
+        assertEquals(1L, drafter.totalLookaheadHits)
+        assertEquals(1L, drafter.totalLookaheadAttempts)
+        assertEquals(3L, drafter.totalAcceptedTokens)
+
+        assertTrue(lookahead2Done.await(2, java.util.concurrent.TimeUnit.SECONDS))
+        Thread.sleep(20)
+
+        val step3 = drafter.draft(intArrayOf(1, 2, 3, 10, 11, 12, 99, 20, 21, 22, 88), 3)
+        assertArrayEquals(intArrayOf(30, 31, 32), step3)
+        assertEquals(2L, drafter.totalLookaheadHits)
+        assertEquals(2L, drafter.totalLookaheadAttempts)
+
+        val step4Miss = drafter.draft(intArrayOf(1, 2, 3, 10, 11, 12, 99, 20, 21, 22, 88, 30, 777), 3)
+        assertArrayEquals(intArrayOf(40, 41, 42), step4Miss)
+        assertEquals(2L, drafter.totalLookaheadHits)
+        assertEquals(3L, drafter.totalLookaheadAttempts)
+        assertEquals(1, createdSessions.size)
+        assertTrue(createdSessions[0].prefillCalls.contains("t10 t11 t12 t99"))
+
+        drafter.close()
+        assertTrue(createdSessions[0].closed)
+        assertTrue(createdSessions[0].clones.all { it.closed })
+    }
+
+    @Test
+    fun asyncLookaheadMissesOnBonusTokenMismatchAndPartialAcceptance() {
+        val createdSessions = mutableListOf<FakeDraftSession>()
+        val lookahead1Done = java.util.concurrent.CountDownLatch(1)
+        val lookahead2Done = java.util.concurrent.CountDownLatch(1)
+        val decodeCounter = AtomicInteger(0)
+
+        val factory = object : EdgeTpuExternalDrafter.DraftSessionFactory {
+            override fun createSession(): EdgeTpuExternalDrafter.DraftSession {
+                val session = FakeDraftSession(createdSessions.size + 1) { _, _ ->
+                    val call = decodeCounter.incrementAndGet()
+                    when (call) {
+                        1 -> EdgeTpuExternalDrafter.LiteRtDraftOutcome("d1", timedOut = false)
+                        2 -> {
+                            lookahead1Done.countDown()
+                            EdgeTpuExternalDrafter.LiteRtDraftOutcome("lh1", timedOut = false)
+                        }
+                        3 -> EdgeTpuExternalDrafter.LiteRtDraftOutcome("d2", timedOut = false)
+                        4 -> {
+                            lookahead2Done.countDown()
+                            EdgeTpuExternalDrafter.LiteRtDraftOutcome("lh2", timedOut = false)
+                        }
+                        else -> EdgeTpuExternalDrafter.LiteRtDraftOutcome("d3", timedOut = false)
+                    }
+                }
+                createdSessions.add(session)
+                return session
+            }
+        }
+
+        val drafter = EdgeTpuExternalDrafter.createForSessionTesting(
+            sessionFactory = factory,
+            detokenizer = { tokens -> tokens.joinToString(" ") { "t$it" } },
+            tokenizer = { text ->
+                when (text) {
+                    "d1" -> intArrayOf(10, 11)
+                    "lh1" -> intArrayOf(99, 20, 21)
+                    "d2" -> intArrayOf(30, 31)
+                    "lh2" -> intArrayOf(88, 40, 41)
+                    else -> intArrayOf(50, 51)
+                }
+            },
+            enableAsyncLookahead = true
+        )
+
+        assertArrayEquals(intArrayOf(10, 11), drafter.draft(intArrayOf(1, 2), 2))
+        assertTrue(lookahead1Done.await(2, java.util.concurrent.TimeUnit.SECONDS))
+        Thread.sleep(20)
+
+        assertArrayEquals(intArrayOf(30, 31), drafter.draft(intArrayOf(1, 2, 10, 11, 777), 2))
+        assertEquals(0L, drafter.totalLookaheadHits)
+        assertEquals(1L, drafter.totalLookaheadAttempts)
+
+        assertTrue(lookahead2Done.await(2, java.util.concurrent.TimeUnit.SECONDS))
+        Thread.sleep(20)
+
+        assertArrayEquals(intArrayOf(50, 51), drafter.draft(intArrayOf(1, 2, 10, 11, 777, 30, 666), 2))
+        assertEquals(0L, drafter.totalLookaheadHits)
+        assertEquals(2L, drafter.totalLookaheadAttempts)
+        assertEquals(1, createdSessions.size)
+
+        drafter.close()
+        assertTrue(createdSessions[0].closed)
+        assertTrue(createdSessions[0].clones.all { it.closed })
+    }
+
+    @Test
+    fun asyncLookaheadCancelsCleanlyOnResetAndCloseWithoutLeakingSessions() {
+        val createdSessions = mutableListOf<FakeDraftSession>()
+        val lookaheadStarted = java.util.concurrent.CountDownLatch(1)
+        val releaseLookahead = java.util.concurrent.CountDownLatch(1)
+        val decodeCounter = AtomicInteger(0)
+
+        val factory = object : EdgeTpuExternalDrafter.DraftSessionFactory {
+            override fun createSession(): EdgeTpuExternalDrafter.DraftSession {
+                val session = FakeDraftSession(createdSessions.size + 1) { _, _ ->
+                    val call = decodeCounter.incrementAndGet()
+                    if (call == 2) {
+                        lookaheadStarted.countDown()
+                        releaseLookahead.await(500, java.util.concurrent.TimeUnit.MILLISECONDS)
+                    }
+                    EdgeTpuExternalDrafter.LiteRtDraftOutcome("tok", timedOut = false)
+                }
+                createdSessions.add(session)
+                return session
+            }
+        }
+
+        val drafter = EdgeTpuExternalDrafter.createForSessionTesting(
+            sessionFactory = factory,
+            detokenizer = { tokens -> tokens.joinToString(" ") { "t$it" } },
+            tokenizer = { intArrayOf(10, 11, 12) },
+            enableAsyncLookahead = true
+        )
+
+        assertArrayEquals(intArrayOf(10, 11), drafter.draft(intArrayOf(1, 2, 3), 2))
+        assertTrue(lookaheadStarted.await(2, java.util.concurrent.TimeUnit.SECONDS))
+
+        releaseLookahead.countDown()
+        drafter.onReset()
+        assertEquals(0L, drafter.totalLookaheadAttempts)
+        assertEquals(0L, drafter.totalLookaheadHits)
+        assertTrue(createdSessions[0].closed)
+        assertTrue(createdSessions[0].clones.all { it.closed })
+
+        assertArrayEquals(intArrayOf(10, 11), drafter.draft(intArrayOf(4, 5, 6), 2))
+        drafter.close()
+        assertEquals(2, createdSessions.size)
+        assertTrue(createdSessions.all { it.closed })
+        assertTrue(createdSessions.all { s -> s.clones.all { it.closed } })
+    }
+
+    @Test
+    fun closeUnblocksQueuedForegroundDraftBehindSlowLookahead() {
+        val lookaheadStarted = java.util.concurrent.CountDownLatch(1)
+        val releaseLookahead = java.util.concurrent.CountDownLatch(1)
+        val decodeCounter = AtomicInteger(0)
+
+        val factory = object : EdgeTpuExternalDrafter.DraftSessionFactory {
+            override fun createSession(): EdgeTpuExternalDrafter.DraftSession {
+                return FakeDraftSession(1) { _, _ ->
+                    val call = decodeCounter.incrementAndGet()
+                    if (call == 2) {
+                        lookaheadStarted.countDown()
+                        try {
+                            releaseLookahead.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                        } catch (_: InterruptedException) {
+                        }
+                    }
+                    EdgeTpuExternalDrafter.LiteRtDraftOutcome("tok", timedOut = false)
+                }
+            }
+        }
+
+        val drafter = EdgeTpuExternalDrafter.createForSessionTesting(
+            sessionFactory = factory,
+            detokenizer = { tokens -> tokens.joinToString(" ") { "t$it" } },
+            tokenizer = { intArrayOf(10, 11, 12) },
+            enableAsyncLookahead = true
+        )
+
+        assertArrayEquals(intArrayOf(10, 11), drafter.draft(intArrayOf(1, 2, 3), 2))
+        assertTrue(lookaheadStarted.await(2, java.util.concurrent.TimeUnit.SECONDS))
+
+        val fgFinished = java.util.concurrent.CountDownLatch(1)
+        val fgThread = Thread {
+            drafter.draft(intArrayOf(1, 2, 3, 99), 2)
+            fgFinished.countDown()
+        }
+        fgThread.start()
+        Thread.sleep(50)
+
+        drafter.close()
+        releaseLookahead.countDown()
+        assertTrue("Foreground draft should unblock after close()", fgFinished.await(2, java.util.concurrent.TimeUnit.SECONDS))
+    }
+
+    @Test
+    fun failedLookaheadWaitTimeTripsLatencyCircuitBreaker() {
+        val decodeCounter = AtomicInteger(0)
+        val factory = object : EdgeTpuExternalDrafter.DraftSessionFactory {
+            override fun createSession(): EdgeTpuExternalDrafter.DraftSession {
+                return FakeDraftSession(1) { _, _ ->
+                    val call = decodeCounter.incrementAndGet()
+                    if (call == 2) {
+                        Thread.sleep(150)
+                        EdgeTpuExternalDrafter.LiteRtDraftOutcome("lh_mismatch", timedOut = false)
+                    } else {
+                        EdgeTpuExternalDrafter.LiteRtDraftOutcome("fg", timedOut = false)
+                    }
+                }
+            }
+        }
+
+        val drafter = EdgeTpuExternalDrafter.createForSessionTesting(
+            sessionFactory = factory,
+            detokenizer = { tokens -> tokens.joinToString(" ") { "t$it" } },
+            tokenizer = { text ->
+                if (text == "lh_mismatch") intArrayOf(99, 20, 21) else intArrayOf(10, 11)
+            },
+            maxDraftLatencyMs = 80L,
+            cooldownSteps = 4,
+            enableAsyncLookahead = true
+        )
+
+        assertArrayEquals(intArrayOf(10, 11), drafter.draft(intArrayOf(1, 2, 3), 2))
+        assertArrayEquals(IntArray(0), drafter.draft(intArrayOf(1, 2, 3, 10, 11, 777), 2))
+        assertTrue(drafter.isCircuitBreakerOpen)
+        assertEquals(1, drafter.circuitBreakerTrips)
+        assertEquals(1L, drafter.totalLookaheadAttempts)
+        assertEquals(0L, drafter.totalLookaheadHits)
+
+        drafter.close()
+    }
 }
