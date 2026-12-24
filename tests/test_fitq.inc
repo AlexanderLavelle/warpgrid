@@ -1285,3 +1285,544 @@ static void test_fitq_tiktoken_loader() {
 
     fs::remove_all(base, ec);
 }
+
+namespace fitq2_test {
+
+struct Fitq2Vec {
+    const char* name;
+    int code_id;
+    uint32_t sum;
+    uint32_t chk;
+    uint8_t q8[8];
+    uint32_t w4[4];
+};
+
+static inline std::vector<uint8_t> make_synthetic_safetensors_bytes(const std::string& header_json, size_t data_bytes = 64u) {
+    std::vector<uint8_t> out(8u + header_json.size() + data_bytes, 0u);
+    const uint64_t hlen = static_cast<uint64_t>(header_json.size());
+    for (int i = 0; i < 8; ++i) out[static_cast<size_t>(i)] = static_cast<uint8_t>((hlen >> (8 * i)) & 0xFFu);
+    std::memcpy(out.data() + 8u, header_json.data(), header_json.size());
+    return out;
+}
+
+static inline std::string sign_fitq2_manifest_json(const std::string& body_with_zero_sig) {
+    const std::string zeros64(64u, '0');
+    const std::string needle = "\"signature\":\"" + zeros64 + "\"";
+    const size_t pos = body_with_zero_sig.find(needle);
+    if (pos == std::string::npos) throw std::runtime_error("missing signature placeholder");
+    const std::string sig = ink::fitq2::Fitq2Manifest::sha256_hex(body_with_zero_sig.data(), body_with_zero_sig.size());
+    std::string out = body_with_zero_sig;
+    out.replace(pos + 13u, 64u, sig);
+    return out;
+}
+
+}
+
+static void test_fitq2_code_table_and_descriptors() {
+    using namespace ink::fitq2;
+    EXPECT_EQ(kFitq2CodeCount, 16u);
+
+    struct ExpectedCode {
+        const char* name;
+        int code_id;
+        Family family;
+        int V;
+        int L;
+        int kS;
+        int fine_bits;
+        int sc;
+        int delta;
+        float centre;
+        uint32_t unit_bits;
+        int coarse_words;
+        int words;
+    };
+
+    const ExpectedCode expected[16] = {
+        {"fq0p5",  20050, Family::v16_lin,  16, 32,  8, 0, 1, 0,   1.5f, 0x3F40BFF2u,  4,  4},
+        {"fq0p75", 20075, Family::v16_tern, 16, 32, 12, 0, 1, 0,   1.0f, 0x3FA43882u,  6,  6},
+        {"fq1",    20100, Family::u4_v8,     8, 32,  8, 0, 1, 0,   7.5f, 0x3E56958Au,  8,  8},
+        {"fq1p25", 20125, Family::q2,        8, 32, 10, 0, 1, 0,  15.0f, 0x3E18AD25u, 10, 10},
+        {"fq1p5",  20150, Family::q2,        8, 32, 12, 0, 1, 0,  15.0f, 0x3E19EED5u, 12, 12},
+        {"fq1p75", 20175, Family::q2,        4, 32,  7, 0, 1, 0,  15.0f, 0x3E24ED9Bu, 14, 14},
+        {"fq2",     2020, Family::q3,        4, 32,  8, 0, 1, 0,  22.5f, 0x3E004030u, 16, 16},
+        {"fq2p5",  10325, Family::q3,        4, 32, 10, 0, 1, 0,  22.5f, 0x3E05617Au, 20, 20},
+        {"fq3",     2030, Family::q2,        4, 32,  8, 1, 1, 8,  19.0f, 0x3E18A01Cu, 16, 24},
+        {"fq3p5",  10235, Family::q2,        4, 24,  6, 2, 1, 4,  21.0f, 0x3E14F4B8u, 12, 28},
+        {"fq4",        4, Family::q3,        4, 32,  8, 2, 1, 4,  28.5f, 0x3DF62ACFu, 16, 32},
+        {"fq4p5",  10345, Family::q3,        4, 32, 10, 2, 1, 4,  28.5f, 0x3DFCE181u, 20, 36},
+        {"fq5",     1035, Family::q3,        4, 32,  8, 3, 4, 7, 114.5f, 0x3D073D59u, 16, 40},
+        {"fq5p5",  10355, Family::q3,        4, 24,  6, 4, 3, 4,  97.5f, 0x3D1DDC2Bu, 12, 44},
+        {"fq6",     1046, Family::q4,        4, 32,  8, 4, 3, 4, 120.0f, 0x3D116618u, 16, 48},
+        {"plain8",     8, Family::plain8,    0,  0,  0, 0, 1, 0, 128.0f, 0x3F800000u,  0,  0},
+    };
+
+    for (size_t i = 0; i < kFitq2CodeCount; ++i) {
+        const auto& e = expected[i];
+        const Fitq2CodeDesc* by_name = lookup_by_name(e.name);
+        const Fitq2CodeDesc* by_id = lookup_by_id(e.code_id);
+        EXPECT_TRUE(by_name != nullptr);
+        EXPECT_TRUE(by_id != nullptr);
+        EXPECT_EQ(by_name, by_id);
+        EXPECT_EQ(by_name->code_id, e.code_id);
+        EXPECT_TRUE(by_name->family == e.family);
+        EXPECT_EQ(by_name->V, e.V);
+        EXPECT_EQ(by_name->L, e.L);
+        EXPECT_EQ(by_name->kS, e.kS);
+        EXPECT_EQ(by_name->fine_bits, e.fine_bits);
+        EXPECT_EQ(by_name->sc, e.sc);
+        EXPECT_EQ(by_name->delta, e.delta);
+        EXPECT_EQ(by_name->centre, e.centre);
+        EXPECT_EQ(by_name->unit_bits, e.unit_bits);
+        EXPECT_EQ(by_name->coarse_words(), e.coarse_words);
+        EXPECT_EQ(by_name->words(), e.words);
+
+        uint32_t got_unit_bits = 0u;
+        const float uf = by_name->unit_f32();
+        std::memcpy(&got_unit_bits, &uf, 4u);
+        EXPECT_EQ(got_unit_bits, e.unit_bits);
+    }
+
+    EXPECT_TRUE(lookup_by_name("t4") == nullptr);
+    EXPECT_TRUE(lookup_by_name("fq7") == nullptr);
+    EXPECT_TRUE(lookup_by_name("") == nullptr);
+    EXPECT_TRUE(lookup_by_id(99999) == nullptr);
+    EXPECT_TRUE(lookup_by_id(-1) == nullptr);
+
+    EXPECT_TRUE(is_valid_rotation(1u, 16u, false));
+    EXPECT_TRUE(!is_valid_rotation(1u, 16u, true));
+    EXPECT_TRUE(!is_valid_rotation(64u, 128u, true));
+    EXPECT_TRUE(is_valid_rotation(128u, 256u, true));
+    EXPECT_TRUE(!is_valid_rotation(128u, 192u, true));
+    EXPECT_TRUE(!is_valid_rotation(192u, 384u, true));
+    EXPECT_TRUE(is_valid_rotation(256u, 512u, true));
+}
+
+static void test_fitq2_decode_all_7_families_and_16_codes() {
+    using namespace ink::fitq2;
+    using namespace fitq2_test;
+
+    uint32_t words[48];
+    uint32_t st = 0x243F6A88u;
+    for (int i = 0; i < 48; ++i) {
+        st ^= st << 13;
+        st ^= st >> 17;
+        st ^= st << 5;
+        words[i] = st;
+    }
+
+    const Fitq2Vec vecs[15] = {
+        {"fq0p5",  20050, 394u,   48616u,  {0,3,3,1,3,3,2,0},             {0xBEC0BFF3u,0x3EC0BFF3u,0x3EC0BFF3u,0xBE007FF7u}},
+        {"fq0p75", 20075, 252u,   32962u,  {1,1,1,0,2,1,0,0},             {0x00000000u,0x00000000u,0x00000000u,0xBEDAF603u}},
+        {"fq1",    20100, 1979u,  255252u, {12,2,3,10,14,0,4,15},         {0x3EA0F028u,0xBEC4B3BFu,0xBEA0F028u,0x3E32D1F3u}},
+        {"fq1p25", 20125, 3789u,  478595u, {11,16,27,8,6,13,11,15},       {0xBE4B9187u,0x3D4B9187u,0x3F18AD26u,0xBEB21F56u}},
+        {"fq1p5",  20150, 3618u,  464033u, {29,12,4,5,13,19,19,16},       {0x3F3396A3u,0xBE19EED6u,0xBF0D1AEEu,0xBF004707u}},
+        {"fq1p75", 20175, 3807u,  476423u, {13,30,12,20,11,8,25,21},      {0xBDDBE77Au,0x3F4E2902u,0xBE24ED9Bu,0x3E8970ACu}},
+        {"fq2",     2020, 5902u,  739001u, {30,21,34,23,23,30,29,25},     {0x3EA0503Cu,0xBD804030u,0x3EF5D05Cu,0x3CAB0040u}},
+        {"fq2p5",  10325, 5604u,  714958u, {13,33,25,34,9,15,19,20},      {0xBED32FACu,0x3EE96A96u,0x3DDE4D20u,0x3EFFA57Fu}},
+        {"fq3",     2030, 4819u,  607487u, {34,14,21,19,14,23,22,21},     {0x3F3EC823u,0xBE7E602Fu,0x3DCB8026u,0x00000000u}},
+        {"fq3p5",  10235, 5150u,  666827u, {26,22,13,22,22,13,14,35},     {0x3E784288u,0x3D469BA0u,0xBEC69BA0u,0x3D469BA0u}},
+        {"fq4",        4, 7466u,  945769u, {34,29,34,31,31,34,37,29},     {0x3E61A73Eu,0x3CA41C8Au,0x3E61A73Eu,0x3DCD23ACu}},
+        {"fq4p5",  10345, 7200u,  920450u, {13,37,33,34,21,23,19,24},     {0xBF2351A4u,0x3EB31FBCu,0x3E3DA922u,0x3E67CEB7u}},
+        {"fq5",     1035, 29796u, 3779176u,{127,126,136,134,113,120,151,114},{0x3E0CDFE8u,0x3E019ACBu,0x3E724DEBu,0x3E5BC3B0u}},
+        {"fq5p5",  10355, 24686u, 3199356u,{65,87,75,138,96,51,73,115},   {0xBED5C4D0u,0xBE0A20A6u,0xBE93FE68u,0x3F0531C4u}},
+        {"fq6",     1046, 31495u, 3988565u,{138,87,152,138,131,159,155,113},{0x3E5A1924u,0xBEC7EC62u,0x3EC1DD76u,0x3E5A1924u}},
+    };
+
+    const float scale16[16] = {
+        0.33333334f, 0.33333334f, 0.33333334f, 0.33333334f,
+        0.33333334f, 0.33333334f, 0.33333334f, 0.33333334f,
+        0.33333334f, 0.33333334f, 0.33333334f, 0.33333334f,
+        0.33333334f, 0.33333334f, 0.33333334f, 0.33333334f
+    };
+
+    for (const auto& v : vecs) {
+        const Fitq2CodeDesc c = lookup(v.code_id);
+        EXPECT_EQ(std::string(c.name), std::string(v.name));
+
+        uint8_t q[256] = {};
+        decode_tile_u8(c, reinterpret_cast<const uint8_t*>(words), tile_bytes(c), q);
+
+        uint32_t sum = 0u;
+        uint32_t chk = 0u;
+        for (int p = 0; p < 256; ++p) {
+            sum += static_cast<uint32_t>(q[p]);
+            chk += static_cast<uint32_t>(p + 1) * static_cast<uint32_t>(q[p]);
+        }
+        EXPECT_EQ(sum, v.sum);
+        EXPECT_EQ(chk, v.chk);
+        for (int i = 0; i < 8; ++i) EXPECT_EQ(q[i], v.q8[i]);
+
+        std::vector<float> w_out(256u, 0.0f);
+        reconstruct_rotated_f32(
+            c, reinterpret_cast<const uint8_t*>(words), tile_bytes(c),
+            scale16, 16u, 16u, 16u, w_out.data(), w_out.size(), 0.0f);
+        for (int i = 0; i < 4; ++i) {
+            uint32_t got_bits = 0u;
+            std::memcpy(&got_bits, &w_out[static_cast<size_t>(i)], 4u);
+            EXPECT_EQ(got_bits, v.w4[i]);
+        }
+    }
+
+    const Fitq2CodeDesc plain = lookup("plain8");
+    std::vector<uint8_t> plain_u8(32u * 48u);
+    for (size_t i = 0; i < plain_u8.size(); ++i) plain_u8[i] = static_cast<uint8_t>((i * 29u + 7u) & 0xFFu);
+    std::vector<float> plain_s(32u, 0.25f);
+    std::vector<float> plain_out(32u * 48u, 0.0f);
+    reconstruct_rotated_f32(
+        plain, plain_u8.data(), plain_u8.size(),
+        plain_s.data(), plain_s.size(), 32u, 48u, plain_out.data(), plain_out.size(), 0.0f);
+    for (size_t r = 0; r < 32u; ++r) {
+        for (size_t col = 0; col < 48u; ++col) {
+            const float want = (static_cast<float>(plain_u8[r * 48u + col]) - 128.0f) * 0.25f;
+            EXPECT_EQ(plain_out[r * 48u + col], want);
+        }
+    }
+
+    const Fitq2CodeDesc fq4 = lookup("fq4");
+    const size_t N = 32u;
+    const size_t K = 48u;
+    const size_t tiles_n = N / 16u;
+    const size_t tiles_k = K / 16u;
+    const size_t tb = tile_bytes(fq4);
+    std::vector<uint8_t> multi_streams(tiles_n * tiles_k * tb, 0u);
+    for (size_t tile = 0; tile < tiles_n * tiles_k; ++tile) {
+        uint32_t s = 0x10203040u + static_cast<uint32_t>(tile) * 0x9E3779B9u;
+        for (int wi = 0; wi < fq4.words(); ++wi) {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            std::memcpy(multi_streams.data() + tile * tb + static_cast<size_t>(wi) * 4u, &s, 4u);
+        }
+    }
+    std::vector<uint8_t> multi_q(tiles_n * tiles_k * 256u, 0u);
+    decode_tiles_u8(fq4, multi_streams.data(), multi_streams.size(), N, K, multi_q.data(), multi_q.size());
+
+    std::vector<uint16_t> s_f16(N, 0x3800u);
+    const float custom_unit = 0.25f;
+    std::vector<float> multi_out(N * K, 0.0f);
+    reconstruct_rotated_f32(
+        fq4, multi_streams.data(), multi_streams.size(),
+        s_f16.data(), s_f16.size(), N, K, multi_out.data(), multi_out.size(), custom_unit);
+
+    for (size_t tk = 0; tk < tiles_k; ++tk) {
+        for (size_t tn = 0; tn < tiles_n; ++tn) {
+            const size_t tile = tk * tiles_n + tn;
+            for (int p = 0; p < 256; ++p) {
+                const size_t row = tn * 16u + static_cast<size_t>(p / 16);
+                const size_t col = tk * 16u + static_cast<size_t>(p % 16);
+                const uint8_t qv = multi_q[tile * 256u + static_cast<size_t>(p)];
+                const float want = dequant_rotated_elem(qv, fq4.centre, custom_unit, 0.5f);
+                EXPECT_EQ(multi_out[row * K + col], want);
+            }
+        }
+    }
+
+    const size_t R = 128u;
+    std::vector<uint8_t> rot_streams(64u * tb, 0u);
+    for (size_t i = 0; i < rot_streams.size(); ++i) rot_streams[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xFFu);
+    std::vector<float> rot_scales(R, 0.125f);
+    std::vector<uint32_t> sign_in(R / 32u, 0xA5A55A5Au);
+    std::vector<uint32_t> out_signs(R / 32u, 0x3C3CC3C3u);
+    std::vector<float> w_rot(R * R, 0.0f);
+    std::vector<float> w_unrot(R * R, 0.0f);
+    reconstruct_rotated_f32(fq4, rot_streams.data(), rot_streams.size(), rot_scales.data(), R, R, R, w_rot.data(), w_rot.size(), 0.0f);
+    reconstruct_unrotated_f32(
+        fq4, rot_streams.data(), rot_streams.size(), rot_scales.data(), R, R, R,
+        128u, sign_in.data(), sign_in.size(), 128u, out_signs.data(), out_signs.size(),
+        w_unrot.data(), w_unrot.size(), 0.0f);
+    double diff_sq = 0.0;
+    double norm_rot = 0.0;
+    double norm_unrot = 0.0;
+    for (size_t i = 0; i < R * R; ++i) {
+        const double a = static_cast<double>(w_rot[i]);
+        const double b = static_cast<double>(w_unrot[i]);
+        norm_rot += a * a;
+        norm_unrot += b * b;
+        diff_sq += (a - b) * (a - b);
+    }
+    EXPECT_TRUE(diff_sq > 1e-3);
+    EXPECT_TRUE(std::fabs(norm_rot - norm_unrot) / std::max(norm_rot, 1e-12) < 1e-5);
+}
+
+static void test_fitq2_manifest_parse_and_dir_detection() {
+    using namespace ink::fitq2;
+    using namespace fitq2_test;
+    namespace fs = std::filesystem;
+
+    std::error_code ec;
+    const fs::path base = fs::temp_directory_path() / ("warpgrid_fitq2_test_" + std::to_string(getpid()));
+    fs::remove_all(base, ec);
+    const fs::path dir_v2 = base / "fitq2_model";
+    const fs::path dir_v1 = base / "fitq1_model";
+    const fs::path dir_v1_layers = base / "fitq1_layers_model";
+    const fs::path dir_hf = base / "std_safetensors";
+    const fs::path dir_wrong_fmt = base / "wrong_fmt";
+    const fs::path dir_wrong_ver = base / "wrong_ver";
+    fs::create_directories(dir_v2, ec);
+    fs::create_directories(dir_v1, ec);
+    fs::create_directories(dir_v1_layers / "layers", ec);
+    fs::create_directories(dir_hf, ec);
+    fs::create_directories(dir_wrong_fmt, ec);
+    fs::create_directories(dir_wrong_ver, ec);
+
+    const std::string hex64_a(64u, 'a');
+    const std::string hex64_b(64u, 'b');
+    const std::string hex64_c(64u, 'c');
+    const std::string zeros64(64u, '0');
+
+    const std::string manifest_raw_unsigned =
+        "{"
+        "\"format\":\"FITQ\","
+        "\"version\":2,"
+        "\"tile_order\":\"input_major\","
+        "\"meta\":{"
+            "\"a8_block_size\":128,"
+            "\"activation_route\":\"int8_wmma\","
+            "\"required_features\":[],"
+            "\"signature\":\"" + zeros64 + "\","
+            "\"shards\":[{"
+                "\"file\":\"model-00001-of-00001.safetensors\","
+                "\"bytes\":4096,"
+                "\"data_offset\":256,"
+                "\"sha256\":\"" + hex64_a + "\","
+                "\"group\":\"weights\""
+            "}],"
+            "\"tensor_sha256\":{"
+                "\"L0.in.proj\":\"" + hex64_b + "\","
+                "\"layers.0.proj.weight\":\"" + hex64_b + "\","
+                "\"lm_head.weight\":\"" + hex64_b + "\","
+                "\"model.norm.weight\":\"" + hex64_b + "\","
+                "\"model.scalar.weight\":\"" + hex64_b + "\""
+            "},"
+            "\"weights_sha256\":\"" + hex64_c + "\""
+        "},"
+        "\"tensors\":{"
+            "\"L0.in.proj\":{"
+                "\"kind\":\"signs\",\"shape\":[128],\"parts\":{\"bits\":\"t0.bits\"},"
+                "\"shard\":0,\"layer\":0,\"role\":\"signs\",\"n\":128,\"block\":128"
+            "},"
+            "\"layers.0.proj.weight\":{"
+                "\"kind\":\"packed\",\"shape\":[128,128],"
+                "\"parts\":{\"streams\":\"t1.streams\",\"s_row\":\"t1.s_row\",\"out_signs\":\"t1.out_signs\"},"
+                "\"shard\":0,\"layer\":0,\"role\":\"attn\","
+                "\"code\":\"fq4\",\"unit\":0.125,\"effort\":\"e1\",\"tile_order\":\"input_major\","
+                "\"rot_in\":128,\"rot_out\":128,\"sign_in\":\"L0.in.proj\",\"a8_block_size\":128"
+            "},"
+            "\"lm_head.weight\":{"
+                "\"kind\":\"plain8\",\"shape\":[128,128],"
+                "\"parts\":{\"u8\":\"t2.u8\",\"s_row\":\"t2.s_row\"},"
+                "\"shard\":0,\"layer\":-1,\"role\":\"head\","
+                "\"rot_in\":128,\"rot_out\":1,\"sign_in\":\"L0.in.proj\""
+            "},"
+            "\"model.norm.weight\":{"
+                "\"kind\":\"exact\",\"shape\":[128],"
+                "\"parts\":{\"data\":\"t3.data\"},"
+                "\"shard\":0,\"layer\":-1,\"role\":\"norms\",\"dtype\":\"BF16\""
+            "},"
+            "\"model.scalar.weight\":{"
+                "\"kind\":\"exact\",\"shape\":[],"
+                "\"parts\":{\"data\":\"t4.data\"},"
+                "\"shard\":0,\"layer\":-1,\"role\":\"scalar\",\"dtype\":\"F32\""
+            "}"
+        "}"
+        "}";
+
+    const std::string manifest_signed = sign_fitq2_manifest_json(manifest_raw_unsigned);
+    fitq_test::write_file_bytes(
+        dir_v2 / "fitq_manifest.json",
+        std::vector<uint8_t>(manifest_signed.begin(), manifest_signed.end()));
+
+    const auto st_v2 = make_synthetic_safetensors_bytes(
+        "{\"__metadata__\":{\"format\":\"fitq\",\"version\":\"2.0-dev\"}}");
+    fitq_test::write_file_bytes(dir_v2 / "model-00001-of-00001.safetensors", st_v2);
+
+    const Fitq2Manifest m = Fitq2Manifest::load(dir_v2.string(), true);
+    EXPECT_EQ(m.format, "FITQ");
+    EXPECT_EQ(m.version, 2);
+    EXPECT_EQ(m.tile_order, "input_major");
+    EXPECT_EQ(m.meta.a8_block_size, 128u);
+    EXPECT_EQ(m.meta.activation_route, "int8_wmma");
+    EXPECT_EQ(m.meta.shards.size(), 1u);
+    EXPECT_EQ(m.meta.shards[0].file, "model-00001-of-00001.safetensors");
+    EXPECT_EQ(m.tensors.size(), 5u);
+    const auto& scalar = m.tensors.at("model.scalar.weight");
+    EXPECT_TRUE(scalar.kind == Fitq2Kind::Exact);
+    EXPECT_EQ(scalar.shape.size(), 0u);
+
+    const auto& proj = m.tensors.at("layers.0.proj.weight");
+    EXPECT_TRUE(proj.kind == Fitq2Kind::Packed);
+    EXPECT_EQ(proj.code, "fq4");
+    EXPECT_EQ(proj.code_id, 4);
+    EXPECT_TRUE(proj.has_unit);
+    EXPECT_EQ(proj.unit, 0.125f);
+    EXPECT_EQ(proj.rot_in, 128u);
+    EXPECT_EQ(proj.rot_out, 128u);
+    EXPECT_TRUE(proj.has_sign_in);
+    EXPECT_EQ(proj.sign_in, "L0.in.proj");
+    EXPECT_EQ(proj.a8_block_size, 128u);
+    EXPECT_EQ(proj.parts.at("streams"), "t1.streams");
+    EXPECT_EQ(proj.parts.at("s_row"), "t1.s_row");
+    EXPECT_EQ(proj.parts.at("out_signs"), "t1.out_signs");
+
+    const auto& head = m.tensors.at("lm_head.weight");
+    EXPECT_TRUE(head.kind == Fitq2Kind::Plain8);
+    EXPECT_EQ(head.code_id, 8);
+    EXPECT_EQ(head.rot_in, 128u);
+    EXPECT_EQ(head.rot_out, 1u);
+
+    const auto& norm = m.tensors.at("model.norm.weight");
+    EXPECT_TRUE(norm.kind == Fitq2Kind::Exact);
+    EXPECT_TRUE(norm.dtype == Fitq2Dtype::BF16);
+
+    EXPECT_TRUE(ink::is_fitq2_model_dir(dir_v2.string()));
+
+    fitq_test::write_file_bytes(dir_v1 / "model.fitq", { 'F', 'I', 'T', 'Q', 1, 0, 0, 0 });
+    EXPECT_TRUE(!ink::is_fitq2_model_dir(dir_v1.string()));
+
+    fitq_test::write_file_bytes(dir_v1_layers / "layers" / "layer_000.fitq", { 'F', 'I', 'T', 'Q', 1, 0, 0, 0 });
+    EXPECT_TRUE(!ink::is_fitq2_model_dir(dir_v1_layers.string()));
+
+    const auto st_hf = make_synthetic_safetensors_bytes(
+        "{\"__metadata__\":{\"format\":\"pt\"}}");
+    fitq_test::write_file_bytes(dir_hf / "model.safetensors", st_hf);
+    EXPECT_TRUE(!ink::is_fitq2_model_dir(dir_hf.string()));
+
+    fitq_test::write_file_bytes(
+        dir_wrong_fmt / "fitq_manifest.json",
+        std::vector<uint8_t>(manifest_signed.begin(), manifest_signed.end()));
+    fitq_test::write_file_bytes(dir_wrong_fmt / "model.safetensors", st_hf);
+    EXPECT_TRUE(!ink::is_fitq2_model_dir(dir_wrong_fmt.string()));
+
+    fitq_test::write_file_bytes(
+        dir_wrong_ver / "fitq_manifest.json",
+        std::vector<uint8_t>(manifest_signed.begin(), manifest_signed.end()));
+    const auto st_v1 = make_synthetic_safetensors_bytes(
+        "{\"__metadata__\":{\"format\":\"fitq\",\"version\":\"1.0\"}}");
+    fitq_test::write_file_bytes(dir_wrong_ver / "model.safetensors", st_v1);
+    EXPECT_TRUE(!ink::is_fitq2_model_dir(dir_wrong_ver.string()));
+
+    EXPECT_TRUE(!ink::is_fitq2_model_dir((base / "nonexistent_dir").string()));
+
+    const fs::path dir_nested = base / "fitq2_nested";
+    fs::create_directories(dir_nested / "weights", ec);
+    const std::string nested_manifest =
+        "{\"format\":\"FITQ\",\"version\":2,\"tile_order\":\"input_major\","
+        "\"meta\":{\"shards\":[{\"file\":\"weights/shard0.safetensors\",\"bytes\":4096,\"data_offset\":256,\"sha256\":\"" + hex64_a + "\",\"group\":\"weights\"}],"
+        "\"tensor_sha256\":{\"s\":\"" + hex64_b + "\"},\"weights_sha256\":\"" + hex64_c + "\"},"
+        "\"tensors\":{\"s\":{\"kind\":\"exact\",\"shape\":[],\"parts\":{\"data\":\"d\"},\"shard\":0,\"layer\":-1,\"role\":\"scalar\",\"dtype\":\"F32\"}}}";
+    fitq_test::write_file_bytes(
+        dir_nested / "fitq_manifest.json",
+        std::vector<uint8_t>(nested_manifest.begin(), nested_manifest.end()));
+    fitq_test::write_file_bytes(dir_nested / "weights" / "shard0.safetensors", st_v2);
+    EXPECT_TRUE(ink::is_fitq2_model_dir(dir_nested.string()));
+
+    fs::remove_all(base, ec);
+}
+
+static void test_fitq2_malformed_and_bounds_rejection() {
+    using namespace ink::fitq2;
+
+    auto expect_throws = [](auto&& fn) {
+        bool threw = false;
+        try {
+            fn();
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        return threw;
+    };
+
+    EXPECT_TRUE(expect_throws([]() { (void)lookup(999999); }));
+    EXPECT_TRUE(expect_throws([]() { (void)lookup("nonexistent_code"); }));
+
+    const Fitq2CodeDesc fq4 = lookup("fq4");
+    const Fitq2CodeDesc plain = lookup("plain8");
+    uint8_t q[256] = {};
+    uint8_t tiny[8] = {};
+    EXPECT_TRUE(expect_throws([&]() { decode_tile_u8(fq4, tiny, sizeof(tiny), q); }));
+    EXPECT_TRUE(expect_throws([&]() { decode_tile_u8(plain, tiny, sizeof(tiny), q); }));
+    EXPECT_TRUE(expect_throws([&]() { decode_tile_u8(fq4, nullptr, tile_bytes(fq4), q); }));
+
+    EXPECT_TRUE(expect_throws([&]() { (void)packed_stream_bytes(fq4, 15u, 16u); }));
+    EXPECT_TRUE(expect_throws([&]() { (void)packed_stream_bytes(fq4, 0u, 16u); }));
+    EXPECT_TRUE(expect_throws([&]() { (void)packed_stream_bytes(plain, 16u, 16u); }));
+    EXPECT_TRUE(expect_throws([&]() {
+        (void)packed_stream_bytes(fq4, static_cast<size_t>(1u) << 34, static_cast<size_t>(1u) << 34);
+    }));
+
+    std::vector<uint8_t> valid_tile(tile_bytes(fq4), 0u);
+    std::vector<float> scales16(16u, 1.0f);
+    std::vector<float> out256(256u, 0.0f);
+    EXPECT_TRUE(expect_throws([&]() {
+        reconstruct_rotated_f32(fq4, valid_tile.data(), valid_tile.size() - 1u, scales16.data(), 16u, 16u, 16u, out256.data(), 256u, 0.0f);
+    }));
+    EXPECT_TRUE(expect_throws([&]() {
+        reconstruct_rotated_f32(fq4, valid_tile.data(), valid_tile.size(), scales16.data(), 15u, 16u, 16u, out256.data(), 256u, 0.0f);
+    }));
+    EXPECT_TRUE(expect_throws([&]() {
+        reconstruct_rotated_f32(fq4, valid_tile.data(), valid_tile.size(), scales16.data(), 16u, 16u, 16u, out256.data(), 255u, 0.0f);
+    }));
+    EXPECT_TRUE(expect_throws([&]() {
+        reconstruct_rotated_f32(fq4, valid_tile.data(), valid_tile.size(), scales16.data(), 16u, 16u, 16u, out256.data(), 256u, -1.0f);
+    }));
+    EXPECT_TRUE(expect_throws([&]() {
+        reconstruct_rotated_f32(fq4, valid_tile.data(), valid_tile.size(), scales16.data(), 16u, 16u, 16u, out256.data(), 256u, std::numeric_limits<float>::quiet_NaN());
+    }));
+    std::vector<uint8_t> plain256(256u, 128u);
+    EXPECT_TRUE(expect_throws([&]() {
+        reconstruct_rotated_f32(plain, plain256.data(), plain256.size(), scales16.data(), 16u, 16u, 16u, out256.data(), 256u, 0.5f);
+    }));
+    EXPECT_TRUE(expect_throws([&]() {
+        reconstruct_unrotated_f32(fq4, valid_tile.data(), valid_tile.size(), scales16.data(), 16u, 16u, 16u, 1u, nullptr, 0u, 1u, nullptr, 0u, out256.data(), 255u, 0.0f);
+    }));
+
+    EXPECT_TRUE(expect_throws([]() { (void)Fitq2Manifest::parse_bytes("", 0u, false); }));
+    EXPECT_TRUE(expect_throws([]() {
+        const std::string bad = "{\"format\":\"FITQ\",\"version\":1,\"tile_order\":\"input_major\",\"meta\":{},\"tensors\":{}}";
+        (void)Fitq2Manifest::parse_bytes(bad.data(), bad.size(), false);
+    }));
+    EXPECT_TRUE(expect_throws([]() {
+        const std::string dup = "{\"format\":\"FITQ\",\"format\":\"FITQ\",\"version\":2,\"tile_order\":\"input_major\",\"meta\":{},\"tensors\":{}}";
+        (void)Fitq2Manifest::parse_bytes(dup.data(), dup.size(), false);
+    }));
+    EXPECT_TRUE(expect_throws([]() {
+        const std::string hex(64u, 'a');
+        const std::string trav =
+            "{\"format\":\"FITQ\",\"version\":2,\"tile_order\":\"input_major\","
+            "\"meta\":{\"shards\":[{\"file\":\"../evil.safetensors\",\"bytes\":100,\"data_offset\":16,\"sha256\":\"" + hex + "\",\"group\":\"g\"}],"
+            "\"tensor_sha256\":{\"n\":\"" + hex + "\"},\"weights_sha256\":\"" + hex + "\"},"
+            "\"tensors\":{\"n\":{\"kind\":\"exact\",\"shape\":[4],\"parts\":{\"data\":\"p\"},\"shard\":0,\"layer\":-1,\"role\":\"norms\",\"dtype\":\"F32\"}}}";
+        (void)Fitq2Manifest::parse_bytes(trav.data(), trav.size(), false);
+    }));
+    EXPECT_TRUE(expect_throws([]() {
+        const std::string hex(64u, 'a');
+        const std::string bad_rot =
+            "{\"format\":\"FITQ\",\"version\":2,\"tile_order\":\"input_major\","
+            "\"meta\":{\"shards\":[{\"file\":\"s.safetensors\",\"bytes\":100,\"data_offset\":16,\"sha256\":\"" + hex + "\",\"group\":\"g\"}],"
+            "\"tensor_sha256\":{\"s\":\"" + hex + "\"},\"weights_sha256\":\"" + hex + "\"},"
+            "\"tensors\":{\"s\":{\"kind\":\"signs\",\"shape\":[64],\"parts\":{\"bits\":\"b\"},\"shard\":0,\"layer\":0,\"role\":\"signs\",\"n\":64,\"block\":64}}}";
+        (void)Fitq2Manifest::parse_bytes(bad_rot.data(), bad_rot.size(), false);
+    }));
+    EXPECT_TRUE(expect_throws([]() {
+        const std::string hex(64u, 'a');
+        const std::string bad_sig =
+            "{\"format\":\"FITQ\",\"version\":2,\"tile_order\":\"input_major\","
+            "\"meta\":{\"signature\":\"" + hex + "\",\"shards\":[{\"file\":\"s.safetensors\",\"bytes\":100,\"data_offset\":16,\"sha256\":\"" + hex + "\",\"group\":\"g\"}],"
+            "\"tensor_sha256\":{\"n\":\"" + hex + "\"},\"weights_sha256\":\"" + hex + "\"},"
+            "\"tensors\":{\"n\":{\"kind\":\"exact\",\"shape\":[4],\"parts\":{\"data\":\"p\"},\"shard\":0,\"layer\":-1,\"role\":\"norms\",\"dtype\":\"F32\"}}}";
+        (void)Fitq2Manifest::parse_bytes(bad_sig.data(), bad_sig.size(), true);
+    }));
+    EXPECT_TRUE(expect_throws([]() {
+        const std::string hex(64u, 'a');
+        const std::string bad_sign_on_exact =
+            "{\"format\":\"FITQ\",\"version\":2,\"tile_order\":\"input_major\","
+            "\"meta\":{\"shards\":[{\"file\":\"s.safetensors\",\"bytes\":100,\"data_offset\":16,\"sha256\":\"" + hex + "\",\"group\":\"g\"}],"
+            "\"tensor_sha256\":{\"s\":\"" + hex + "\",\"n\":\"" + hex + "\"},\"weights_sha256\":\"" + hex + "\"},"
+            "\"tensors\":{"
+                "\"s\":{\"kind\":\"signs\",\"shape\":[128],\"parts\":{\"bits\":\"b\"},\"shard\":0,\"layer\":0,\"role\":\"signs\",\"n\":128,\"block\":128},"
+                "\"n\":{\"kind\":\"exact\",\"shape\":[128],\"parts\":{\"data\":\"p\"},\"shard\":0,\"layer\":-1,\"role\":\"norms\",\"dtype\":\"F32\",\"sign_in\":\"s\"}"
+            "}}";
+        (void)Fitq2Manifest::parse_bytes(bad_sign_on_exact.data(), bad_sign_on_exact.size(), false);
+    }));
+}
