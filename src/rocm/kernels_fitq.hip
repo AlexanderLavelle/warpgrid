@@ -269,7 +269,110 @@ struct FitqMoeDispatcher {
 };
 
 struct Fitq2MoeDispatcher {
-    static constexpr uint32_t kMaxLdsWords = 48u;
+    static constexpr uint32_t kMaxLdsWords = 1u;
+    static constexpr bool kHasGroupedM8 = true;
+
+    __device__ __noinline__ static void dispatch_dot_range_rare(
+        uint32_t code_id,
+        const float* __restrict__ xm,
+        const uint32_t* __restrict__ base_st,
+        uint32_t* __restrict__ s_tw0,
+        uint32_t ti,
+        uint32_t nt_k,
+        uint32_t tj_start,
+        uint32_t tj_end,
+        uint32_t lane,
+        float centre,
+        bool valid_tile,
+        float& acc0,
+        float& acc1,
+        uint32_t nt_n) {
+        switch (code_id) {
+            case 20050u:
+                rocm_quant::moe_tile16_dot_range_wave32<rocm_quant::Fitq2Fq0p5Decoder, true>(
+                    xm, base_st, s_tw0, ti, nt_k, tj_start, tj_end, lane, centre, valid_tile, acc0, acc1, nt_n);
+                break;
+            case 20075u:
+                rocm_quant::moe_tile16_dot_range_wave32<rocm_quant::Fitq2Fq0p75Decoder, true>(
+                    xm, base_st, s_tw0, ti, nt_k, tj_start, tj_end, lane, centre, valid_tile, acc0, acc1, nt_n);
+                break;
+            case 20100u:
+                rocm_quant::moe_tile16_dot_range_wave32<rocm_quant::Fitq2Fq1Decoder, true>(
+                    xm, base_st, s_tw0, ti, nt_k, tj_start, tj_end, lane, centre, valid_tile, acc0, acc1, nt_n);
+                break;
+            case 20125u:
+                rocm_quant::moe_tile16_dot_range_wave32<rocm_quant::Fitq2Fq1p25Decoder, true>(
+                    xm, base_st, s_tw0, ti, nt_k, tj_start, tj_end, lane, centre, valid_tile, acc0, acc1, nt_n);
+                break;
+            case 20150u:
+                rocm_quant::moe_tile16_dot_range_wave32<rocm_quant::Fitq2Fq1p5Decoder, true>(
+                    xm, base_st, s_tw0, ti, nt_k, tj_start, tj_end, lane, centre, valid_tile, acc0, acc1, nt_n);
+                break;
+            case 20175u:
+                rocm_quant::moe_tile16_dot_range_wave32<rocm_quant::Fitq2Fq1p75Decoder, true>(
+                    xm, base_st, s_tw0, ti, nt_k, tj_start, tj_end, lane, centre, valid_tile, acc0, acc1, nt_n);
+                break;
+            case 10345u:
+                rocm_quant::moe_tile16_dot_range_wave32<rocm_quant::Fitq2Fq4p5Decoder, true>(
+                    xm, base_st, s_tw0, ti, nt_k, tj_start, tj_end, lane, centre, valid_tile, acc0, acc1, nt_n);
+                break;
+            case 1035u:
+                rocm_quant::moe_tile16_dot_range_wave32<rocm_quant::Fitq2Fq5Decoder, true>(
+                    xm, base_st, s_tw0, ti, nt_k, tj_start, tj_end, lane, centre, valid_tile, acc0, acc1, nt_n);
+                break;
+            case 10355u:
+                rocm_quant::moe_tile16_dot_range_wave32<rocm_quant::Fitq2Fq5p5Decoder, true>(
+                    xm, base_st, s_tw0, ti, nt_k, tj_start, tj_end, lane, centre, valid_tile, acc0, acc1, nt_n);
+                break;
+            default:
+                rocm_quant::moe_tile16_dot_range_wave32<rocm_quant::Fitq2Fq6Decoder, true>(
+                    xm, base_st, s_tw0, ti, nt_k, tj_start, tj_end, lane, centre, valid_tile, acc0, acc1, nt_n);
+                break;
+        }
+    }
+
+    __device__ __forceinline__ static void dispatch_dot_range(
+        uint32_t code_id,
+        const float* __restrict__ xm,
+        const uint32_t* __restrict__ base_st,
+        uint32_t* __restrict__ s_tw0,
+        uint32_t ti,
+        uint32_t nt_k,
+        uint32_t tj_start,
+        uint32_t tj_end,
+        uint32_t lane,
+        float centre,
+        bool valid_tile,
+        float& acc0,
+        float& acc1,
+        uint32_t nt_n) {
+        switch (code_id) {
+            case 2030u:
+                rocm_quant::moe_tile16_dot_range_wave32<rocm_quant::Fitq2Fq3Decoder, true>(
+                    xm, base_st, s_tw0, ti, nt_k, tj_start, tj_end, lane, centre, valid_tile, acc0, acc1, nt_n);
+                break;
+            case 10235u:
+                rocm_quant::moe_tile16_dot_range_wave32<rocm_quant::Fitq2Fq3p5Decoder, true>(
+                    xm, base_st, s_tw0, ti, nt_k, tj_start, tj_end, lane, centre, valid_tile, acc0, acc1, nt_n);
+                break;
+            case 10325u:
+                rocm_quant::moe_tile16_dot_range_wave32<rocm_quant::Fitq2Fq2p5Decoder, true>(
+                    xm, base_st, s_tw0, ti, nt_k, tj_start, tj_end, lane, centre, valid_tile, acc0, acc1, nt_n);
+                break;
+            case 4u:
+                rocm_quant::moe_tile16_dot_range_wave32<rocm_quant::Fitq2Fq4Decoder, true>(
+                    xm, base_st, s_tw0, ti, nt_k, tj_start, tj_end, lane, centre, valid_tile, acc0, acc1, nt_n);
+                break;
+            case 2020u:
+                rocm_quant::moe_tile16_dot_range_wave32<rocm_quant::Fitq2Fq2Decoder, true>(
+                    xm, base_st, s_tw0, ti, nt_k, tj_start, tj_end, lane, centre, valid_tile, acc0, acc1, nt_n);
+                break;
+            default:
+                dispatch_dot_range_rare(
+                    code_id, xm, base_st, s_tw0, ti, nt_k, tj_start, tj_end, lane, centre, valid_tile, acc0, acc1, nt_n);
+                break;
+        }
+    }
 
     __device__ __forceinline__ static void dispatch_dot(
         uint32_t code_id,
@@ -285,66 +388,197 @@ struct Fitq2MoeDispatcher {
         float& acc0,
         float& acc1,
         uint32_t nt_n) {
+        (void)s_tw1;
+        dispatch_dot_range(
+            code_id, xm, base_st, s_tw0, ti, nt_k, 0u, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
+    }
+
+    __device__ __noinline__ static void dispatch_dot_m8_rare(
+        uint32_t code_id,
+        const float* const __restrict__ x_ptrs[8],
+        uint32_t cnt,
+        const uint32_t* __restrict__ base_st,
+        uint32_t ti,
+        uint32_t nt_k,
+        uint32_t lane,
+        float centre,
+        bool valid_tile,
+        float acc0[8],
+        float acc1[8],
+        uint32_t nt_n) {
         switch (code_id) {
             case 20050u:
-                rocm_quant::moe_tile16_dot_wave32<rocm_quant::Fitq2Fq0p5Decoder, true>(
-                    xm, base_st, s_tw0, s_tw1, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
+                rocm_quant::moe_tile16_dot_m8_wave32<rocm_quant::Fitq2Fq0p5Decoder, true>(
+                    x_ptrs, cnt, base_st, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
                 break;
             case 20075u:
-                rocm_quant::moe_tile16_dot_wave32<rocm_quant::Fitq2Fq0p75Decoder, true>(
-                    xm, base_st, s_tw0, s_tw1, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
+                rocm_quant::moe_tile16_dot_m8_wave32<rocm_quant::Fitq2Fq0p75Decoder, true>(
+                    x_ptrs, cnt, base_st, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
                 break;
             case 20100u:
-                rocm_quant::moe_tile16_dot_wave32<rocm_quant::Fitq2Fq1Decoder, true>(
-                    xm, base_st, s_tw0, s_tw1, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
+                rocm_quant::moe_tile16_dot_m8_wave32<rocm_quant::Fitq2Fq1Decoder, true>(
+                    x_ptrs, cnt, base_st, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
                 break;
             case 20125u:
-                rocm_quant::moe_tile16_dot_wave32<rocm_quant::Fitq2Fq1p25Decoder, true>(
-                    xm, base_st, s_tw0, s_tw1, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
+                rocm_quant::moe_tile16_dot_m8_wave32<rocm_quant::Fitq2Fq1p25Decoder, true>(
+                    x_ptrs, cnt, base_st, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
                 break;
             case 20150u:
-                rocm_quant::moe_tile16_dot_wave32<rocm_quant::Fitq2Fq1p5Decoder, true>(
-                    xm, base_st, s_tw0, s_tw1, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
+                rocm_quant::moe_tile16_dot_m8_wave32<rocm_quant::Fitq2Fq1p5Decoder, true>(
+                    x_ptrs, cnt, base_st, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
                 break;
             case 20175u:
-                rocm_quant::moe_tile16_dot_wave32<rocm_quant::Fitq2Fq1p75Decoder, true>(
-                    xm, base_st, s_tw0, s_tw1, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
-                break;
-            case 2020u:
-                rocm_quant::moe_tile16_dot_wave32<rocm_quant::Fitq2Fq2Decoder, true>(
-                    xm, base_st, s_tw0, s_tw1, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
-                break;
-            case 10325u:
-                rocm_quant::moe_tile16_dot_wave32<rocm_quant::Fitq2Fq2p5Decoder, true>(
-                    xm, base_st, s_tw0, s_tw1, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
-                break;
-            case 2030u:
-                rocm_quant::moe_tile16_dot_wave32<rocm_quant::Fitq2Fq3Decoder, true>(
-                    xm, base_st, s_tw0, s_tw1, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
-                break;
-            case 10235u:
-                rocm_quant::moe_tile16_dot_wave32<rocm_quant::Fitq2Fq3p5Decoder, true>(
-                    xm, base_st, s_tw0, s_tw1, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
-                break;
-            case 4u:
-                rocm_quant::moe_tile16_dot_wave32<rocm_quant::Fitq2Fq4Decoder, true>(
-                    xm, base_st, s_tw0, s_tw1, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
+                rocm_quant::moe_tile16_dot_m8_wave32<rocm_quant::Fitq2Fq1p75Decoder, true>(
+                    x_ptrs, cnt, base_st, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
                 break;
             case 10345u:
-                rocm_quant::moe_tile16_dot_wave32<rocm_quant::Fitq2Fq4p5Decoder, true>(
-                    xm, base_st, s_tw0, s_tw1, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
+                rocm_quant::moe_tile16_dot_m8_wave32<rocm_quant::Fitq2Fq4p5Decoder, true>(
+                    x_ptrs, cnt, base_st, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
                 break;
             case 1035u:
-                rocm_quant::moe_tile16_dot_wave32<rocm_quant::Fitq2Fq5Decoder, true>(
-                    xm, base_st, s_tw0, s_tw1, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
+                rocm_quant::moe_tile16_dot_m8_wave32<rocm_quant::Fitq2Fq5Decoder, true>(
+                    x_ptrs, cnt, base_st, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
                 break;
             case 10355u:
-                rocm_quant::moe_tile16_dot_wave32<rocm_quant::Fitq2Fq5p5Decoder, true>(
-                    xm, base_st, s_tw0, s_tw1, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
+                rocm_quant::moe_tile16_dot_m8_wave32<rocm_quant::Fitq2Fq5p5Decoder, true>(
+                    x_ptrs, cnt, base_st, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
                 break;
             default:
-                rocm_quant::moe_tile16_dot_wave32<rocm_quant::Fitq2Fq6Decoder, true>(
-                    xm, base_st, s_tw0, s_tw1, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
+                rocm_quant::moe_tile16_dot_m8_wave32<rocm_quant::Fitq2Fq6Decoder, true>(
+                    x_ptrs, cnt, base_st, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
+                break;
+        }
+    }
+
+    __device__ __forceinline__ static void dispatch_dot_m8(
+        uint32_t code_id,
+        const float* const __restrict__ x_ptrs[8],
+        uint32_t cnt,
+        const uint32_t* __restrict__ base_st,
+        uint32_t ti,
+        uint32_t nt_k,
+        uint32_t lane,
+        float centre,
+        bool valid_tile,
+        float acc0[8],
+        float acc1[8],
+        uint32_t nt_n) {
+        switch (code_id) {
+            case 2030u:
+                rocm_quant::moe_tile16_dot_m8_wave32<rocm_quant::Fitq2Fq3Decoder, true>(
+                    x_ptrs, cnt, base_st, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
+                break;
+            case 10235u:
+                rocm_quant::moe_tile16_dot_m8_wave32<rocm_quant::Fitq2Fq3p5Decoder, true>(
+                    x_ptrs, cnt, base_st, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
+                break;
+            case 10325u:
+                rocm_quant::moe_tile16_dot_m8_wave32<rocm_quant::Fitq2Fq2p5Decoder, true>(
+                    x_ptrs, cnt, base_st, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
+                break;
+            case 4u:
+                rocm_quant::moe_tile16_dot_m8_wave32<rocm_quant::Fitq2Fq4Decoder, true>(
+                    x_ptrs, cnt, base_st, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
+                break;
+            case 2020u:
+                rocm_quant::moe_tile16_dot_m8_wave32<rocm_quant::Fitq2Fq2Decoder, true>(
+                    x_ptrs, cnt, base_st, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
+                break;
+            default:
+                dispatch_dot_m8_rare(
+                    code_id, x_ptrs, cnt, base_st, ti, nt_k, lane, centre, valid_tile, acc0, acc1, nt_n);
+                break;
+        }
+    }
+
+    __device__ __noinline__ static void dispatch_decode_bf16_lds_rare(
+        uint32_t code_id,
+        const uint32_t* __restrict__ base_st,
+        uint32_t ti,
+        uint32_t tj,
+        uint32_t nt_k,
+        uint32_t nt_n,
+        uint32_t lane,
+        float centre,
+        uint16_t* __restrict__ s_w_tile) {
+        switch (code_id) {
+            case 20050u:
+                rocm_quant::moe_tile16_decode_bf16_lds_wave32<rocm_quant::Fitq2Fq0p5Decoder, true>(
+                    base_st, ti, tj, nt_k, nt_n, lane, centre, s_w_tile);
+                break;
+            case 20075u:
+                rocm_quant::moe_tile16_decode_bf16_lds_wave32<rocm_quant::Fitq2Fq0p75Decoder, true>(
+                    base_st, ti, tj, nt_k, nt_n, lane, centre, s_w_tile);
+                break;
+            case 20100u:
+                rocm_quant::moe_tile16_decode_bf16_lds_wave32<rocm_quant::Fitq2Fq1Decoder, true>(
+                    base_st, ti, tj, nt_k, nt_n, lane, centre, s_w_tile);
+                break;
+            case 20125u:
+                rocm_quant::moe_tile16_decode_bf16_lds_wave32<rocm_quant::Fitq2Fq1p25Decoder, true>(
+                    base_st, ti, tj, nt_k, nt_n, lane, centre, s_w_tile);
+                break;
+            case 20150u:
+                rocm_quant::moe_tile16_decode_bf16_lds_wave32<rocm_quant::Fitq2Fq1p5Decoder, true>(
+                    base_st, ti, tj, nt_k, nt_n, lane, centre, s_w_tile);
+                break;
+            case 20175u:
+                rocm_quant::moe_tile16_decode_bf16_lds_wave32<rocm_quant::Fitq2Fq1p75Decoder, true>(
+                    base_st, ti, tj, nt_k, nt_n, lane, centre, s_w_tile);
+                break;
+            case 10345u:
+                rocm_quant::moe_tile16_decode_bf16_lds_wave32<rocm_quant::Fitq2Fq4p5Decoder, true>(
+                    base_st, ti, tj, nt_k, nt_n, lane, centre, s_w_tile);
+                break;
+            case 1035u:
+                rocm_quant::moe_tile16_decode_bf16_lds_wave32<rocm_quant::Fitq2Fq5Decoder, true>(
+                    base_st, ti, tj, nt_k, nt_n, lane, centre, s_w_tile);
+                break;
+            case 10355u:
+                rocm_quant::moe_tile16_decode_bf16_lds_wave32<rocm_quant::Fitq2Fq5p5Decoder, true>(
+                    base_st, ti, tj, nt_k, nt_n, lane, centre, s_w_tile);
+                break;
+            default:
+                rocm_quant::moe_tile16_decode_bf16_lds_wave32<rocm_quant::Fitq2Fq6Decoder, true>(
+                    base_st, ti, tj, nt_k, nt_n, lane, centre, s_w_tile);
+                break;
+        }
+    }
+
+    __device__ __forceinline__ static void dispatch_decode_bf16_lds(
+        uint32_t code_id,
+        const uint32_t* __restrict__ base_st,
+        uint32_t ti,
+        uint32_t tj,
+        uint32_t nt_k,
+        uint32_t nt_n,
+        uint32_t lane,
+        float centre,
+        uint16_t* __restrict__ s_w_tile) {
+        switch (code_id) {
+            case 2030u:
+                rocm_quant::moe_tile16_decode_bf16_lds_wave32<rocm_quant::Fitq2Fq3Decoder, true>(
+                    base_st, ti, tj, nt_k, nt_n, lane, centre, s_w_tile);
+                break;
+            case 10235u:
+                rocm_quant::moe_tile16_decode_bf16_lds_wave32<rocm_quant::Fitq2Fq3p5Decoder, true>(
+                    base_st, ti, tj, nt_k, nt_n, lane, centre, s_w_tile);
+                break;
+            case 10325u:
+                rocm_quant::moe_tile16_decode_bf16_lds_wave32<rocm_quant::Fitq2Fq2p5Decoder, true>(
+                    base_st, ti, tj, nt_k, nt_n, lane, centre, s_w_tile);
+                break;
+            case 4u:
+                rocm_quant::moe_tile16_decode_bf16_lds_wave32<rocm_quant::Fitq2Fq4Decoder, true>(
+                    base_st, ti, tj, nt_k, nt_n, lane, centre, s_w_tile);
+                break;
+            case 2020u:
+                rocm_quant::moe_tile16_decode_bf16_lds_wave32<rocm_quant::Fitq2Fq2Decoder, true>(
+                    base_st, ti, tj, nt_k, nt_n, lane, centre, s_w_tile);
+                break;
+            default:
+                dispatch_decode_bf16_lds_rare(
+                    code_id, base_st, ti, tj, nt_k, nt_n, lane, centre, s_w_tile);
                 break;
         }
     }

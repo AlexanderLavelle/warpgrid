@@ -3880,8 +3880,42 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
                                         d_attn_v, kv_dim, d_idx_qk, idx_qk_dim, T, stream);
             } else {
                 linear_proj(T, q_dim * 2, D, d_mixed, lw.attn_q_proj, lw.attn_q_fp4, d_attn_qproj);
-                linear_proj(T, kv_dim, D, d_mixed, lw.attn_k_proj, lw.attn_k_fp4, d_attn_k);
-                linear_proj(T, kv_dim, D, d_mixed, lw.attn_v_proj, lw.attn_v_fp4, d_attn_v);
+                const bool k_reused_q = lw.attn_q_fp4.is_fitq2_packed && lw.attn_k_fp4.is_fitq2_packed &&
+                    lw.attn_k_fp4.fitq_in_signs == lw.attn_q_fp4.fitq_in_signs &&
+                    lw.attn_k_fp4.fitq_rot_in == lw.attn_q_fp4.fitq_rot_in;
+                if (k_reused_q) {
+                    rocm_fitq::launch_fitq2_packed_linear_bf16(
+                        d_mixed, lw.attn_k_fp4.fitq_streams, lw.attn_k_fp4.fitq_srow,
+                        lw.attn_k_fp4.fitq_in_signs, lw.attn_k_fp4.fitq_out_signs,
+                        d_fitq_x_rot, d_fitq_y_tilde, d_attn_k, nullptr,
+                        static_cast<uint32_t>(T), static_cast<uint32_t>(kv_dim), static_cast<uint32_t>(D),
+                        lw.attn_k_fp4.fitq_code_id, lw.attn_k_fp4.fitq_unit, lw.attn_k_fp4.fitq_centre,
+                        lw.attn_k_fp4.fitq_rot_in, lw.attn_k_fp4.fitq_rot_out, stream, true);
+                } else {
+                    linear_proj(T, kv_dim, D, d_mixed, lw.attn_k_proj, lw.attn_k_fp4, d_attn_k);
+                }
+                const bool k_is_any_fitq = lw.attn_k_fp4.is_fitq2_packed || lw.attn_k_fp4.is_fitq_packed || lw.attn_k_fp4.is_fitq_plain8;
+                const bool v_reuses_rot = lw.attn_v_fp4.is_fitq2_packed && (
+                    (k_reused_q &&
+                     lw.attn_v_fp4.fitq_in_signs == lw.attn_q_fp4.fitq_in_signs &&
+                     lw.attn_v_fp4.fitq_rot_in == lw.attn_q_fp4.fitq_rot_in) ||
+                    (!k_is_any_fitq && lw.attn_q_fp4.is_fitq2_packed &&
+                     lw.attn_v_fp4.fitq_in_signs == lw.attn_q_fp4.fitq_in_signs &&
+                     lw.attn_v_fp4.fitq_rot_in == lw.attn_q_fp4.fitq_rot_in) ||
+                    (lw.attn_k_fp4.is_fitq2_packed &&
+                     lw.attn_v_fp4.fitq_in_signs == lw.attn_k_fp4.fitq_in_signs &&
+                     lw.attn_v_fp4.fitq_rot_in == lw.attn_k_fp4.fitq_rot_in));
+                if (v_reuses_rot) {
+                    rocm_fitq::launch_fitq2_packed_linear_bf16(
+                        d_mixed, lw.attn_v_fp4.fitq_streams, lw.attn_v_fp4.fitq_srow,
+                        lw.attn_v_fp4.fitq_in_signs, lw.attn_v_fp4.fitq_out_signs,
+                        d_fitq_x_rot, d_fitq_y_tilde, d_attn_v, nullptr,
+                        static_cast<uint32_t>(T), static_cast<uint32_t>(kv_dim), static_cast<uint32_t>(D),
+                        lw.attn_v_fp4.fitq_code_id, lw.attn_v_fp4.fitq_unit, lw.attn_v_fp4.fitq_centre,
+                        lw.attn_v_fp4.fitq_rot_in, lw.attn_v_fp4.fitq_rot_out, stream, true);
+                } else {
+                    linear_proj(T, kv_dim, D, d_mixed, lw.attn_v_proj, lw.attn_v_fp4, d_attn_v);
+                }
                 linear_proj(T, idx_qk_dim, D, d_mixed, lw.idx_qk_proj, lw.idx_qk_fp4, d_idx_qk);
             }
             sync_mark(prof.full_proj_ms, ev0, ev1);
@@ -4013,8 +4047,33 @@ int Qwen4Model::forward_hidden(const int32_t* tokens, int count, int first_pos, 
                     lw.fitq_gu_rot_in, lw.fitq_gu_rot_out, lw.fitq_dn_rot_in, lw.fitq_dn_rot_out, stream);
             }
             if (!pool_shared_done) {
-                linear_proj(T, sh_inter, D, d_mixed, lw.shared_gate_proj, lw.shared_gate_fp4, d_shared_gate);
-                linear_proj(T, sh_inter, D, d_mixed, lw.shared_up_proj, lw.shared_up_fp4, d_shared_up);
+                const bool share_moe_rot = lw.moe_is_fitq2 && lw.shared_gate_fp4.is_fitq2_packed &&
+                    lw.shared_gate_fp4.fitq_in_signs == lw.fitq_gu_isigns &&
+                    lw.shared_gate_fp4.fitq_rot_in == lw.fitq_gu_rot_in;
+                if (share_moe_rot) {
+                    rocm_fitq::launch_fitq2_packed_linear_bf16(
+                        d_mixed, lw.shared_gate_fp4.fitq_streams, lw.shared_gate_fp4.fitq_srow,
+                        lw.shared_gate_fp4.fitq_in_signs, lw.shared_gate_fp4.fitq_out_signs,
+                        d_fitq_x_rot, d_fitq_y_tilde, d_shared_gate, nullptr,
+                        static_cast<uint32_t>(T), static_cast<uint32_t>(sh_inter), static_cast<uint32_t>(D),
+                        lw.shared_gate_fp4.fitq_code_id, lw.shared_gate_fp4.fitq_unit, lw.shared_gate_fp4.fitq_centre,
+                        lw.shared_gate_fp4.fitq_rot_in, lw.shared_gate_fp4.fitq_rot_out, stream, true);
+                } else {
+                    linear_proj(T, sh_inter, D, d_mixed, lw.shared_gate_proj, lw.shared_gate_fp4, d_shared_gate);
+                }
+                if (lw.shared_gate_fp4.is_fitq2_packed && lw.shared_up_fp4.is_fitq2_packed &&
+                    lw.shared_up_fp4.fitq_in_signs == lw.shared_gate_fp4.fitq_in_signs &&
+                    lw.shared_up_fp4.fitq_rot_in == lw.shared_gate_fp4.fitq_rot_in) {
+                    rocm_fitq::launch_fitq2_packed_linear_bf16(
+                        d_mixed, lw.shared_up_fp4.fitq_streams, lw.shared_up_fp4.fitq_srow,
+                        lw.shared_up_fp4.fitq_in_signs, lw.shared_up_fp4.fitq_out_signs,
+                        d_fitq_x_rot, d_fitq_y_tilde, d_shared_up, nullptr,
+                        static_cast<uint32_t>(T), static_cast<uint32_t>(sh_inter), static_cast<uint32_t>(D),
+                        lw.shared_up_fp4.fitq_code_id, lw.shared_up_fp4.fitq_unit, lw.shared_up_fp4.fitq_centre,
+                        lw.shared_up_fp4.fitq_rot_in, lw.shared_up_fp4.fitq_rot_out, stream, true);
+                } else {
+                    linear_proj(T, sh_inter, D, d_mixed, lw.shared_up_proj, lw.shared_up_fp4, d_shared_up);
+                }
                 launch_qwen4_swiglu(d_shared_gate, d_shared_up, d_shared_gate, T * sh_inter, stream);
                 linear_proj(T, D, sh_inter, d_shared_gate, lw.shared_down_proj, lw.shared_down_fp4, d_shared_out);
                 gemm_bf16(T, 1, D, d_mixed, lw.shared_expert_gate, d_shared_glogit);
@@ -4461,8 +4520,42 @@ void Qwen4Model::forward_decode_step_gpu(int slot_id) {
                     lw.attn_q_fp4.global_scale, lw.attn_k_fp4.global_scale, lw.attn_v_fp4.global_scale, lw.idx_qk_fp4.global_scale);
             } else {
                 linear_proj(T, q_dim * 2, D, d_mixed, lw.attn_q_proj, lw.attn_q_fp4, d_attn_qproj);
-                linear_proj(T, kv_dim, D, d_mixed, lw.attn_k_proj, lw.attn_k_fp4, d_attn_k);
-                linear_proj(T, kv_dim, D, d_mixed, lw.attn_v_proj, lw.attn_v_fp4, d_attn_v);
+                const bool k_reused_q = lw.attn_q_fp4.is_fitq2_packed && lw.attn_k_fp4.is_fitq2_packed &&
+                    lw.attn_k_fp4.fitq_in_signs == lw.attn_q_fp4.fitq_in_signs &&
+                    lw.attn_k_fp4.fitq_rot_in == lw.attn_q_fp4.fitq_rot_in;
+                if (k_reused_q) {
+                    rocm_fitq::launch_fitq2_packed_linear_bf16(
+                        d_mixed, lw.attn_k_fp4.fitq_streams, lw.attn_k_fp4.fitq_srow,
+                        lw.attn_k_fp4.fitq_in_signs, lw.attn_k_fp4.fitq_out_signs,
+                        d_fitq_x_rot, d_fitq_y_tilde, d_attn_k, nullptr,
+                        static_cast<uint32_t>(T), static_cast<uint32_t>(kv_dim), static_cast<uint32_t>(D),
+                        lw.attn_k_fp4.fitq_code_id, lw.attn_k_fp4.fitq_unit, lw.attn_k_fp4.fitq_centre,
+                        lw.attn_k_fp4.fitq_rot_in, lw.attn_k_fp4.fitq_rot_out, stream, true);
+                } else {
+                    linear_proj(T, kv_dim, D, d_mixed, lw.attn_k_proj, lw.attn_k_fp4, d_attn_k);
+                }
+                const bool k_is_any_fitq = lw.attn_k_fp4.is_fitq2_packed || lw.attn_k_fp4.is_fitq_packed || lw.attn_k_fp4.is_fitq_plain8;
+                const bool v_reuses_rot = lw.attn_v_fp4.is_fitq2_packed && (
+                    (k_reused_q &&
+                     lw.attn_v_fp4.fitq_in_signs == lw.attn_q_fp4.fitq_in_signs &&
+                     lw.attn_v_fp4.fitq_rot_in == lw.attn_q_fp4.fitq_rot_in) ||
+                    (!k_is_any_fitq && lw.attn_q_fp4.is_fitq2_packed &&
+                     lw.attn_v_fp4.fitq_in_signs == lw.attn_q_fp4.fitq_in_signs &&
+                     lw.attn_v_fp4.fitq_rot_in == lw.attn_q_fp4.fitq_rot_in) ||
+                    (lw.attn_k_fp4.is_fitq2_packed &&
+                     lw.attn_v_fp4.fitq_in_signs == lw.attn_k_fp4.fitq_in_signs &&
+                     lw.attn_v_fp4.fitq_rot_in == lw.attn_k_fp4.fitq_rot_in));
+                if (v_reuses_rot) {
+                    rocm_fitq::launch_fitq2_packed_linear_bf16(
+                        d_mixed, lw.attn_v_fp4.fitq_streams, lw.attn_v_fp4.fitq_srow,
+                        lw.attn_v_fp4.fitq_in_signs, lw.attn_v_fp4.fitq_out_signs,
+                        d_fitq_x_rot, d_fitq_y_tilde, d_attn_v, nullptr,
+                        static_cast<uint32_t>(T), static_cast<uint32_t>(kv_dim), static_cast<uint32_t>(D),
+                        lw.attn_v_fp4.fitq_code_id, lw.attn_v_fp4.fitq_unit, lw.attn_v_fp4.fitq_centre,
+                        lw.attn_v_fp4.fitq_rot_in, lw.attn_v_fp4.fitq_rot_out, stream, true);
+                } else {
+                    linear_proj(T, kv_dim, D, d_mixed, lw.attn_v_proj, lw.attn_v_fp4, d_attn_v);
+                }
                 linear_proj(T, idx_qk_dim, D, d_mixed, lw.idx_qk_proj, lw.idx_qk_fp4, d_idx_qk);
             }
 
@@ -4542,8 +4635,33 @@ void Qwen4Model::forward_decode_step_gpu(int slot_id) {
                     static_cast<uint32_t>(D), static_cast<uint32_t>(inter),
                     lw.fitq_gu_rot_in, lw.fitq_gu_rot_out, lw.fitq_dn_rot_in, lw.fitq_dn_rot_out, stream);
             }
-            linear_proj(T, sh_inter, D, d_mixed, lw.shared_gate_proj, lw.shared_gate_fp4, d_shared_gate);
-            linear_proj(T, sh_inter, D, d_mixed, lw.shared_up_proj, lw.shared_up_fp4, d_shared_up);
+            const bool share_moe_rot = lw.moe_is_fitq2 && lw.shared_gate_fp4.is_fitq2_packed &&
+                lw.shared_gate_fp4.fitq_in_signs == lw.fitq_gu_isigns &&
+                lw.shared_gate_fp4.fitq_rot_in == lw.fitq_gu_rot_in;
+            if (share_moe_rot) {
+                rocm_fitq::launch_fitq2_packed_linear_bf16(
+                    d_mixed, lw.shared_gate_fp4.fitq_streams, lw.shared_gate_fp4.fitq_srow,
+                    lw.shared_gate_fp4.fitq_in_signs, lw.shared_gate_fp4.fitq_out_signs,
+                    d_fitq_x_rot, d_fitq_y_tilde, d_shared_gate, nullptr,
+                    static_cast<uint32_t>(T), static_cast<uint32_t>(sh_inter), static_cast<uint32_t>(D),
+                    lw.shared_gate_fp4.fitq_code_id, lw.shared_gate_fp4.fitq_unit, lw.shared_gate_fp4.fitq_centre,
+                    lw.shared_gate_fp4.fitq_rot_in, lw.shared_gate_fp4.fitq_rot_out, stream, true);
+            } else {
+                linear_proj(T, sh_inter, D, d_mixed, lw.shared_gate_proj, lw.shared_gate_fp4, d_shared_gate);
+            }
+            if (lw.shared_gate_fp4.is_fitq2_packed && lw.shared_up_fp4.is_fitq2_packed &&
+                lw.shared_up_fp4.fitq_in_signs == lw.shared_gate_fp4.fitq_in_signs &&
+                lw.shared_up_fp4.fitq_rot_in == lw.shared_gate_fp4.fitq_rot_in) {
+                rocm_fitq::launch_fitq2_packed_linear_bf16(
+                    d_mixed, lw.shared_up_fp4.fitq_streams, lw.shared_up_fp4.fitq_srow,
+                    lw.shared_up_fp4.fitq_in_signs, lw.shared_up_fp4.fitq_out_signs,
+                    d_fitq_x_rot, d_fitq_y_tilde, d_shared_up, nullptr,
+                    static_cast<uint32_t>(T), static_cast<uint32_t>(sh_inter), static_cast<uint32_t>(D),
+                    lw.shared_up_fp4.fitq_code_id, lw.shared_up_fp4.fitq_unit, lw.shared_up_fp4.fitq_centre,
+                    lw.shared_up_fp4.fitq_rot_in, lw.shared_up_fp4.fitq_rot_out, stream, true);
+            } else {
+                linear_proj(T, sh_inter, D, d_mixed, lw.shared_up_proj, lw.shared_up_fp4, d_shared_up);
+            }
             launch_qwen4_swiglu(d_shared_gate, d_shared_up, d_shared_gate, sh_inter, stream);
             linear_proj(T, D, sh_inter, d_shared_gate, lw.shared_down_proj, lw.shared_down_fp4, d_shared_out);
             gemm_bf16(T, 1, D, d_mixed, lw.shared_expert_gate, d_shared_glogit);
@@ -4591,8 +4709,33 @@ void Qwen4Model::forward_decode_step_gpu(int slot_id) {
                     lw.w_down, lw.w_down_sc, lw.w_down_gs,
                     d_moe_act, d_sub_out, T, D, inter, K, stream, e_start_loc, e_count_loc);
             }
-            linear_proj(T, sh_inter, D, d_mixed, lw.shared_gate_proj, lw.shared_gate_fp4, d_shared_gate);
-            linear_proj(T, sh_inter, D, d_mixed, lw.shared_up_proj, lw.shared_up_fp4, d_shared_up);
+            const bool share_moe_rot = lw.moe_is_fitq2 && lw.shared_gate_fp4.is_fitq2_packed &&
+                lw.shared_gate_fp4.fitq_in_signs == lw.fitq_gu_isigns &&
+                lw.shared_gate_fp4.fitq_rot_in == lw.fitq_gu_rot_in;
+            if (share_moe_rot) {
+                rocm_fitq::launch_fitq2_packed_linear_bf16(
+                    d_mixed, lw.shared_gate_fp4.fitq_streams, lw.shared_gate_fp4.fitq_srow,
+                    lw.shared_gate_fp4.fitq_in_signs, lw.shared_gate_fp4.fitq_out_signs,
+                    d_fitq_x_rot, d_fitq_y_tilde, d_shared_gate, nullptr,
+                    static_cast<uint32_t>(T), static_cast<uint32_t>(sh_inter), static_cast<uint32_t>(D),
+                    lw.shared_gate_fp4.fitq_code_id, lw.shared_gate_fp4.fitq_unit, lw.shared_gate_fp4.fitq_centre,
+                    lw.shared_gate_fp4.fitq_rot_in, lw.shared_gate_fp4.fitq_rot_out, stream, true);
+            } else {
+                linear_proj(T, sh_inter, D, d_mixed, lw.shared_gate_proj, lw.shared_gate_fp4, d_shared_gate);
+            }
+            if (lw.shared_gate_fp4.is_fitq2_packed && lw.shared_up_fp4.is_fitq2_packed &&
+                lw.shared_up_fp4.fitq_in_signs == lw.shared_gate_fp4.fitq_in_signs &&
+                lw.shared_up_fp4.fitq_rot_in == lw.shared_gate_fp4.fitq_rot_in) {
+                rocm_fitq::launch_fitq2_packed_linear_bf16(
+                    d_mixed, lw.shared_up_fp4.fitq_streams, lw.shared_up_fp4.fitq_srow,
+                    lw.shared_up_fp4.fitq_in_signs, lw.shared_up_fp4.fitq_out_signs,
+                    d_fitq_x_rot, d_fitq_y_tilde, d_shared_up, nullptr,
+                    static_cast<uint32_t>(T), static_cast<uint32_t>(sh_inter), static_cast<uint32_t>(D),
+                    lw.shared_up_fp4.fitq_code_id, lw.shared_up_fp4.fitq_unit, lw.shared_up_fp4.fitq_centre,
+                    lw.shared_up_fp4.fitq_rot_in, lw.shared_up_fp4.fitq_rot_out, stream, true);
+            } else {
+                linear_proj(T, sh_inter, D, d_mixed, lw.shared_up_proj, lw.shared_up_fp4, d_shared_up);
+            }
             launch_qwen4_swiglu(d_shared_gate, d_shared_up, d_shared_gate, sh_inter, stream);
             linear_proj(T, D, sh_inter, d_shared_gate, lw.shared_down_proj, lw.shared_down_fp4, d_shared_out);
             gemm_bf16(T, 1, D, d_mixed, lw.shared_expert_gate, d_shared_glogit);
@@ -4989,8 +5132,42 @@ void Qwen4Model::forward_verify_step_gpu(int slot_id, int L) {
                     lw.attn_q_fp4.global_scale, lw.attn_k_fp4.global_scale, lw.attn_v_fp4.global_scale, lw.idx_qk_fp4.global_scale);
             } else {
                 linear_proj(T, q_dim * 2, D, d_mixed, lw.attn_q_proj, lw.attn_q_fp4, d_attn_qproj);
-                linear_proj(T, kv_dim, D, d_mixed, lw.attn_k_proj, lw.attn_k_fp4, d_attn_k);
-                linear_proj(T, kv_dim, D, d_mixed, lw.attn_v_proj, lw.attn_v_fp4, d_attn_v);
+                const bool k_reused_q = lw.attn_q_fp4.is_fitq2_packed && lw.attn_k_fp4.is_fitq2_packed &&
+                    lw.attn_k_fp4.fitq_in_signs == lw.attn_q_fp4.fitq_in_signs &&
+                    lw.attn_k_fp4.fitq_rot_in == lw.attn_q_fp4.fitq_rot_in;
+                if (k_reused_q) {
+                    rocm_fitq::launch_fitq2_packed_linear_bf16(
+                        d_mixed, lw.attn_k_fp4.fitq_streams, lw.attn_k_fp4.fitq_srow,
+                        lw.attn_k_fp4.fitq_in_signs, lw.attn_k_fp4.fitq_out_signs,
+                        d_fitq_x_rot, d_fitq_y_tilde, d_attn_k, nullptr,
+                        static_cast<uint32_t>(T), static_cast<uint32_t>(kv_dim), static_cast<uint32_t>(D),
+                        lw.attn_k_fp4.fitq_code_id, lw.attn_k_fp4.fitq_unit, lw.attn_k_fp4.fitq_centre,
+                        lw.attn_k_fp4.fitq_rot_in, lw.attn_k_fp4.fitq_rot_out, stream, true);
+                } else {
+                    linear_proj(T, kv_dim, D, d_mixed, lw.attn_k_proj, lw.attn_k_fp4, d_attn_k);
+                }
+                const bool k_is_any_fitq = lw.attn_k_fp4.is_fitq2_packed || lw.attn_k_fp4.is_fitq_packed || lw.attn_k_fp4.is_fitq_plain8;
+                const bool v_reuses_rot = lw.attn_v_fp4.is_fitq2_packed && (
+                    (k_reused_q &&
+                     lw.attn_v_fp4.fitq_in_signs == lw.attn_q_fp4.fitq_in_signs &&
+                     lw.attn_v_fp4.fitq_rot_in == lw.attn_q_fp4.fitq_rot_in) ||
+                    (!k_is_any_fitq && lw.attn_q_fp4.is_fitq2_packed &&
+                     lw.attn_v_fp4.fitq_in_signs == lw.attn_q_fp4.fitq_in_signs &&
+                     lw.attn_v_fp4.fitq_rot_in == lw.attn_q_fp4.fitq_rot_in) ||
+                    (lw.attn_k_fp4.is_fitq2_packed &&
+                     lw.attn_v_fp4.fitq_in_signs == lw.attn_k_fp4.fitq_in_signs &&
+                     lw.attn_v_fp4.fitq_rot_in == lw.attn_k_fp4.fitq_rot_in));
+                if (v_reuses_rot) {
+                    rocm_fitq::launch_fitq2_packed_linear_bf16(
+                        d_mixed, lw.attn_v_fp4.fitq_streams, lw.attn_v_fp4.fitq_srow,
+                        lw.attn_v_fp4.fitq_in_signs, lw.attn_v_fp4.fitq_out_signs,
+                        d_fitq_x_rot, d_fitq_y_tilde, d_attn_v, nullptr,
+                        static_cast<uint32_t>(T), static_cast<uint32_t>(kv_dim), static_cast<uint32_t>(D),
+                        lw.attn_v_fp4.fitq_code_id, lw.attn_v_fp4.fitq_unit, lw.attn_v_fp4.fitq_centre,
+                        lw.attn_v_fp4.fitq_rot_in, lw.attn_v_fp4.fitq_rot_out, stream, true);
+                } else {
+                    linear_proj(T, kv_dim, D, d_mixed, lw.attn_v_proj, lw.attn_v_fp4, d_attn_v);
+                }
                 linear_proj(T, idx_qk_dim, D, d_mixed, lw.idx_qk_proj, lw.idx_qk_fp4, d_idx_qk);
             }
 
@@ -5766,8 +5943,42 @@ void Qwen4Model::forward_batch_hidden_gpu(
                 }
             } else {
                 linear_proj(T, q_dim * 2, D, d_mixed, lw.attn_q_proj, lw.attn_q_fp4, d_attn_qproj);
-                linear_proj(T, kv_dim, D, d_mixed, lw.attn_k_proj, lw.attn_k_fp4, d_attn_k);
-                linear_proj(T, kv_dim, D, d_mixed, lw.attn_v_proj, lw.attn_v_fp4, d_attn_v);
+                const bool k_reused_q = lw.attn_q_fp4.is_fitq2_packed && lw.attn_k_fp4.is_fitq2_packed &&
+                    lw.attn_k_fp4.fitq_in_signs == lw.attn_q_fp4.fitq_in_signs &&
+                    lw.attn_k_fp4.fitq_rot_in == lw.attn_q_fp4.fitq_rot_in;
+                if (k_reused_q) {
+                    rocm_fitq::launch_fitq2_packed_linear_bf16(
+                        d_mixed, lw.attn_k_fp4.fitq_streams, lw.attn_k_fp4.fitq_srow,
+                        lw.attn_k_fp4.fitq_in_signs, lw.attn_k_fp4.fitq_out_signs,
+                        d_fitq_x_rot, d_fitq_y_tilde, d_attn_k, nullptr,
+                        static_cast<uint32_t>(T), static_cast<uint32_t>(kv_dim), static_cast<uint32_t>(D),
+                        lw.attn_k_fp4.fitq_code_id, lw.attn_k_fp4.fitq_unit, lw.attn_k_fp4.fitq_centre,
+                        lw.attn_k_fp4.fitq_rot_in, lw.attn_k_fp4.fitq_rot_out, stream, true);
+                } else {
+                    linear_proj(T, kv_dim, D, d_mixed, lw.attn_k_proj, lw.attn_k_fp4, d_attn_k);
+                }
+                const bool k_is_any_fitq = lw.attn_k_fp4.is_fitq2_packed || lw.attn_k_fp4.is_fitq_packed || lw.attn_k_fp4.is_fitq_plain8;
+                const bool v_reuses_rot = lw.attn_v_fp4.is_fitq2_packed && (
+                    (k_reused_q &&
+                     lw.attn_v_fp4.fitq_in_signs == lw.attn_q_fp4.fitq_in_signs &&
+                     lw.attn_v_fp4.fitq_rot_in == lw.attn_q_fp4.fitq_rot_in) ||
+                    (!k_is_any_fitq && lw.attn_q_fp4.is_fitq2_packed &&
+                     lw.attn_v_fp4.fitq_in_signs == lw.attn_q_fp4.fitq_in_signs &&
+                     lw.attn_v_fp4.fitq_rot_in == lw.attn_q_fp4.fitq_rot_in) ||
+                    (lw.attn_k_fp4.is_fitq2_packed &&
+                     lw.attn_v_fp4.fitq_in_signs == lw.attn_k_fp4.fitq_in_signs &&
+                     lw.attn_v_fp4.fitq_rot_in == lw.attn_k_fp4.fitq_rot_in));
+                if (v_reuses_rot) {
+                    rocm_fitq::launch_fitq2_packed_linear_bf16(
+                        d_mixed, lw.attn_v_fp4.fitq_streams, lw.attn_v_fp4.fitq_srow,
+                        lw.attn_v_fp4.fitq_in_signs, lw.attn_v_fp4.fitq_out_signs,
+                        d_fitq_x_rot, d_fitq_y_tilde, d_attn_v, nullptr,
+                        static_cast<uint32_t>(T), static_cast<uint32_t>(kv_dim), static_cast<uint32_t>(D),
+                        lw.attn_v_fp4.fitq_code_id, lw.attn_v_fp4.fitq_unit, lw.attn_v_fp4.fitq_centre,
+                        lw.attn_v_fp4.fitq_rot_in, lw.attn_v_fp4.fitq_rot_out, stream, true);
+                } else {
+                    linear_proj(T, kv_dim, D, d_mixed, lw.attn_v_proj, lw.attn_v_fp4, d_attn_v);
+                }
                 linear_proj(T, idx_qk_dim, D, d_mixed, lw.idx_qk_proj, lw.idx_qk_fp4, d_idx_qk);
             }
             sync_mark(prof.full_proj_ms, ev0, ev1);
